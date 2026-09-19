@@ -1,0 +1,56 @@
+# Dependencies and package-manager state
+node_modules/
+.pnpm-store/
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+
+# Build and TypeScript output
+dist/
+build/
+out/
+*.tsbuildinfo
+
+# Test, coverage, and mutation artifacts
+coverage/
+.nyc_output/
+blob-report/
+playwright-report/
+test-results/
+.stryker-tmp/
+reports/mutation/
+
+# Tool caches
+.cache/
+.turbo/
+.vite/
+.vitest/
+.eslintcache
+
+# Local runtime data
+logs/
+*.log
+*.pid
+*.pid.lock
+tmp/
+.tmp/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# Editors and operating systems
+.idea/
+*.iml
+.fleet/
+.history/
+.swp
+.swo
+*~
+.DS_Store
+Thumbs.db
+

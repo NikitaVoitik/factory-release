@@ -1,0 +1,45 @@
+{
+  "name": "software-factory",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Agent-driven software implementation and QA",
+  "packageManager": "pnpm@11.0.0",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "check": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test:coverage",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "lint": "oxlint --deny-warnings .",
+    "lint:fix": "oxlint --fix .",
+    "prepare": "lefthook install",
+    "report": "playwright show-report",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "test:e2e": "playwright test",
+    "test:e2e:api": "playwright test --project=api",
+    "test:e2e:headed": "playwright test --project=web-chromium --headed",
+    "test:e2e:smoke": "playwright test --grep @smoke",
+    "test:e2e:ui": "playwright test --ui",
+    "test:e2e:web": "playwright test --project=web-chromium",
+    "test:mutation": "stryker run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.58.2",
+    "@stryker-mutator/core": "10.0.0",
+    "@stryker-mutator/vitest-runner": "10.0.0",
+    "@types/node": "22.20.4",
+    "@vitest/coverage-v8": "4.1.10",
+    "dotenv": "17.3.1",
+    "lefthook": "2.1.14",
+    "oxlint": "1.83.0",
+    "oxlint-tsgolint": "7.0.2002",
+    "prettier": "3.9.8",
+    "typescript": "6.0.2",
+    "vitest": "4.1.10"
+  }
+}

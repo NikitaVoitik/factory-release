@@ -1,0 +1,9 @@
+blob-report/
+coverage/
+mutation/
+node_modules/
+playwright-report/
+pnpm-lock.yaml
+reports/
+.stryker-tmp/
+test-results/
