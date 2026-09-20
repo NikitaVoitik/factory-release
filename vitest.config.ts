@@ -3,7 +3,13 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   test: {
     coverage: {
-      include: ["src/config-values.ts"],
+      include: [
+        "src/config-values.ts",
+        "src/workflow/attempt.ts",
+        "src/workflow/qa.ts",
+        "src/workflow/software.ts",
+        "src/workflow/workflow.ts",
+      ],
       provider: "v8",
       reporter: ["text", "html", "json"],
       thresholds: {
