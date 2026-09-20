@@ -8,6 +8,7 @@ function requiredUrl(
   const value = environment[name] || fallback;
 
   let url: URL;
+
   try {
     url = new URL(value);
   } catch {
@@ -23,9 +24,11 @@ function requiredUrl(
 
 function path(environment: QaEnvironment, name: "QA_API_HEALTH_PATH", fallback: string): string {
   const value = environment[name] || fallback;
+
   if (!value.startsWith("/")) {
     throw new Error(`${name} must start with "/", received: ${value}`);
   }
+
   return value;
 }
 

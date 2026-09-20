@@ -1,3 +1,14 @@
+.agent/
+.agents/
+.claude/
+.codex/
+.continue/
+.cursor/
+.gemini/
+.opencode/
+.pi/
+.roo/
+.windsurf/
 blob-report/
 coverage/
 mutation/
@@ -7,3 +18,4 @@ pnpm-lock.yaml
 reports/
 .stryker-tmp/
 test-results/
+tools/oxlint/anti-slop/

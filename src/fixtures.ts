@@ -9,6 +9,7 @@ function isFirstParty(url: string, baseURL: string | undefined): boolean {
   if (!baseURL) {
     return false;
   }
+
   return new URL(url).origin === new URL(baseURL).origin;
 }
 
