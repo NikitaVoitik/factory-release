@@ -14,7 +14,7 @@ import {
   type WorkType,
 } from "../workflow/workflow.ts";
 
-export type QueueEntryStatus = "queued" | "consumed";
+export type QueueEntryStatus = "queued" | "claimed" | "consumed";
 
 export type AttemptStatus = "running" | "succeeded" | "failed" | "blocked";
 
@@ -28,8 +28,17 @@ export interface QueueEntryRecord {
   readonly taskId: string;
   readonly workType: WorkType;
   readonly status: QueueEntryStatus;
+  readonly claimId: string | null;
   readonly createdAt: string;
+  readonly claimedAt: string | null;
   readonly consumedAt: string | null;
+}
+
+export interface QueueClaim extends QueueEntryRecord {
+  readonly status: "claimed";
+  readonly claimId: string;
+  readonly claimedAt: string;
+  readonly taskVersion: number;
 }
 
 export interface AttemptRecord {
@@ -54,7 +63,8 @@ export interface TransitionRecord {
   readonly createdAt: string;
 }
 
-export type StoreRejection = TransitionRejection | "task_not_found" | "version_mismatch";
+export type StoreRejection =
+  TransitionRejection | "queue_claim_mismatch" | "task_not_found" | "version_mismatch";
 
 export type StoredTransitionResult =
   | {
@@ -66,7 +76,14 @@ export type StoredTransitionResult =
       readonly reason: StoreRejection;
     };
 
-export type StoreEvent = Exclude<WorkflowEvent, { readonly type: "software.queued" | "qa.queued" }>;
+export type StoreEvent = Exclude<
+  WorkflowEvent,
+  { readonly type: "software.queued" | "software.started" | "qa.queued" | "qa.started" }
+>;
+
+type StartEvent = Extract<WorkflowEvent, { readonly type: "software.started" | "qa.started" }>;
+
+type PersistedEvent = StoreEvent | StartEvent;
 
 type CreateId = () => string;
 
@@ -86,8 +103,14 @@ interface QueueEntryRow {
   readonly task_id: string;
   readonly work_type: WorkType;
   readonly status: QueueEntryStatus;
+  readonly claim_id: string | null;
   readonly created_at: string;
+  readonly claimed_at: string | null;
   readonly consumed_at: string | null;
+}
+
+interface ClaimableQueueEntryRow extends QueueEntryRow {
+  readonly task_version: number;
 }
 
 interface AttemptRow {
@@ -147,48 +170,95 @@ export class WorkflowStore {
   }
 
   handleEvent(taskId: string, expectedVersion: number, event: StoreEvent): StoredTransitionResult {
-    const handle = this.#database.transaction((): StoredTransitionResult => {
-      const stored = this.getWorkflow(taskId);
+    const handle = this.#database.transaction(() =>
+      this.#applyEvent(taskId, expectedVersion, event),
+    );
 
-      if (!stored) {
-        return { accepted: false, reason: "task_not_found" };
+    return handle();
+  }
+
+  claimNext(): QueueClaim | null {
+    const claim = this.#database.transaction((): QueueClaim | null => {
+      const entry = this.#database
+        .prepare<[], ClaimableQueueEntryRow>(
+          `SELECT queue_entries.id, queue_entries.task_id, queue_entries.work_type,
+                  queue_entries.status, queue_entries.claim_id, queue_entries.created_at,
+                  queue_entries.claimed_at, queue_entries.consumed_at,
+                  tasks.version AS task_version
+           FROM queue_entries
+           JOIN tasks ON tasks.id = queue_entries.task_id
+           WHERE queue_entries.status = 'queued'
+           ORDER BY queue_entries.created_at, queue_entries.id
+           LIMIT 1`,
+        )
+        .get();
+
+      if (!entry) {
+        return null;
       }
 
-      if (stored.version !== expectedVersion) {
-        return { accepted: false, reason: "version_mismatch" };
-      }
-
-      const transitioned = transitionWorkflow(stored.workflow, event);
-
-      if (!transitioned.accepted) {
-        return transitioned;
-      }
-
-      this.#recordEventSideEffects(taskId, event);
-      const version = stored.version + 1;
-      this.#updateTask(taskId, transitioned.workflow.state, version);
-      this.#insertTransition(
-        taskId,
-        version,
-        event.type,
-        stored.workflow.state,
-        transitioned.workflow.state,
-        queueEntryIdFor(event, stored.workflow),
-        attemptIdFor(event),
-      );
+      const claimId = this.#createId();
+      const claimedAt = this.#readClock();
+      this.#database
+        .prepare<[string, string, string]>(
+          `UPDATE queue_entries
+           SET status = 'claimed', claim_id = ?, claimed_at = ?
+           WHERE id = ? AND status = 'queued'`,
+        )
+        .run(claimId, claimedAt, entry.id);
 
       return {
-        accepted: true,
-        stored: this.#settleNextAction(
-          taskId,
-          version,
-          transitioned.workflow,
-          transitioned.nextAction,
-        ),
+        ...toQueueEntryRecord(entry),
+        status: "claimed",
+        claimId,
+        claimedAt,
+        taskVersion: entry.task_version,
       };
     });
 
-    return handle();
+    return claim.immediate();
+  }
+
+  releaseClaim(queueEntryId: string, claimId: string): boolean {
+    const released = this.#database
+      .prepare<[string, string]>(
+        `UPDATE queue_entries
+         SET status = 'queued', claim_id = NULL, claimed_at = NULL
+         WHERE id = ? AND claim_id = ? AND status = 'claimed'`,
+      )
+      .run(queueEntryId, claimId);
+
+    return released.changes === 1;
+  }
+
+  startClaim(
+    queueEntryId: string,
+    claimId: string,
+    attemptId: string,
+    expectedVersion: number,
+  ): StoredTransitionResult {
+    const start = this.#database.transaction((): StoredTransitionResult => {
+      const entry = this.#database
+        .prepare<[string, string], QueueEntryRow>(
+          `SELECT id, task_id, work_type, status, claim_id, created_at, claimed_at, consumed_at
+           FROM queue_entries
+           WHERE id = ? AND claim_id = ? AND status = 'claimed'`,
+        )
+        .get(queueEntryId, claimId);
+
+      if (!entry) {
+        return { accepted: false, reason: "queue_claim_mismatch" };
+      }
+
+      const event: StartEvent =
+        entry.work_type === "software"
+          ? { type: "software.started", queueEntryId, attemptId }
+          : { type: "qa.started", queueEntryId, attemptId };
+
+      return this.#applyEvent(entry.task_id, expectedVersion, event);
+    });
+
+    return start.immediate();
   }
 
   getWorkflow(taskId: string): StoredWorkflow | null {
@@ -204,9 +274,9 @@ export class WorkflowStore {
 
     const queueEntry = this.#database
       .prepare<[string], QueueEntryRow>(
-        `SELECT id, task_id, work_type, status, created_at, consumed_at
+        `SELECT id, task_id, work_type, status, claim_id, created_at, claimed_at, consumed_at
          FROM queue_entries
-         WHERE task_id = ? AND status = 'queued'`,
+         WHERE task_id = ? AND status IN ('queued', 'claimed')`,
       )
       .get(taskId);
 
@@ -246,7 +316,7 @@ export class WorkflowStore {
   getQueuedEntries(): readonly QueueEntryRecord[] {
     return this.#database
       .prepare<[], QueueEntryRow>(
-        `SELECT id, task_id, work_type, status, created_at, consumed_at
+        `SELECT id, task_id, work_type, status, claim_id, created_at, claimed_at, consumed_at
          FROM queue_entries
          WHERE status = 'queued'
          ORDER BY created_at, id`,
@@ -258,7 +328,7 @@ export class WorkflowStore {
   getTaskQueueEntries(taskId: string): readonly QueueEntryRecord[] {
     return this.#database
       .prepare<[string], QueueEntryRow>(
-        `SELECT id, task_id, work_type, status, created_at, consumed_at
+        `SELECT id, task_id, work_type, status, claim_id, created_at, claimed_at, consumed_at
          FROM queue_entries
          WHERE task_id = ?
          ORDER BY created_at, id`,
@@ -277,6 +347,51 @@ export class WorkflowStore {
       )
       .all(taskId)
       .map(toAttemptRecord);
+  }
+
+  #applyEvent(
+    taskId: string,
+    expectedVersion: number,
+    event: PersistedEvent,
+  ): StoredTransitionResult {
+    const stored = this.getWorkflow(taskId);
+
+    if (!stored) {
+      return { accepted: false, reason: "task_not_found" };
+    }
+
+    if (stored.version !== expectedVersion) {
+      return { accepted: false, reason: "version_mismatch" };
+    }
+
+    const transitioned = transitionWorkflow(stored.workflow, event);
+
+    if (!transitioned.accepted) {
+      return transitioned;
+    }
+
+    this.#recordEventSideEffects(taskId, event);
+    const version = stored.version + 1;
+    this.#updateTask(taskId, transitioned.workflow.state, version);
+    this.#insertTransition(
+      taskId,
+      version,
+      event.type,
+      stored.workflow.state,
+      transitioned.workflow.state,
+      queueEntryIdFor(event, stored.workflow),
+      event.attemptId,
+    );
+
+    return {
+      accepted: true,
+      stored: this.#settleNextAction(
+        taskId,
+        version,
+        transitioned.workflow,
+        transitioned.nextAction,
+      ),
+    };
   }
 
   #settleNextAction(
@@ -324,7 +439,7 @@ export class WorkflowStore {
     return { workflow: queued.workflow, version: queuedVersion };
   }
 
-  #recordEventSideEffects(taskId: string, event: StoreEvent): void {
+  #recordEventSideEffects(taskId: string, event: PersistedEvent): void {
     const now = this.#readClock();
 
     if (event.type === "software.started" || event.type === "qa.started") {
@@ -332,7 +447,7 @@ export class WorkflowStore {
         .prepare<[string, string, string]>(
           `UPDATE queue_entries
            SET status = 'consumed', consumed_at = ?
-           WHERE id = ? AND task_id = ? AND status = 'queued'`,
+           WHERE id = ? AND task_id = ? AND status = 'claimed'`,
         )
         .run(now, event.queueEntryId, taskId);
       this.#database
@@ -403,7 +518,7 @@ export class WorkflowStore {
   }
 }
 
-function queueEntryIdFor(event: StoreEvent, workflow: Workflow): string | null {
+function queueEntryIdFor(event: PersistedEvent, workflow: Workflow): string | null {
   if (event.type === "software.started" || event.type === "qa.started") {
     return event.queueEntryId;
   }
@@ -411,13 +526,7 @@ function queueEntryIdFor(event: StoreEvent, workflow: Workflow): string | null {
   return workflow.activeAttempt?.queueEntryId ?? null;
 }
 
-function attemptIdFor(event: StoreEvent): string {
-  return event.attemptId;
-}
-
-function completedAttemptStatus(
-  event: Exclude<StoreEvent, { readonly type: "software.started" | "qa.started" }>,
-): Exclude<AttemptStatus, "running"> {
+function completedAttemptStatus(event: StoreEvent): Exclude<AttemptStatus, "running"> {
   switch (event.type) {
     case "software.prepped":
     case "qa.passed":
@@ -451,7 +560,9 @@ function toQueueEntryRecord(row: QueueEntryRow): QueueEntryRecord {
     taskId: row.task_id,
     workType: row.work_type,
     status: row.status,
+    claimId: row.claim_id,
     createdAt: row.created_at,
+    claimedAt: row.claimed_at,
     consumedAt: row.consumed_at,
   };
 }

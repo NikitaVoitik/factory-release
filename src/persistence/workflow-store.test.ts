@@ -1,5 +1,6 @@
+import BetterSqlite3 from "better-sqlite3";
 import type Database from "better-sqlite3";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -31,7 +32,9 @@ describe("WorkflowStore", () => {
           taskId: TASK_ID,
           workType: "software",
           status: "queued",
+          claimId: null,
           createdAt: NOW,
+          claimedAt: null,
           consumedAt: null,
         },
       ]);
@@ -54,145 +57,124 @@ describe("WorkflowStore", () => {
   });
 
   it("persists attempts and automatic QA and repair queue entries", () => {
-    withStore(["software-queue-1", "qa-queue-1", "software-queue-2"], ({ store }) => {
-      store.receiveTask(TASK_ID, "M");
+    withStore(
+      ["software-queue-1", "claim-1", "qa-queue-1", "claim-2", "software-queue-2"],
+      ({ store }) => {
+        store.receiveTask(TASK_ID, "M");
 
-      const implementing = expectStored(
-        store.handleEvent(TASK_ID, 2, {
-          type: "software.started",
-          queueEntryId: "software-queue-1",
-          attemptId: "software-attempt-1",
-        }),
-      );
+        const implementing = startNext(store, 2, "software-attempt-1");
 
-      expect(implementing).toMatchObject({
-        version: 3,
-        workflow: { state: "implementing" },
-      });
+        expect(implementing).toMatchObject({
+          version: 3,
+          workflow: { state: "implementing" },
+        });
 
-      const qaQueued = expectStored(
-        store.handleEvent(TASK_ID, 3, {
-          type: "software.prepped",
-          attemptId: "software-attempt-1",
-        }),
-      );
+        const qaQueued = expectStored(
+          store.handleEvent(TASK_ID, 3, {
+            type: "software.prepped",
+            attemptId: "software-attempt-1",
+          }),
+        );
 
-      expect(qaQueued).toMatchObject({
-        version: 5,
-        workflow: {
-          state: "qa_queued",
-          queueEntry: { id: "qa-queue-1", workType: "qa" },
-        },
-      });
+        expect(qaQueued).toMatchObject({
+          version: 5,
+          workflow: {
+            state: "qa_queued",
+            queueEntry: { id: "qa-queue-1", workType: "qa" },
+          },
+        });
 
-      expectStored(
-        store.handleEvent(TASK_ID, 5, {
-          type: "qa.started",
-          queueEntryId: "qa-queue-1",
-          attemptId: "qa-attempt-1",
-        }),
-      );
+        startNext(store, 5, "qa-attempt-1");
 
-      const repairQueued = expectStored(
-        store.handleEvent(TASK_ID, 6, {
-          type: "qa.failed",
-          attemptId: "qa-attempt-1",
-        }),
-      );
+        const repairQueued = expectStored(
+          store.handleEvent(TASK_ID, 6, {
+            type: "qa.failed",
+            attemptId: "qa-attempt-1",
+          }),
+        );
 
-      expect(repairQueued).toMatchObject({
-        version: 8,
-        workflow: {
-          state: "software_queued",
-          queueEntry: { id: "software-queue-2", workType: "software" },
-          activeAttempt: null,
-        },
-      });
-      expect(store.getAttempts(TASK_ID)).toEqual([
-        {
-          id: "qa-attempt-1",
-          taskId: TASK_ID,
-          queueEntryId: "qa-queue-1",
-          workType: "qa",
-          status: "failed",
-          startedAt: NOW,
-          finishedAt: NOW,
-        },
-        {
-          id: "software-attempt-1",
-          taskId: TASK_ID,
-          queueEntryId: "software-queue-1",
-          workType: "software",
-          status: "succeeded",
-          startedAt: NOW,
-          finishedAt: NOW,
-        },
-      ]);
-      expect(store.getTaskQueueEntries(TASK_ID)).toMatchObject([
-        { id: "qa-queue-1", status: "consumed" },
-        { id: "software-queue-1", status: "consumed" },
-        { id: "software-queue-2", status: "queued" },
-      ]);
-      expect(store.getTaskHistory(TASK_ID)).toMatchObject([
-        { eventType: "task.created", queueEntryId: null, attemptId: null },
-        {
-          eventType: "software.queued",
-          queueEntryId: "software-queue-1",
-          attemptId: null,
-        },
-        {
-          eventType: "software.started",
-          queueEntryId: "software-queue-1",
-          attemptId: "software-attempt-1",
-        },
-        {
-          eventType: "software.prepped",
-          queueEntryId: "software-queue-1",
-          attemptId: "software-attempt-1",
-        },
-        { eventType: "qa.queued", queueEntryId: "qa-queue-1", attemptId: null },
-        {
-          eventType: "qa.started",
-          queueEntryId: "qa-queue-1",
-          attemptId: "qa-attempt-1",
-        },
-        {
-          eventType: "qa.failed",
-          queueEntryId: "qa-queue-1",
-          attemptId: "qa-attempt-1",
-        },
-        {
-          eventType: "software.queued",
-          queueEntryId: "software-queue-2",
-          attemptId: null,
-        },
-      ]);
-    });
+        expect(repairQueued).toMatchObject({
+          version: 8,
+          workflow: {
+            state: "software_queued",
+            queueEntry: { id: "software-queue-2", workType: "software" },
+            activeAttempt: null,
+          },
+        });
+        expect(store.getAttempts(TASK_ID)).toEqual([
+          {
+            id: "qa-attempt-1",
+            taskId: TASK_ID,
+            queueEntryId: "qa-queue-1",
+            workType: "qa",
+            status: "failed",
+            startedAt: NOW,
+            finishedAt: NOW,
+          },
+          {
+            id: "software-attempt-1",
+            taskId: TASK_ID,
+            queueEntryId: "software-queue-1",
+            workType: "software",
+            status: "succeeded",
+            startedAt: NOW,
+            finishedAt: NOW,
+          },
+        ]);
+        expect(store.getTaskQueueEntries(TASK_ID)).toMatchObject([
+          { id: "qa-queue-1", status: "consumed" },
+          { id: "software-queue-1", status: "consumed" },
+          { id: "software-queue-2", status: "queued" },
+        ]);
+        expect(store.getTaskHistory(TASK_ID)).toMatchObject([
+          { eventType: "task.created", queueEntryId: null, attemptId: null },
+          {
+            eventType: "software.queued",
+            queueEntryId: "software-queue-1",
+            attemptId: null,
+          },
+          {
+            eventType: "software.started",
+            queueEntryId: "software-queue-1",
+            attemptId: "software-attempt-1",
+          },
+          {
+            eventType: "software.prepped",
+            queueEntryId: "software-queue-1",
+            attemptId: "software-attempt-1",
+          },
+          { eventType: "qa.queued", queueEntryId: "qa-queue-1", attemptId: null },
+          {
+            eventType: "qa.started",
+            queueEntryId: "qa-queue-1",
+            attemptId: "qa-attempt-1",
+          },
+          {
+            eventType: "qa.failed",
+            queueEntryId: "qa-queue-1",
+            attemptId: "qa-attempt-1",
+          },
+          {
+            eventType: "software.queued",
+            queueEntryId: "software-queue-2",
+            attemptId: null,
+          },
+        ]);
+      },
+    );
   });
 
   it("leaves large failed tasks waiting without creating repair work", () => {
-    withStore(["software-queue-1", "qa-queue-1"], ({ store }) => {
+    withStore(["software-queue-1", "claim-1", "qa-queue-1", "claim-2"], ({ store }) => {
       store.receiveTask(TASK_ID, "L");
-      expectStored(
-        store.handleEvent(TASK_ID, 2, {
-          type: "software.started",
-          queueEntryId: "software-queue-1",
-          attemptId: "software-attempt-1",
-        }),
-      );
+      startNext(store, 2, "software-attempt-1");
       expectStored(
         store.handleEvent(TASK_ID, 3, {
           type: "software.prepped",
           attemptId: "software-attempt-1",
         }),
       );
-      expectStored(
-        store.handleEvent(TASK_ID, 5, {
-          type: "qa.started",
-          queueEntryId: "qa-queue-1",
-          attemptId: "qa-attempt-1",
-        }),
-      );
+      startNext(store, 5, "qa-attempt-1");
 
       const failed = expectStored(
         store.handleEvent(TASK_ID, 6, {
@@ -210,15 +192,9 @@ describe("WorkflowStore", () => {
   });
 
   it("records software failures as blocked attempts", () => {
-    withStore(["software-queue-1"], ({ store }) => {
+    withStore(["software-queue-1", "claim-1"], ({ store }) => {
       store.receiveTask(TASK_ID, "S");
-      expectStored(
-        store.handleEvent(TASK_ID, 2, {
-          type: "software.started",
-          queueEntryId: "software-queue-1",
-          attemptId: "software-attempt-1",
-        }),
-      );
+      startNext(store, 2, "software-attempt-1");
 
       const blocked = expectStored(
         store.handleEvent(TASK_ID, 3, {
@@ -243,28 +219,16 @@ describe("WorkflowStore", () => {
   ] as const)(
     "records $eventType as a finished QA attempt",
     ({ eventType, expectedState, attemptStatus }) => {
-      withStore(["software-queue-1", "qa-queue-1"], ({ store }) => {
+      withStore(["software-queue-1", "claim-1", "qa-queue-1", "claim-2"], ({ store }) => {
         store.receiveTask(TASK_ID, "M");
-        expectStored(
-          store.handleEvent(TASK_ID, 2, {
-            type: "software.started",
-            queueEntryId: "software-queue-1",
-            attemptId: "software-attempt-1",
-          }),
-        );
+        startNext(store, 2, "software-attempt-1");
         expectStored(
           store.handleEvent(TASK_ID, 3, {
             type: "software.prepped",
             attemptId: "software-attempt-1",
           }),
         );
-        expectStored(
-          store.handleEvent(TASK_ID, 5, {
-            type: "qa.started",
-            queueEntryId: "qa-queue-1",
-            attemptId: "qa-attempt-1",
-          }),
-        );
+        startNext(store, 5, "qa-attempt-1");
 
         const finished = expectStored(
           store.handleEvent(TASK_ID, 6, {
@@ -302,8 +266,7 @@ describe("WorkflowStore", () => {
 
       expect(
         store.handleEvent(TASK_ID, 1, {
-          type: "software.started",
-          queueEntryId: "software-queue-1",
+          type: "software.prepped",
           attemptId: "software-attempt-1",
         }),
       ).toEqual({ accepted: false, reason: "version_mismatch" });
@@ -317,16 +280,87 @@ describe("WorkflowStore", () => {
     });
   });
 
-  it("rolls back a transition when its automatic queue insert fails", () => {
-    withStore(["duplicate-queue", "duplicate-queue"], ({ store }) => {
-      store.receiveTask(TASK_ID, "S");
-      expectStored(
-        store.handleEvent(TASK_ID, 2, {
-          type: "software.started",
-          queueEntryId: "duplicate-queue",
-          attemptId: "software-attempt-1",
-        }),
+  it("claims, releases, reclaims, and starts queued work", () => {
+    withStore(["software-queue-1", "claim-1", "claim-2"], ({ store }) => {
+      store.receiveTask(TASK_ID, "M");
+
+      const firstClaim = expectClaim(store.claimNext());
+
+      expect(firstClaim).toEqual({
+        id: "software-queue-1",
+        taskId: TASK_ID,
+        workType: "software",
+        status: "claimed",
+        claimId: "claim-1",
+        createdAt: NOW,
+        claimedAt: NOW,
+        consumedAt: null,
+        taskVersion: 2,
+      });
+      expect(store.claimNext()).toBeNull();
+      expect(store.releaseClaim("software-queue-1", "wrong-claim")).toBe(false);
+      expect(store.releaseClaim("software-queue-1", "claim-1")).toBe(true);
+
+      const secondClaim = expectClaim(store.claimNext());
+      expect(secondClaim).toMatchObject({
+        id: "software-queue-1",
+        claimId: "claim-2",
+        status: "claimed",
+      });
+      expect(store.startClaim("software-queue-1", "wrong-claim", "software-attempt-1", 2)).toEqual({
+        accepted: false,
+        reason: "queue_claim_mismatch",
+      });
+      expect(store.startClaim("software-queue-1", "claim-2", "software-attempt-1", 1)).toEqual({
+        accepted: false,
+        reason: "version_mismatch",
+      });
+
+      const implementing = expectStored(
+        store.startClaim("software-queue-1", "claim-2", "software-attempt-1", 2),
       );
+
+      expect(implementing).toMatchObject({
+        version: 3,
+        workflow: {
+          state: "implementing",
+          queueEntry: null,
+          activeAttempt: {
+            id: "software-attempt-1",
+            queueEntryId: "software-queue-1",
+            workType: "software",
+          },
+        },
+      });
+      expect(store.getTaskQueueEntries(TASK_ID)).toMatchObject([
+        {
+          id: "software-queue-1",
+          status: "consumed",
+          claimId: "claim-2",
+          claimedAt: NOW,
+          consumedAt: NOW,
+        },
+      ]);
+    });
+  });
+
+  it("claims queued entries in stable FIFO order", () => {
+    withStore(["queue-b", "queue-a", "claim-1"], ({ store }) => {
+      store.receiveTask("task-b", "S");
+      store.receiveTask("task-a", "S");
+
+      expect(store.claimNext()).toMatchObject({
+        id: "queue-a",
+        taskId: "task-a",
+        claimId: "claim-1",
+      });
+    });
+  });
+
+  it("rolls back a transition when its automatic queue insert fails", () => {
+    withStore(["duplicate-queue", "claim-1", "duplicate-queue"], ({ store }) => {
+      store.receiveTask(TASK_ID, "S");
+      startNext(store, 2, "software-attempt-1");
 
       expect(() =>
         store.handleEvent(TASK_ID, 3, {
@@ -368,11 +402,75 @@ describe("WorkflowStore", () => {
               "SELECT version, filename FROM schema_migrations",
             )
             .all(),
-        ).toEqual([{ version: 1, filename: "001_initial.sql" }]);
+        ).toEqual([
+          { version: 1, filename: "001_initial.sql" },
+          { version: 2, filename: "002_queue_claims.sql" },
+        ]);
       } finally {
         reopened.close();
       }
     });
+  });
+
+  it("migrates existing consumed queue entries without breaking their references", () => {
+    const directory = mkdtempSync(join(tmpdir(), "product-factory-migration-test-"));
+    const databasePath = join(directory, "factory.sqlite");
+    const legacy = new BetterSqlite3(databasePath);
+
+    try {
+      legacy.exec(readFileSync(new URL("./migrations/001_initial.sql", import.meta.url), "utf8"));
+      legacy.exec(`
+        CREATE TABLE schema_migrations (
+          version INTEGER PRIMARY KEY,
+          filename TEXT NOT NULL UNIQUE,
+          applied_at TEXT NOT NULL
+        ) STRICT;
+        INSERT INTO schema_migrations VALUES (1, '001_initial.sql', '${NOW}');
+        INSERT INTO tasks VALUES ('${TASK_ID}', 'M', 'implementing', 3, '${NOW}', '${NOW}');
+        INSERT INTO queue_entries
+          VALUES ('software-queue-1', '${TASK_ID}', 'software', 'consumed', '${NOW}', '${NOW}');
+        INSERT INTO attempts
+          VALUES (
+            'software-attempt-1',
+            '${TASK_ID}',
+            'software-queue-1',
+            'software',
+            'running',
+            '${NOW}',
+            NULL
+          );
+      `);
+    } finally {
+      legacy.close();
+    }
+
+    const migrated = openWorkflowDatabase(databasePath);
+
+    try {
+      const store = new WorkflowStore(migrated);
+
+      expect(store.getTaskQueueEntries(TASK_ID)).toMatchObject([
+        {
+          id: "software-queue-1",
+          status: "consumed",
+          claimId: "migrated:software-queue-1",
+          claimedAt: NOW,
+          consumedAt: NOW,
+        },
+      ]);
+      expect(store.getAttempts(TASK_ID)).toMatchObject([
+        {
+          id: "software-attempt-1",
+          queueEntryId: "software-queue-1",
+          status: "running",
+        },
+      ]);
+      expect(migrated.prepare<[], { table: string }>("PRAGMA foreign_key_check").all()).toEqual([]);
+      expect(foreignKeysEnabled(migrated)).toBe(1);
+    } finally {
+      migrated.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it("supports an in-memory database and default IDs and timestamps", () => {
@@ -473,6 +571,22 @@ function createIdSequence(ids: readonly string[]): () => string {
   };
 }
 
+function startNext(store: WorkflowStore, version: number, attemptId: string) {
+  const claim = expectClaim(store.claimNext());
+
+  return expectStored(store.startClaim(claim.id, claim.claimId, attemptId, version));
+}
+
+function expectClaim(claim: ReturnType<WorkflowStore["claimNext"]>) {
+  expect(claim).not.toBeNull();
+
+  if (!claim) {
+    throw new Error("Expected queued work to be claimed");
+  }
+
+  return claim;
+}
+
 function expectStored(
   result: ReturnType<WorkflowStore["handleEvent"]>,
 ): Extract<ReturnType<WorkflowStore["handleEvent"]>, { accepted: true }>["stored"] {
@@ -505,4 +619,14 @@ function journalMode(database: Database.Database): string {
   }
 
   return row.journal_mode;
+}
+
+function foreignKeysEnabled(database: Database.Database): number {
+  const row = database.prepare<[], { foreign_keys: number }>("PRAGMA foreign_keys").get();
+
+  if (!row) {
+    throw new Error("Expected SQLite foreign-key setting");
+  }
+
+  return row.foreign_keys;
 }

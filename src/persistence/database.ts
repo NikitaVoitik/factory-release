@@ -4,7 +4,10 @@ import { fileURLToPath } from "node:url";
 
 const MIGRATIONS_DIRECTORY = fileURLToPath(new URL("./migrations", import.meta.url));
 
-const MIGRATIONS = [{ version: 1, filename: "001_initial.sql" }] as const;
+const MIGRATIONS = [
+  { version: 1, filename: "001_initial.sql" },
+  { version: 2, filename: "002_queue_claims.sql" },
+] as const;
 
 export function openWorkflowDatabase(path: string): Database.Database {
   const database = new Database(path);
@@ -39,16 +42,21 @@ function migrate(database: Database.Database): void {
     }
 
     const sql = readFileSync(`${MIGRATIONS_DIRECTORY}/${filename}`, "utf8");
+    database.pragma("foreign_keys = OFF");
 
-    const applyMigration = database.transaction(() => {
-      database.exec(sql);
-      database
-        .prepare<[number, string, string]>(
-          "INSERT INTO schema_migrations (version, filename, applied_at) VALUES (?, ?, ?)",
-        )
-        .run(version, filename, new Date().toISOString());
-    });
+    try {
+      const applyMigration = database.transaction(() => {
+        database.exec(sql);
+        database
+          .prepare<[number, string, string]>(
+            "INSERT INTO schema_migrations (version, filename, applied_at) VALUES (?, ?, ?)",
+          )
+          .run(version, filename, new Date().toISOString());
+      });
 
-    applyMigration();
+      applyMigration();
+    } finally {
+      database.pragma("foreign_keys = ON");
+    }
   }
 }
