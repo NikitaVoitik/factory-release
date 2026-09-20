@@ -3,6 +3,7 @@ const config = {
   coverageAnalysis: "perTest",
   mutate: [
     "src/config-values.ts",
+    "src/dispatcher/local-dispatcher.ts",
     "src/persistence/database.ts",
     "src/persistence/workflow-store.ts",
     "src/workflow/attempt.ts",
