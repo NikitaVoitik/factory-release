@@ -29,7 +29,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "better-sqlite3": "13.0.3"
+    "better-sqlite3": "13.0.3",
+    "drizzle-orm": "0.45.2"
   },
   "devDependencies": {
     "@oxlint/plugins": "1.83.0",

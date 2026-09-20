@@ -1,6 +1,8 @@
 import Database from "better-sqlite3";
+import { drizzle, type BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import * as schema from "./schema.ts";
 
 const MIGRATIONS_DIRECTORY = fileURLToPath(new URL("./migrations", import.meta.url));
 
@@ -9,7 +11,11 @@ const MIGRATIONS = [
   { version: 2, filename: "002_queue_claims.sql" },
 ] as const;
 
-export function openWorkflowDatabase(path: string): Database.Database {
+export type WorkflowDatabase = BetterSQLite3Database<typeof schema> & {
+  readonly $client: Database.Database;
+};
+
+export function openWorkflowDatabase(path: string): WorkflowDatabase {
   const database = new Database(path);
   database.pragma("foreign_keys = ON");
   database.pragma("busy_timeout = 5000");
@@ -17,7 +23,7 @@ export function openWorkflowDatabase(path: string): Database.Database {
 
   migrate(database);
 
-  return database;
+  return drizzle(database, { schema });
 }
 
 function migrate(database: Database.Database): void {

@@ -1,10 +1,9 @@
 import BetterSqlite3 from "better-sqlite3";
-import type Database from "better-sqlite3";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { openWorkflowDatabase } from "./database.ts";
+import { openWorkflowDatabase, type WorkflowDatabase } from "./database.ts";
 import { WorkflowStore } from "./workflow-store.ts";
 
 const TASK_ID = "task-1";
@@ -387,7 +386,7 @@ describe("WorkflowStore", () => {
       const store = new WorkflowStore(database, createIdSequence(["software-queue-1"]), () => NOW);
       store.receiveTask(TASK_ID, "XS");
       expect(journalMode(database)).toBe("wal");
-      database.close();
+      database.$client.close();
 
       const reopened = openWorkflowDatabase(databasePath);
 
@@ -397,7 +396,7 @@ describe("WorkflowStore", () => {
           workflow: { state: "software_queued" },
         });
         expect(
-          reopened
+          reopened.$client
             .prepare<[], { version: number; filename: string }>(
               "SELECT version, filename FROM schema_migrations",
             )
@@ -407,7 +406,7 @@ describe("WorkflowStore", () => {
           { version: 2, filename: "002_queue_claims.sql" },
         ]);
       } finally {
-        reopened.close();
+        reopened.$client.close();
       }
     });
   });
@@ -465,10 +464,12 @@ describe("WorkflowStore", () => {
           status: "running",
         },
       ]);
-      expect(migrated.prepare<[], { table: string }>("PRAGMA foreign_key_check").all()).toEqual([]);
+      expect(
+        migrated.$client.prepare<[], { table: string }>("PRAGMA foreign_key_check").all(),
+      ).toEqual([]);
       expect(foreignKeysEnabled(migrated)).toBe(1);
     } finally {
-      migrated.close();
+      migrated.$client.close();
       rmSync(directory, { recursive: true, force: true });
     }
   });
@@ -492,7 +493,7 @@ describe("WorkflowStore", () => {
       expect(storeTimestamp(database)).toMatch(/^\d{4}-\d{2}-\d{2}T/u);
       expect(journalMode(database)).toBe("memory");
     } finally {
-      database.close();
+      database.$client.close();
     }
   });
 
@@ -501,7 +502,7 @@ describe("WorkflowStore", () => {
       store.receiveTask(TASK_ID, "M");
 
       expect(() =>
-        database
+        database.$client
           .prepare(
             `INSERT INTO queue_entries
                (id, task_id, work_type, status, created_at)
@@ -510,7 +511,7 @@ describe("WorkflowStore", () => {
           .run(TASK_ID, NOW),
       ).toThrow(/CHECK constraint failed/u);
       expect(() =>
-        database
+        database.$client
           .prepare(
             `INSERT INTO queue_entries
                (id, task_id, work_type, status, created_at)
@@ -523,12 +524,12 @@ describe("WorkflowStore", () => {
 });
 
 interface StoreFixture {
-  readonly database: Database.Database;
+  readonly database: WorkflowDatabase;
   readonly store: WorkflowStore;
 }
 
 interface DatabaseFixture {
-  readonly database: Database.Database;
+  readonly database: WorkflowDatabase;
   readonly databasePath: string;
 }
 
@@ -547,8 +548,8 @@ function withDatabase(run: (fixture: DatabaseFixture) => void): void {
   try {
     run({ database, databasePath });
   } finally {
-    if (database.open) {
-      database.close();
+    if (database.$client.open) {
+      database.$client.close();
     }
 
     rmSync(directory, { recursive: true, force: true });
@@ -599,8 +600,8 @@ function expectStored(
   return result.stored;
 }
 
-function storeTimestamp(database: Database.Database): string {
-  const row = database
+function storeTimestamp(database: WorkflowDatabase): string {
+  const row = database.$client
     .prepare<[], { created_at: string }>("SELECT created_at FROM tasks WHERE id = 'task-1'")
     .get();
 
@@ -611,8 +612,8 @@ function storeTimestamp(database: Database.Database): string {
   return row.created_at;
 }
 
-function journalMode(database: Database.Database): string {
-  const row = database.prepare<[], { journal_mode: string }>("PRAGMA journal_mode").get();
+function journalMode(database: WorkflowDatabase): string {
+  const row = database.$client.prepare<[], { journal_mode: string }>("PRAGMA journal_mode").get();
 
   if (!row) {
     throw new Error("Expected SQLite journal mode");
@@ -621,8 +622,8 @@ function journalMode(database: Database.Database): string {
   return row.journal_mode;
 }
 
-function foreignKeysEnabled(database: Database.Database): number {
-  const row = database.prepare<[], { foreign_keys: number }>("PRAGMA foreign_keys").get();
+function foreignKeysEnabled(database: WorkflowDatabase): number {
+  const row = database.$client.prepare<[], { foreign_keys: number }>("PRAGMA foreign_keys").get();
 
   if (!row) {
     throw new Error("Expected SQLite foreign-key setting");

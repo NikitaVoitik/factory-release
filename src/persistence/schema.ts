@@ -1,0 +1,121 @@
+import { sql } from "drizzle-orm";
+import { check, index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import type { Complexity, TaskState, WorkType } from "../workflow/workflow.ts";
+import type { AttemptStatus, QueueEntryStatus } from "./types.ts";
+
+const COMPLEXITIES = ["XS", "S", "S+", "M", "L", "XL"] as const satisfies readonly Complexity[];
+
+const TASK_STATES = [
+  "received",
+  "software_queued",
+  "implementing",
+  "prepped",
+  "qa_queued",
+  "in_qa",
+  "qa_failed",
+  "qa_passed",
+  "blocked",
+] as const satisfies readonly TaskState[];
+
+const WORK_TYPES = ["software", "qa"] as const satisfies readonly WorkType[];
+
+const QUEUE_ENTRY_STATUSES = [
+  "queued",
+  "claimed",
+  "consumed",
+] as const satisfies readonly QueueEntryStatus[];
+
+const ATTEMPT_STATUSES = [
+  "running",
+  "succeeded",
+  "failed",
+  "blocked",
+] as const satisfies readonly AttemptStatus[];
+
+export const tasks = sqliteTable("tasks", {
+  id: text().primaryKey(),
+  complexity: text({ enum: COMPLEXITIES }).notNull(),
+  state: text({ enum: TASK_STATES }).notNull(),
+  version: integer().notNull(),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const queueEntries = sqliteTable(
+  "queue_entries",
+  {
+    id: text().primaryKey(),
+    taskId: text("task_id")
+      .notNull()
+      .references(() => tasks.id),
+    workType: text("work_type", { enum: WORK_TYPES }).notNull(),
+    status: text({ enum: QUEUE_ENTRY_STATUSES }).notNull(),
+    claimId: text("claim_id"),
+    createdAt: text("created_at").notNull(),
+    claimedAt: text("claimed_at"),
+    consumedAt: text("consumed_at"),
+  },
+  (table) => [
+    check(
+      "queue_claim_matches_status",
+      sql`(
+        (${table.status} = 'queued' AND ${table.claimId} IS NULL AND ${table.claimedAt} IS NULL)
+        OR (
+          ${table.status} IN ('claimed', 'consumed')
+          AND ${table.claimId} IS NOT NULL
+          AND ${table.claimedAt} IS NOT NULL
+        )
+      )`,
+    ),
+    uniqueIndex("one_active_queue_entry_per_task")
+      .on(table.taskId)
+      .where(sql`${table.status} IN ('queued', 'claimed')`),
+    uniqueIndex("unique_queue_claim")
+      .on(table.claimId)
+      .where(sql`${table.claimId} IS NOT NULL`),
+  ],
+);
+
+export const attempts = sqliteTable(
+  "attempts",
+  {
+    id: text().primaryKey(),
+    taskId: text("task_id")
+      .notNull()
+      .references(() => tasks.id),
+    queueEntryId: text("queue_entry_id")
+      .notNull()
+      .unique()
+      .references(() => queueEntries.id),
+    workType: text("work_type", { enum: WORK_TYPES }).notNull(),
+    status: text({ enum: ATTEMPT_STATUSES }).notNull(),
+    startedAt: text("started_at").notNull(),
+    finishedAt: text("finished_at"),
+  },
+  (table) => [
+    uniqueIndex("one_running_attempt_per_task")
+      .on(table.taskId)
+      .where(sql`${table.status} = 'running'`),
+  ],
+);
+
+export const transitions = sqliteTable(
+  "transitions",
+  {
+    id: integer().primaryKey(),
+    taskId: text("task_id")
+      .notNull()
+      .references(() => tasks.id),
+    taskVersion: integer("task_version").notNull(),
+    eventType: text("event_type").notNull(),
+    fromState: text("from_state", { enum: TASK_STATES }),
+    toState: text("to_state", { enum: TASK_STATES }).notNull(),
+    queueEntryId: text("queue_entry_id").references(() => queueEntries.id),
+    attemptId: text("attempt_id").references(() => attempts.id),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("unique_task_version").on(table.taskId, table.taskVersion),
+    index("transitions_by_task").on(table.taskId, table.taskVersion),
+  ],
+);

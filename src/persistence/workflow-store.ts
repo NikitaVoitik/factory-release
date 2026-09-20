@@ -1,22 +1,21 @@
-import type Database from "better-sqlite3";
+import { and, asc, eq, inArray } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import {
   createWorkflow,
   transitionWorkflow,
-  type ActiveAttempt,
   type Complexity,
   type NextAction,
-  type QueueEntry,
   type TaskState,
   type TransitionRejection,
   type Workflow,
   type WorkflowEvent,
   type WorkType,
 } from "../workflow/workflow.ts";
+import type { WorkflowDatabase } from "./database.ts";
+import { attempts, queueEntries, tasks, transitions } from "./schema.ts";
+import type { AttemptStatus, QueueEntryStatus } from "./types.ts";
 
-export type QueueEntryStatus = "queued" | "claimed" | "consumed";
-
-export type AttemptStatus = "running" | "succeeded" | "failed" | "blocked";
+export type { AttemptStatus, QueueEntryStatus } from "./types.ts";
 
 export interface StoredWorkflow {
   readonly workflow: Workflow;
@@ -89,59 +88,13 @@ type CreateId = () => string;
 
 type ReadClock = () => string;
 
-interface TaskRow {
-  readonly id: string;
-  readonly complexity: Complexity;
-  readonly state: TaskState;
-  readonly version: number;
-  readonly created_at: string;
-  readonly updated_at: string;
-}
-
-interface QueueEntryRow {
-  readonly id: string;
-  readonly task_id: string;
-  readonly work_type: WorkType;
-  readonly status: QueueEntryStatus;
-  readonly claim_id: string | null;
-  readonly created_at: string;
-  readonly claimed_at: string | null;
-  readonly consumed_at: string | null;
-}
-
-interface ClaimableQueueEntryRow extends QueueEntryRow {
-  readonly task_version: number;
-}
-
-interface AttemptRow {
-  readonly id: string;
-  readonly task_id: string;
-  readonly queue_entry_id: string;
-  readonly work_type: WorkType;
-  readonly status: AttemptStatus;
-  readonly started_at: string;
-  readonly finished_at: string | null;
-}
-
-interface TransitionRow {
-  readonly id: number;
-  readonly task_id: string;
-  readonly task_version: number;
-  readonly event_type: string;
-  readonly from_state: TaskState | null;
-  readonly to_state: TaskState;
-  readonly queue_entry_id: string | null;
-  readonly attempt_id: string | null;
-  readonly created_at: string;
-}
-
 export class WorkflowStore {
-  readonly #database: Database.Database;
+  readonly #database: WorkflowDatabase;
   readonly #createId: CreateId;
   readonly #readClock: ReadClock;
 
   constructor(
-    database: Database.Database,
+    database: WorkflowDatabase,
     createId: CreateId = randomUUID,
     readClock: ReadClock = () => new Date().toISOString(),
   ) {
@@ -151,82 +104,89 @@ export class WorkflowStore {
   }
 
   receiveTask(taskId: string, complexity: Complexity): StoredWorkflow {
-    const receive = this.#database.transaction(() => {
+    return this.#database.transaction(() => {
       const created = createWorkflow(taskId, complexity);
 
       const now = this.#readClock();
       this.#database
-        .prepare<[string, Complexity, TaskState, number, string, string]>(
-          `INSERT INTO tasks (id, complexity, state, version, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-        )
-        .run(taskId, complexity, created.workflow.state, 1, now, now);
+        .insert(tasks)
+        .values({
+          id: taskId,
+          complexity,
+          state: created.workflow.state,
+          version: 1,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run();
       this.#insertTransition(taskId, 1, "task.created", null, created.workflow.state, null, null);
 
       return this.#settleNextAction(taskId, 1, created.workflow, created.nextAction);
     });
-
-    return receive();
   }
 
   handleEvent(taskId: string, expectedVersion: number, event: StoreEvent): StoredTransitionResult {
-    const handle = this.#database.transaction(() =>
-      this.#applyEvent(taskId, expectedVersion, event),
-    );
-
-    return handle();
+    return this.#database.transaction(() => this.#applyEvent(taskId, expectedVersion, event));
   }
 
   claimNext(): QueueClaim | null {
-    const claim = this.#database.transaction((): QueueClaim | null => {
-      const entry = this.#database
-        .prepare<[], ClaimableQueueEntryRow>(
-          `SELECT queue_entries.id, queue_entries.task_id, queue_entries.work_type,
-                  queue_entries.status, queue_entries.claim_id, queue_entries.created_at,
-                  queue_entries.claimed_at, queue_entries.consumed_at,
-                  tasks.version AS task_version
-           FROM queue_entries
-           JOIN tasks ON tasks.id = queue_entries.task_id
-           WHERE queue_entries.status = 'queued'
-           ORDER BY queue_entries.created_at, queue_entries.id
-           LIMIT 1`,
-        )
-        .get();
+    return this.#database.transaction(
+      (): QueueClaim | null => {
+        const entry = this.#database
+          .select({
+            id: queueEntries.id,
+            taskId: queueEntries.taskId,
+            workType: queueEntries.workType,
+            status: queueEntries.status,
+            claimId: queueEntries.claimId,
+            createdAt: queueEntries.createdAt,
+            claimedAt: queueEntries.claimedAt,
+            consumedAt: queueEntries.consumedAt,
+            taskVersion: tasks.version,
+          })
+          .from(queueEntries)
+          .innerJoin(tasks, eq(tasks.id, queueEntries.taskId))
+          .where(eq(queueEntries.status, "queued"))
+          .orderBy(asc(queueEntries.createdAt), asc(queueEntries.id))
+          .limit(1)
+          .get();
 
-      if (!entry) {
-        return null;
-      }
+        if (!entry) {
+          return null;
+        }
 
-      const claimId = this.#createId();
-      const claimedAt = this.#readClock();
-      this.#database
-        .prepare<[string, string, string]>(
-          `UPDATE queue_entries
-           SET status = 'claimed', claim_id = ?, claimed_at = ?
-           WHERE id = ? AND status = 'queued'`,
-        )
-        .run(claimId, claimedAt, entry.id);
+        const claimId = this.#createId();
+        const claimedAt = this.#readClock();
+        this.#database
+          .update(queueEntries)
+          .set({ status: "claimed", claimId, claimedAt })
+          .where(and(eq(queueEntries.id, entry.id), eq(queueEntries.status, "queued")))
+          .run();
 
-      return {
-        ...toQueueEntryRecord(entry),
-        status: "claimed",
-        claimId,
-        claimedAt,
-        taskVersion: entry.task_version,
-      };
-    });
-
-    return claim.immediate();
+        return {
+          ...entry,
+          status: "claimed",
+          claimId,
+          claimedAt,
+          taskVersion: entry.taskVersion,
+        };
+      },
+      { behavior: "immediate" },
+    );
   }
 
   releaseClaim(queueEntryId: string, claimId: string): boolean {
     const released = this.#database
-      .prepare<[string, string]>(
-        `UPDATE queue_entries
-         SET status = 'queued', claim_id = NULL, claimed_at = NULL
-         WHERE id = ? AND claim_id = ? AND status = 'claimed'`,
+      .update(queueEntries)
+      .set({ status: "queued", claimId: null, claimedAt: null })
+      .where(
+        and(
+          eq(queueEntries.id, queueEntryId),
+          eq(queueEntries.claimId, claimId),
+          eq(queueEntries.status, "claimed"),
+        ),
       )
-      .run(queueEntryId, claimId);
+      .run();
 
     return released.changes === 1;
   }
@@ -237,64 +197,69 @@ export class WorkflowStore {
     attemptId: string,
     expectedVersion: number,
   ): StoredTransitionResult {
-    const start = this.#database.transaction((): StoredTransitionResult => {
-      const entry = this.#database
-        .prepare<[string, string], QueueEntryRow>(
-          `SELECT id, task_id, work_type, status, claim_id, created_at, claimed_at, consumed_at
-           FROM queue_entries
-           WHERE id = ? AND claim_id = ? AND status = 'claimed'`,
-        )
-        .get(queueEntryId, claimId);
+    return this.#database.transaction(
+      (): StoredTransitionResult => {
+        const entry = this.#database
+          .select()
+          .from(queueEntries)
+          .where(
+            and(
+              eq(queueEntries.id, queueEntryId),
+              eq(queueEntries.claimId, claimId),
+              eq(queueEntries.status, "claimed"),
+            ),
+          )
+          .get();
 
-      if (!entry) {
-        return { accepted: false, reason: "queue_claim_mismatch" };
-      }
+        if (!entry) {
+          return { accepted: false, reason: "queue_claim_mismatch" };
+        }
 
-      const event: StartEvent =
-        entry.work_type === "software"
-          ? { type: "software.started", queueEntryId, attemptId }
-          : { type: "qa.started", queueEntryId, attemptId };
+        const event: StartEvent =
+          entry.workType === "software"
+            ? { type: "software.started", queueEntryId, attemptId }
+            : { type: "qa.started", queueEntryId, attemptId };
 
-      return this.#applyEvent(entry.task_id, expectedVersion, event);
-    });
-
-    return start.immediate();
+        return this.#applyEvent(entry.taskId, expectedVersion, event);
+      },
+      { behavior: "immediate" },
+    );
   }
 
   getWorkflow(taskId: string): StoredWorkflow | null {
-    const task = this.#database
-      .prepare<[string], TaskRow>(
-        "SELECT id, complexity, state, version, created_at, updated_at FROM tasks WHERE id = ?",
-      )
-      .get(taskId);
+    const task = this.#database.select().from(tasks).where(eq(tasks.id, taskId)).get();
 
     if (!task) {
       return null;
     }
 
     const queueEntry = this.#database
-      .prepare<[string], QueueEntryRow>(
-        `SELECT id, task_id, work_type, status, claim_id, created_at, claimed_at, consumed_at
-         FROM queue_entries
-         WHERE task_id = ? AND status IN ('queued', 'claimed')`,
+      .select()
+      .from(queueEntries)
+      .where(
+        and(eq(queueEntries.taskId, taskId), inArray(queueEntries.status, ["queued", "claimed"])),
       )
-      .get(taskId);
+      .get();
 
     const activeAttempt = this.#database
-      .prepare<[string], AttemptRow>(
-        `SELECT id, task_id, queue_entry_id, work_type, status, started_at, finished_at
-         FROM attempts
-         WHERE task_id = ? AND status = 'running'`,
-      )
-      .get(taskId);
+      .select()
+      .from(attempts)
+      .where(and(eq(attempts.taskId, taskId), eq(attempts.status, "running")))
+      .get();
 
     return {
       workflow: {
         taskId: task.id,
         complexity: task.complexity,
         state: task.state,
-        queueEntry: queueEntry ? toQueueEntry(queueEntry) : null,
-        activeAttempt: activeAttempt ? toActiveAttempt(activeAttempt) : null,
+        queueEntry: queueEntry ? { id: queueEntry.id, workType: queueEntry.workType } : null,
+        activeAttempt: activeAttempt
+          ? {
+              id: activeAttempt.id,
+              workType: activeAttempt.workType,
+              queueEntryId: activeAttempt.queueEntryId,
+            }
+          : null,
       },
       version: task.version,
     };
@@ -302,51 +267,38 @@ export class WorkflowStore {
 
   getTaskHistory(taskId: string): readonly TransitionRecord[] {
     return this.#database
-      .prepare<[string], TransitionRow>(
-        `SELECT id, task_id, task_version, event_type, from_state, to_state,
-                queue_entry_id, attempt_id, created_at
-         FROM transitions
-         WHERE task_id = ?
-         ORDER BY task_version`,
-      )
-      .all(taskId)
-      .map(toTransitionRecord);
+      .select()
+      .from(transitions)
+      .where(eq(transitions.taskId, taskId))
+      .orderBy(asc(transitions.taskVersion))
+      .all();
   }
 
   getQueuedEntries(): readonly QueueEntryRecord[] {
     return this.#database
-      .prepare<[], QueueEntryRow>(
-        `SELECT id, task_id, work_type, status, claim_id, created_at, claimed_at, consumed_at
-         FROM queue_entries
-         WHERE status = 'queued'
-         ORDER BY created_at, id`,
-      )
-      .all()
-      .map(toQueueEntryRecord);
+      .select()
+      .from(queueEntries)
+      .where(eq(queueEntries.status, "queued"))
+      .orderBy(asc(queueEntries.createdAt), asc(queueEntries.id))
+      .all();
   }
 
   getTaskQueueEntries(taskId: string): readonly QueueEntryRecord[] {
     return this.#database
-      .prepare<[string], QueueEntryRow>(
-        `SELECT id, task_id, work_type, status, claim_id, created_at, claimed_at, consumed_at
-         FROM queue_entries
-         WHERE task_id = ?
-         ORDER BY created_at, id`,
-      )
-      .all(taskId)
-      .map(toQueueEntryRecord);
+      .select()
+      .from(queueEntries)
+      .where(eq(queueEntries.taskId, taskId))
+      .orderBy(asc(queueEntries.createdAt), asc(queueEntries.id))
+      .all();
   }
 
   getAttempts(taskId: string): readonly AttemptRecord[] {
     return this.#database
-      .prepare<[string], AttemptRow>(
-        `SELECT id, task_id, queue_entry_id, work_type, status, started_at, finished_at
-         FROM attempts
-         WHERE task_id = ?
-         ORDER BY started_at, id`,
-      )
-      .all(taskId)
-      .map(toAttemptRecord);
+      .select()
+      .from(attempts)
+      .where(eq(attempts.taskId, taskId))
+      .orderBy(asc(attempts.startedAt), asc(attempts.id))
+      .all();
   }
 
   #applyEvent(
@@ -407,11 +359,15 @@ export class WorkflowStore {
     const queueEntryId = this.#createId();
     const now = this.#readClock();
     this.#database
-      .prepare<[string, string, WorkType, QueueEntryStatus, string]>(
-        `INSERT INTO queue_entries (id, task_id, work_type, status, created_at)
-         VALUES (?, ?, ?, ?, ?)`,
-      )
-      .run(queueEntryId, taskId, nextAction.workType, "queued", now);
+      .insert(queueEntries)
+      .values({
+        id: queueEntryId,
+        taskId,
+        workType: nextAction.workType,
+        status: "queued",
+        createdAt: now,
+      })
+      .run();
 
     const queuedEvent: WorkflowEvent =
       nextAction.workType === "software"
@@ -444,26 +400,27 @@ export class WorkflowStore {
 
     if (event.type === "software.started" || event.type === "qa.started") {
       this.#database
-        .prepare<[string, string, string]>(
-          `UPDATE queue_entries
-           SET status = 'consumed', consumed_at = ?
-           WHERE id = ? AND task_id = ? AND status = 'claimed'`,
+        .update(queueEntries)
+        .set({ status: "consumed", consumedAt: now })
+        .where(
+          and(
+            eq(queueEntries.id, event.queueEntryId),
+            eq(queueEntries.taskId, taskId),
+            eq(queueEntries.status, "claimed"),
+          ),
         )
-        .run(now, event.queueEntryId, taskId);
+        .run();
       this.#database
-        .prepare<[string, string, string, WorkType, AttemptStatus, string]>(
-          `INSERT INTO attempts
-             (id, task_id, queue_entry_id, work_type, status, started_at)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          event.attemptId,
+        .insert(attempts)
+        .values({
+          id: event.attemptId,
           taskId,
-          event.queueEntryId,
-          event.type === "software.started" ? "software" : "qa",
-          "running",
-          now,
-        );
+          queueEntryId: event.queueEntryId,
+          workType: event.type === "software.started" ? "software" : "qa",
+          status: "running",
+          startedAt: now,
+        })
+        .run();
 
       return;
     }
@@ -471,20 +428,24 @@ export class WorkflowStore {
     const attemptStatus = completedAttemptStatus(event);
 
     this.#database
-      .prepare<[AttemptStatus, string, string, string]>(
-        `UPDATE attempts
-         SET status = ?, finished_at = ?
-         WHERE id = ? AND task_id = ? AND status = 'running'`,
+      .update(attempts)
+      .set({ status: attemptStatus, finishedAt: now })
+      .where(
+        and(
+          eq(attempts.id, event.attemptId),
+          eq(attempts.taskId, taskId),
+          eq(attempts.status, "running"),
+        ),
       )
-      .run(attemptStatus, now, event.attemptId, taskId);
+      .run();
   }
 
   #updateTask(taskId: string, state: TaskState, version: number): void {
     this.#database
-      .prepare<[TaskState, number, string, string]>(
-        "UPDATE tasks SET state = ?, version = ?, updated_at = ? WHERE id = ?",
-      )
-      .run(state, version, this.#readClock(), taskId);
+      .update(tasks)
+      .set({ state, version, updatedAt: this.#readClock() })
+      .where(eq(tasks.id, taskId))
+      .run();
   }
 
   #insertTransition(
@@ -497,15 +458,8 @@ export class WorkflowStore {
     attemptId: string | null,
   ): void {
     this.#database
-      .prepare<
-        [string, number, string, TaskState | null, TaskState, string | null, string | null, string]
-      >(
-        `INSERT INTO transitions
-           (task_id, task_version, event_type, from_state, to_state,
-            queue_entry_id, attempt_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
+      .insert(transitions)
+      .values({
         taskId,
         taskVersion,
         eventType,
@@ -513,8 +467,9 @@ export class WorkflowStore {
         toState,
         queueEntryId,
         attemptId,
-        this.#readClock(),
-      );
+        createdAt: this.#readClock(),
+      })
+      .run();
   }
 }
 
@@ -540,55 +495,4 @@ function completedAttemptStatus(event: StoreEvent): Exclude<AttemptStatus, "runn
 
   /* v8 ignore next -- compile-time exhaustiveness guard */
   return event;
-}
-
-function toQueueEntry(row: QueueEntryRow): QueueEntry {
-  return { id: row.id, workType: row.work_type };
-}
-
-function toActiveAttempt(row: AttemptRow): ActiveAttempt {
-  return {
-    id: row.id,
-    workType: row.work_type,
-    queueEntryId: row.queue_entry_id,
-  };
-}
-
-function toQueueEntryRecord(row: QueueEntryRow): QueueEntryRecord {
-  return {
-    id: row.id,
-    taskId: row.task_id,
-    workType: row.work_type,
-    status: row.status,
-    claimId: row.claim_id,
-    createdAt: row.created_at,
-    claimedAt: row.claimed_at,
-    consumedAt: row.consumed_at,
-  };
-}
-
-function toAttemptRecord(row: AttemptRow): AttemptRecord {
-  return {
-    id: row.id,
-    taskId: row.task_id,
-    queueEntryId: row.queue_entry_id,
-    workType: row.work_type,
-    status: row.status,
-    startedAt: row.started_at,
-    finishedAt: row.finished_at,
-  };
-}
-
-function toTransitionRecord(row: TransitionRow): TransitionRecord {
-  return {
-    id: row.id,
-    taskId: row.task_id,
-    taskVersion: row.task_version,
-    eventType: row.event_type,
-    fromState: row.from_state,
-    toState: row.to_state,
-    queueEntryId: row.queue_entry_id,
-    attemptId: row.attempt_id,
-    createdAt: row.created_at,
-  };
 }

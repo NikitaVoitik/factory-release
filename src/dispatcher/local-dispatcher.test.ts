@@ -1,9 +1,8 @@
-import type Database from "better-sqlite3";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { openWorkflowDatabase } from "../persistence/database.ts";
+import { openWorkflowDatabase, type WorkflowDatabase } from "../persistence/database.ts";
 import { WorkflowStore } from "../persistence/workflow-store.ts";
 import { LocalDispatcher, type LaunchRequest, type WorkerLauncher } from "./local-dispatcher.ts";
 
@@ -242,7 +241,7 @@ class RecordingLauncher implements WorkerLauncher {
 }
 
 interface Fixture {
-  readonly database: Database.Database;
+  readonly database: WorkflowDatabase;
   readonly qaLauncher: RecordingLauncher;
   readonly softwareLauncher: RecordingLauncher;
   readonly store: WorkflowStore;
@@ -265,7 +264,7 @@ async function withFixture(
   try {
     await run(fixture);
   } finally {
-    database.close();
+    database.$client.close();
     rmSync(directory, { recursive: true, force: true });
   }
 }
