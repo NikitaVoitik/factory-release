@@ -11,7 +11,7 @@ export function queueQa(workflow: Workflow, queueEntryId: string): TransitionRes
     workflow: {
       ...workflow,
       state: "qa_queued",
-      queueEntry: { id: queueEntryId, phase: "qa" },
+      queueEntry: { id: queueEntryId, workType: "qa" },
     },
     nextAction: { type: "none" },
   };
@@ -50,7 +50,7 @@ export function failQa(workflow: Workflow, attemptId: string): TransitionResult 
       activeAttempt: null,
     },
     nextAction: needsAutomaticRepair(workflow.complexity)
-      ? { type: "enqueue", phase: "software" }
+      ? { type: "enqueue", workType: "software" }
       : { type: "wait_for_human" },
   };
 }

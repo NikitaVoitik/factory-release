@@ -3,22 +3,22 @@ import type {
   TransitionRejection,
   TransitionResult,
   Workflow,
-  WorkPhase,
+  WorkType,
 } from "./types.ts";
 
 export function startAttempt(
   workflow: Workflow,
-  phase: WorkPhase,
+  workType: WorkType,
   queueEntryId: string,
   attemptId: string,
 ): TransitionResult {
-  const expectedState = phase === "software" ? "software_queued" : "qa_queued";
+  const expectedState = workType === "software" ? "software_queued" : "qa_queued";
 
   if (workflow.state !== expectedState) {
     return reject("invalid_transition");
   }
 
-  if (!workflow.queueEntry || workflow.queueEntry.phase !== phase) {
+  if (!workflow.queueEntry || workflow.queueEntry.workType !== workType) {
     return reject("invalid_transition");
   }
 
@@ -30,9 +30,9 @@ export function startAttempt(
     accepted: true,
     workflow: {
       ...workflow,
-      state: phase === "software" ? "implementing" : "in_qa",
+      state: workType === "software" ? "implementing" : "in_qa",
       queueEntry: null,
-      activeAttempt: { id: attemptId, phase, queueEntryId },
+      activeAttempt: { id: attemptId, workType, queueEntryId },
     },
     nextAction: { type: "none" },
   };
@@ -41,14 +41,14 @@ export function startAttempt(
 export function validateAttempt(
   workflow: Workflow,
   expectedState: TaskState,
-  phase: WorkPhase,
+  workType: WorkType,
   attemptId: string,
 ): Extract<TransitionResult, { accepted: false }> | null {
   if (workflow.state !== expectedState) {
     return reject("invalid_transition");
   }
 
-  if (!workflow.activeAttempt || workflow.activeAttempt.phase !== phase) {
+  if (!workflow.activeAttempt || workflow.activeAttempt.workType !== workType) {
     return reject("invalid_transition");
   }
 

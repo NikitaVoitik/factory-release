@@ -13,10 +13,13 @@ export type {
   TransitionResult,
   Workflow,
   WorkflowEvent,
-  WorkPhase,
+  WorkType,
 } from "./types.ts";
 
-export function createWorkflow(taskId: string, complexity: Complexity): TransitionResult {
+export function createWorkflow(
+  taskId: string,
+  complexity: Complexity,
+): Extract<TransitionResult, { accepted: true }> {
   return {
     accepted: true,
     workflow: {
@@ -26,7 +29,7 @@ export function createWorkflow(taskId: string, complexity: Complexity): Transiti
       queueEntry: null,
       activeAttempt: null,
     },
-    nextAction: { type: "enqueue", phase: "software" },
+    nextAction: { type: "enqueue", workType: "software" },
   };
 }
 

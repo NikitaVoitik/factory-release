@@ -11,7 +11,7 @@ export function queueSoftware(workflow: Workflow, queueEntryId: string): Transit
     workflow: {
       ...workflow,
       state: "software_queued",
-      queueEntry: { id: queueEntryId, phase: "software" },
+      queueEntry: { id: queueEntryId, workType: "software" },
     },
     nextAction: { type: "none" },
   };
@@ -47,6 +47,6 @@ export function finishSoftware(
       state: "prepped",
       activeAttempt: null,
     },
-    nextAction: { type: "enqueue", phase: "qa" },
+    nextAction: { type: "enqueue", workType: "qa" },
   };
 }

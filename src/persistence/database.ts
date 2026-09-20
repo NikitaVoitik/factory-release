@@ -1,0 +1,54 @@
+import Database from "better-sqlite3";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
+const MIGRATIONS_DIRECTORY = fileURLToPath(new URL("./migrations", import.meta.url));
+
+const MIGRATIONS = [{ version: 1, filename: "001_initial.sql" }] as const;
+
+export function openWorkflowDatabase(path: string): Database.Database {
+  const database = new Database(path);
+  database.pragma("foreign_keys = ON");
+  database.pragma("busy_timeout = 5000");
+  database.pragma("journal_mode = WAL");
+
+  migrate(database);
+
+  return database;
+}
+
+function migrate(database: Database.Database): void {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version INTEGER PRIMARY KEY,
+      filename TEXT NOT NULL UNIQUE,
+      applied_at TEXT NOT NULL
+    ) STRICT;
+  `);
+
+  const appliedVersions = new Set(
+    database
+      .prepare<[], { version: number }>("SELECT version FROM schema_migrations")
+      .all()
+      .map((row) => row.version),
+  );
+
+  for (const { version, filename } of MIGRATIONS) {
+    if (appliedVersions.has(version)) {
+      continue;
+    }
+
+    const sql = readFileSync(`${MIGRATIONS_DIRECTORY}/${filename}`, "utf8");
+
+    const applyMigration = database.transaction(() => {
+      database.exec(sql);
+      database
+        .prepare<[number, string, string]>(
+          "INSERT INTO schema_migrations (version, filename, applied_at) VALUES (?, ?, ?)",
+        )
+        .run(version, filename, new Date().toISOString());
+    });
+
+    applyMigration();
+  }
+}

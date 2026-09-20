@@ -5,6 +5,8 @@ export default defineConfig({
     coverage: {
       include: [
         "src/config-values.ts",
+        "src/persistence/database.ts",
+        "src/persistence/workflow-store.ts",
         "src/workflow/attempt.ts",
         "src/workflow/qa.ts",
         "src/workflow/software.ts",

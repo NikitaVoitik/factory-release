@@ -1,6 +1,6 @@
 export type Complexity = "XS" | "S" | "S+" | "M" | "L" | "XL";
 
-export type WorkPhase = "software" | "qa";
+export type WorkType = "software" | "qa";
 
 export type TaskState =
   | "received"
@@ -15,12 +15,12 @@ export type TaskState =
 
 export interface QueueEntry {
   readonly id: string;
-  readonly phase: WorkPhase;
+  readonly workType: WorkType;
 }
 
 export interface ActiveAttempt {
   readonly id: string;
-  readonly phase: WorkPhase;
+  readonly workType: WorkType;
   readonly queueEntryId: string;
 }
 
@@ -78,7 +78,7 @@ export type NextAction =
     }
   | {
       readonly type: "enqueue";
-      readonly phase: WorkPhase;
+      readonly workType: WorkType;
     }
   | {
       readonly type: "wait_for_human";

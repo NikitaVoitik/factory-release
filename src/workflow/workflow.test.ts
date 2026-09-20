@@ -29,7 +29,7 @@ describe("workflow", () => {
         queueEntry: null,
         activeAttempt: null,
       },
-      nextAction: { type: "enqueue", phase: "software" },
+      nextAction: { type: "enqueue", workType: "software" },
     });
 
     const softwareQueued = apply(received.workflow, {
@@ -40,7 +40,7 @@ describe("workflow", () => {
     expect(softwareQueued).toMatchObject({
       workflow: {
         state: "software_queued",
-        queueEntry: { id: SOFTWARE_QUEUE_ID, phase: "software" },
+        queueEntry: { id: SOFTWARE_QUEUE_ID, workType: "software" },
         activeAttempt: null,
       },
       nextAction: { type: "none" },
@@ -58,7 +58,7 @@ describe("workflow", () => {
         queueEntry: null,
         activeAttempt: {
           id: SOFTWARE_ATTEMPT_ID,
-          phase: "software",
+          workType: "software",
           queueEntryId: SOFTWARE_QUEUE_ID,
         },
       },
@@ -76,7 +76,7 @@ describe("workflow", () => {
         queueEntry: null,
         activeAttempt: null,
       },
-      nextAction: { type: "enqueue", phase: "qa" },
+      nextAction: { type: "enqueue", workType: "qa" },
     });
 
     const qaQueued = apply(prepped.workflow, {
@@ -87,7 +87,7 @@ describe("workflow", () => {
     expect(qaQueued).toMatchObject({
       workflow: {
         state: "qa_queued",
-        queueEntry: { id: QA_QUEUE_ID, phase: "qa" },
+        queueEntry: { id: QA_QUEUE_ID, workType: "qa" },
         activeAttempt: null,
       },
       nextAction: { type: "none" },
@@ -104,7 +104,7 @@ describe("workflow", () => {
       queueEntry: null,
       activeAttempt: {
         id: QA_ATTEMPT_ID,
-        phase: "qa",
+        workType: "qa",
         queueEntryId: QA_QUEUE_ID,
       },
     });
@@ -135,7 +135,7 @@ describe("workflow", () => {
 
       expect(failed).toMatchObject({
         workflow: { state: "qa_failed", activeAttempt: null },
-        nextAction: { type: "enqueue", phase: "software" },
+        nextAction: { type: "enqueue", workType: "software" },
       });
 
       const repairQueued = apply(failed.workflow, {
@@ -145,7 +145,7 @@ describe("workflow", () => {
 
       expect(repairQueued.workflow).toMatchObject({
         state: "software_queued",
-        queueEntry: { id: "queue-software-2", phase: "software" },
+        queueEntry: { id: "queue-software-2", workType: "software" },
       });
     },
   );
@@ -203,23 +203,23 @@ describe("workflow", () => {
     ).toEqual({ accepted: false, reason: "queue_entry_mismatch" });
   });
 
-  it.each([{ queueEntry: null }, { queueEntry: { id: SOFTWARE_QUEUE_ID, phase: "qa" } }] as const)(
-    "rejects an inconsistent queued workflow: $queueEntry",
-    ({ queueEntry }) => {
-      const queued = {
-        ...queueInitialSoftware("M"),
-        queueEntry,
-      };
+  it.each([
+    { queueEntry: null },
+    { queueEntry: { id: SOFTWARE_QUEUE_ID, workType: "qa" } },
+  ] as const)("rejects an inconsistent queued workflow: $queueEntry", ({ queueEntry }) => {
+    const queued = {
+      ...queueInitialSoftware("M"),
+      queueEntry,
+    };
 
-      expect(
-        transitionWorkflow(queued, {
-          type: "software.started",
-          queueEntryId: SOFTWARE_QUEUE_ID,
-          attemptId: SOFTWARE_ATTEMPT_ID,
-        }),
-      ).toEqual({ accepted: false, reason: "invalid_transition" });
-    },
-  );
+    expect(
+      transitionWorkflow(queued, {
+        type: "software.started",
+        queueEntryId: SOFTWARE_QUEUE_ID,
+        attemptId: SOFTWARE_ATTEMPT_ID,
+      }),
+    ).toEqual({ accepted: false, reason: "invalid_transition" });
+  });
 
   it("rejects a queue entry attached to the wrong task state", () => {
     const receivedWithQueueEntry = {
@@ -252,7 +252,7 @@ describe("workflow", () => {
     {
       activeAttempt: {
         id: SOFTWARE_ATTEMPT_ID,
-        phase: "qa",
+        workType: "qa",
         queueEntryId: SOFTWARE_QUEUE_ID,
       },
     },
