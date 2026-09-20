@@ -89,26 +89,26 @@ type CreateId = () => string;
 type ReadClock = () => string;
 
 export class WorkflowStore {
-  readonly #database: WorkflowDatabase;
-  readonly #createId: CreateId;
-  readonly #readClock: ReadClock;
+  private readonly database: WorkflowDatabase;
+  private readonly createId: CreateId;
+  private readonly readClock: ReadClock;
 
   constructor(
     database: WorkflowDatabase,
     createId: CreateId = randomUUID,
     readClock: ReadClock = () => new Date().toISOString(),
   ) {
-    this.#database = database;
-    this.#createId = createId;
-    this.#readClock = readClock;
+    this.database = database;
+    this.createId = createId;
+    this.readClock = readClock;
   }
 
   receiveTask(taskId: string, complexity: Complexity): StoredWorkflow {
-    return this.#database.transaction(() => {
+    return this.database.transaction(() => {
       const created = createWorkflow(taskId, complexity);
 
-      const now = this.#readClock();
-      this.#database
+      const now = this.readClock();
+      this.database
         .insert(tasks)
         .values({
           id: taskId,
@@ -119,20 +119,20 @@ export class WorkflowStore {
           updatedAt: now,
         })
         .run();
-      this.#insertTransition(taskId, 1, "task.created", null, created.workflow.state, null, null);
+      this.insertTransition(taskId, 1, "task.created", null, created.workflow.state, null, null);
 
-      return this.#settleNextAction(taskId, 1, created.workflow, created.nextAction);
+      return this.settleNextAction(taskId, 1, created.workflow, created.nextAction);
     });
   }
 
   handleEvent(taskId: string, expectedVersion: number, event: StoreEvent): StoredTransitionResult {
-    return this.#database.transaction(() => this.#applyEvent(taskId, expectedVersion, event));
+    return this.database.transaction(() => this.applyEvent(taskId, expectedVersion, event));
   }
 
   claimNext(): QueueClaim | null {
-    return this.#database.transaction(
+    return this.database.transaction(
       (): QueueClaim | null => {
-        const entry = this.#database
+        const entry = this.database
           .select({
             id: queueEntries.id,
             taskId: queueEntries.taskId,
@@ -155,9 +155,9 @@ export class WorkflowStore {
           return null;
         }
 
-        const claimId = this.#createId();
-        const claimedAt = this.#readClock();
-        this.#database
+        const claimId = this.createId();
+        const claimedAt = this.readClock();
+        this.database
           .update(queueEntries)
           .set({ status: "claimed", claimId, claimedAt })
           .where(and(eq(queueEntries.id, entry.id), eq(queueEntries.status, "queued")))
@@ -176,7 +176,7 @@ export class WorkflowStore {
   }
 
   releaseClaim(queueEntryId: string, claimId: string): boolean {
-    const released = this.#database
+    const released = this.database
       .update(queueEntries)
       .set({ status: "queued", claimId: null, claimedAt: null })
       .where(
@@ -197,9 +197,9 @@ export class WorkflowStore {
     attemptId: string,
     expectedVersion: number,
   ): StoredTransitionResult {
-    return this.#database.transaction(
+    return this.database.transaction(
       (): StoredTransitionResult => {
-        const entry = this.#database
+        const entry = this.database
           .select()
           .from(queueEntries)
           .where(
@@ -220,20 +220,20 @@ export class WorkflowStore {
             ? { type: "software.started", queueEntryId, attemptId }
             : { type: "qa.started", queueEntryId, attemptId };
 
-        return this.#applyEvent(entry.taskId, expectedVersion, event);
+        return this.applyEvent(entry.taskId, expectedVersion, event);
       },
       { behavior: "immediate" },
     );
   }
 
   getWorkflow(taskId: string): StoredWorkflow | null {
-    const task = this.#database.select().from(tasks).where(eq(tasks.id, taskId)).get();
+    const task = this.database.select().from(tasks).where(eq(tasks.id, taskId)).get();
 
     if (!task) {
       return null;
     }
 
-    const queueEntry = this.#database
+    const queueEntry = this.database
       .select()
       .from(queueEntries)
       .where(
@@ -241,7 +241,7 @@ export class WorkflowStore {
       )
       .get();
 
-    const activeAttempt = this.#database
+    const activeAttempt = this.database
       .select()
       .from(attempts)
       .where(and(eq(attempts.taskId, taskId), eq(attempts.status, "running")))
@@ -266,7 +266,7 @@ export class WorkflowStore {
   }
 
   getTaskHistory(taskId: string): readonly TransitionRecord[] {
-    return this.#database
+    return this.database
       .select()
       .from(transitions)
       .where(eq(transitions.taskId, taskId))
@@ -275,7 +275,7 @@ export class WorkflowStore {
   }
 
   getQueuedEntries(): readonly QueueEntryRecord[] {
-    return this.#database
+    return this.database
       .select()
       .from(queueEntries)
       .where(eq(queueEntries.status, "queued"))
@@ -284,7 +284,7 @@ export class WorkflowStore {
   }
 
   getTaskQueueEntries(taskId: string): readonly QueueEntryRecord[] {
-    return this.#database
+    return this.database
       .select()
       .from(queueEntries)
       .where(eq(queueEntries.taskId, taskId))
@@ -293,7 +293,7 @@ export class WorkflowStore {
   }
 
   getAttempts(taskId: string): readonly AttemptRecord[] {
-    return this.#database
+    return this.database
       .select()
       .from(attempts)
       .where(eq(attempts.taskId, taskId))
@@ -301,7 +301,7 @@ export class WorkflowStore {
       .all();
   }
 
-  #applyEvent(
+  private applyEvent(
     taskId: string,
     expectedVersion: number,
     event: PersistedEvent,
@@ -322,10 +322,10 @@ export class WorkflowStore {
       return transitioned;
     }
 
-    this.#recordEventSideEffects(taskId, event);
+    this.recordEventSideEffects(taskId, event);
     const version = stored.version + 1;
-    this.#updateTask(taskId, transitioned.workflow.state, version);
-    this.#insertTransition(
+    this.updateTask(taskId, transitioned.workflow.state, version);
+    this.insertTransition(
       taskId,
       version,
       event.type,
@@ -337,7 +337,7 @@ export class WorkflowStore {
 
     return {
       accepted: true,
-      stored: this.#settleNextAction(
+      stored: this.settleNextAction(
         taskId,
         version,
         transitioned.workflow,
@@ -346,7 +346,7 @@ export class WorkflowStore {
     };
   }
 
-  #settleNextAction(
+  private settleNextAction(
     taskId: string,
     version: number,
     workflow: Workflow,
@@ -356,9 +356,9 @@ export class WorkflowStore {
       return { workflow, version };
     }
 
-    const queueEntryId = this.#createId();
-    const now = this.#readClock();
-    this.#database
+    const queueEntryId = this.createId();
+    const now = this.readClock();
+    this.database
       .insert(queueEntries)
       .values({
         id: queueEntryId,
@@ -381,8 +381,8 @@ export class WorkflowStore {
     }
 
     const queuedVersion = version + 1;
-    this.#updateTask(taskId, queued.workflow.state, queuedVersion);
-    this.#insertTransition(
+    this.updateTask(taskId, queued.workflow.state, queuedVersion);
+    this.insertTransition(
       taskId,
       queuedVersion,
       queuedEvent.type,
@@ -395,11 +395,11 @@ export class WorkflowStore {
     return { workflow: queued.workflow, version: queuedVersion };
   }
 
-  #recordEventSideEffects(taskId: string, event: PersistedEvent): void {
-    const now = this.#readClock();
+  private recordEventSideEffects(taskId: string, event: PersistedEvent): void {
+    const now = this.readClock();
 
     if (event.type === "software.started" || event.type === "qa.started") {
-      this.#database
+      this.database
         .update(queueEntries)
         .set({ status: "consumed", consumedAt: now })
         .where(
@@ -410,7 +410,7 @@ export class WorkflowStore {
           ),
         )
         .run();
-      this.#database
+      this.database
         .insert(attempts)
         .values({
           id: event.attemptId,
@@ -427,7 +427,7 @@ export class WorkflowStore {
 
     const attemptStatus = completedAttemptStatus(event);
 
-    this.#database
+    this.database
       .update(attempts)
       .set({ status: attemptStatus, finishedAt: now })
       .where(
@@ -440,15 +440,15 @@ export class WorkflowStore {
       .run();
   }
 
-  #updateTask(taskId: string, state: TaskState, version: number): void {
-    this.#database
+  private updateTask(taskId: string, state: TaskState, version: number): void {
+    this.database
       .update(tasks)
-      .set({ state, version, updatedAt: this.#readClock() })
+      .set({ state, version, updatedAt: this.readClock() })
       .where(eq(tasks.id, taskId))
       .run();
   }
 
-  #insertTransition(
+  private insertTransition(
     taskId: string,
     taskVersion: number,
     eventType: string,
@@ -457,7 +457,7 @@ export class WorkflowStore {
     queueEntryId: string | null,
     attemptId: string | null,
   ): void {
-    this.#database
+    this.database
       .insert(transitions)
       .values({
         taskId,
@@ -467,7 +467,7 @@ export class WorkflowStore {
         toState,
         queueEntryId,
         attemptId,
-        createdAt: this.#readClock(),
+        createdAt: this.readClock(),
       })
       .run();
   }

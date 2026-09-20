@@ -28,10 +28,10 @@ export type DispatchResult =
 type CreateId = () => string;
 
 export class LocalDispatcher {
-  readonly #store: WorkflowStore;
-  readonly #softwareLauncher: WorkerLauncher;
-  readonly #qaLauncher: WorkerLauncher;
-  readonly #createId: CreateId;
+  private readonly store: WorkflowStore;
+  private readonly softwareLauncher: WorkerLauncher;
+  private readonly qaLauncher: WorkerLauncher;
+  private readonly createId: CreateId;
 
   constructor(
     store: WorkflowStore,
@@ -39,26 +39,26 @@ export class LocalDispatcher {
     qaLauncher: WorkerLauncher,
     createId: CreateId = randomUUID,
   ) {
-    this.#store = store;
-    this.#softwareLauncher = softwareLauncher;
-    this.#qaLauncher = qaLauncher;
-    this.#createId = createId;
+    this.store = store;
+    this.softwareLauncher = softwareLauncher;
+    this.qaLauncher = qaLauncher;
+    this.createId = createId;
   }
 
   async dispatchNext(): Promise<DispatchResult> {
-    const claim = this.#store.claimNext();
+    const claim = this.store.claimNext();
 
     if (!claim) {
       return { type: "queue_empty" };
     }
 
-    const attemptId = this.#createId();
-    const launcher = claim.workType === "software" ? this.#softwareLauncher : this.#qaLauncher;
+    const attemptId = this.createId();
+    const launcher = claim.workType === "software" ? this.softwareLauncher : this.qaLauncher;
 
     try {
       await launcher.launch({ claim, attemptId });
     } catch (error) {
-      const released = this.#store.releaseClaim(claim.id, claim.claimId);
+      const released = this.store.releaseClaim(claim.id, claim.claimId);
 
       if (!released) {
         throw new Error("Worker launch failed and its queue claim could not be released", {
@@ -69,7 +69,7 @@ export class LocalDispatcher {
       throw error;
     }
 
-    const started = this.#store.startClaim(claim.id, claim.claimId, attemptId, claim.taskVersion);
+    const started = this.store.startClaim(claim.id, claim.claimId, attemptId, claim.taskVersion);
 
     if (!started.accepted) {
       throw new Error(`Started worker could not be recorded: ${started.reason}`);
