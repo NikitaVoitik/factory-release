@@ -140,7 +140,7 @@ describe("CodexQaAgent", () => {
     expect(prompt).toContain("Backend runtime: staging (server and parser together)");
     expect(prompt).toContain("Web URL: http://client.test");
     expect(prompt).toContain("API URL: http://api.test");
-    expect(prompt).toContain("Parser URL: http://parser.test");
+    expect(prompt).not.toContain("Parser URL:");
     expect(prompt).toContain("Pull request: https://github.com/product/client/pull/42");
     expect(prompt).toContain("Branch: factory/task-1");
     expect(prompt).toContain("Cards must load.");
@@ -217,7 +217,6 @@ function resolvedRuntime() {
   return {
     webUrl: "http://client.test",
     apiUrl: "http://api.test",
-    parserUrl: "http://parser.test",
   };
 }
 

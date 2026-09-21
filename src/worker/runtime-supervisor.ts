@@ -27,7 +27,6 @@ const RUNTIME_CONFIGURATION_SCHEMA = v.object({
           server: PROCESS_SPEC_SCHEMA,
           parser: PROCESS_SPEC_SCHEMA,
           api: ENDPOINT_SCHEMA,
-          parserEndpoint: ENDPOINT_SCHEMA,
         }),
       ),
     }),
@@ -36,7 +35,6 @@ const RUNTIME_CONFIGURATION_SCHEMA = v.object({
     v.object({
       web: ENDPOINT_SCHEMA,
       api: ENDPOINT_SCHEMA,
-      parser: ENDPOINT_SCHEMA,
     }),
   ),
 });
@@ -62,20 +60,17 @@ export interface RuntimeConfiguration {
       readonly server: RuntimeProcessSpec;
       readonly parser: RuntimeProcessSpec;
       readonly api: RuntimeEndpoint;
-      readonly parserEndpoint: RuntimeEndpoint;
     };
   };
   readonly staging?: {
     readonly web: RuntimeEndpoint;
     readonly api: RuntimeEndpoint;
-    readonly parser: RuntimeEndpoint;
   };
 }
 
 export interface ResolvedRuntime {
   readonly webUrl: string;
   readonly apiUrl: string;
-  readonly parserUrl: string;
 }
 
 export interface RunningRuntime extends ResolvedRuntime {
@@ -129,8 +124,8 @@ export class LocalRuntimeSupervisor implements RuntimeSupervisor {
       }
 
       await Promise.all(
-        [client.endpoint.readinessUrl, backend.api.readinessUrl, backend.parser.readinessUrl].map(
-          async (readinessUrl) => this.readinessProbe.wait(readinessUrl),
+        [client.endpoint.readinessUrl, backend.api.readinessUrl].map(async (readinessUrl) =>
+          this.readinessProbe.wait(readinessUrl),
         ),
       );
     } catch (error) {
@@ -143,7 +138,6 @@ export class LocalRuntimeSupervisor implements RuntimeSupervisor {
     return {
       webUrl: client.endpoint.url,
       apiUrl: backend.api.url,
-      parserUrl: backend.parser.url,
       stop: async () => {
         if (stopped) {
           return;
@@ -189,7 +183,6 @@ export class LocalRuntimeSupervisor implements RuntimeSupervisor {
           parser: backend.parser,
         },
         api: backend.api,
-        parser: backend.parserEndpoint,
       };
     }
 
@@ -202,7 +195,6 @@ export class LocalRuntimeSupervisor implements RuntimeSupervisor {
     return {
       processes: null,
       api: staging.api,
-      parser: staging.parser,
     };
   }
 }

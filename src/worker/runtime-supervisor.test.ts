@@ -14,53 +14,37 @@ describe("LocalRuntimeSupervisor", () => {
     {
       selection: { client: "local", backend: "local" },
       processes: ["client", "server", "parser"],
-      readiness: ["http://local-web/ready", "http://local-api/ready", "http://local-parser/ready"],
+      readiness: ["http://local-web/ready", "http://local-api/ready"],
       urls: {
         webUrl: "http://local-web",
         apiUrl: "http://local-api",
-        parserUrl: "http://local-parser",
       },
     },
     {
       selection: { client: "local", backend: "staging" },
       processes: ["client"],
-      readiness: [
-        "http://local-web/ready",
-        "https://staging-api/ready",
-        "https://staging-parser/ready",
-      ],
+      readiness: ["http://local-web/ready", "https://staging-api/ready"],
       urls: {
         webUrl: "http://local-web",
         apiUrl: "https://staging-api",
-        parserUrl: "https://staging-parser",
       },
     },
     {
       selection: { client: "staging", backend: "local" },
       processes: ["server", "parser"],
-      readiness: [
-        "https://staging-web/ready",
-        "http://local-api/ready",
-        "http://local-parser/ready",
-      ],
+      readiness: ["https://staging-web/ready", "http://local-api/ready"],
       urls: {
         webUrl: "https://staging-web",
         apiUrl: "http://local-api",
-        parserUrl: "http://local-parser",
       },
     },
     {
       selection: { client: "staging", backend: "staging" },
       processes: [],
-      readiness: [
-        "https://staging-web/ready",
-        "https://staging-api/ready",
-        "https://staging-parser/ready",
-      ],
+      readiness: ["https://staging-web/ready", "https://staging-api/ready"],
       urls: {
         webUrl: "https://staging-web",
         apiUrl: "https://staging-api",
-        parserUrl: "https://staging-parser",
       },
     },
   ] as const)(
@@ -198,13 +182,11 @@ function runtimeConfiguration(): RuntimeConfiguration {
         server: processSpec("server"),
         parser: processSpec("parser"),
         api: endpoint("http://local-api"),
-        parserEndpoint: endpoint("http://local-parser"),
       },
     },
     staging: {
       web: endpoint("https://staging-web"),
       api: endpoint("https://staging-api"),
-      parser: endpoint("https://staging-parser"),
     },
   };
 }

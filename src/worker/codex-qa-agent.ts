@@ -128,7 +128,6 @@ export function createQaPrompt(input: QaWorkerProcessInput, runtime: ResolvedRun
     `Backend runtime: ${input.runtimeSelection.backend} (server and parser together)`,
     `Web URL: ${runtime.webUrl}`,
     `API URL: ${runtime.apiUrl}`,
-    `Parser URL: ${runtime.parserUrl}`,
     `Pull request: ${task.pullRequestUrl ?? "Missing"}`,
     `Branch: ${task.pullRequestBranch ?? "Missing"}`,
     "",
