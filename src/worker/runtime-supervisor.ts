@@ -123,7 +123,8 @@ export class LocalRuntimeSupervisor implements RuntimeSupervisor {
             ...client.process,
             environment: {
               ...client.process.environment,
-              NEXT_PUBLIC_API_URL: backend.api.url,
+              NEXT_PUBLIC_API_URL:
+                client.process.environment?.NEXT_PUBLIC_API_URL ?? backend.api.url,
               NEXT_PUBLIC_APP_URL: client.endpoint.url,
             },
           }),

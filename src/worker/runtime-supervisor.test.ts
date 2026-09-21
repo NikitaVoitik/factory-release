@@ -117,6 +117,47 @@ describe("LocalRuntimeSupervisor", () => {
       },
     });
   });
+
+  it("preserves a configured same-origin API proxy for the local client", async () => {
+    const spawner = new RecordingSpawner();
+    const baseConfiguration = runtimeConfiguration();
+    const baseClient = baseConfiguration.local?.client;
+
+    if (!baseClient) {
+      throw new Error("Test runtime configuration is missing a local client");
+    }
+
+    const configuration: RuntimeConfiguration = {
+      ...baseConfiguration,
+      local: {
+        ...baseConfiguration.local,
+        client: {
+          ...baseClient,
+          process: {
+            ...baseClient.process,
+            environment: {
+              NEXT_PUBLIC_API_URL: "/api/proxy",
+              BACKEND_URL: "https://staging-api",
+              NEXT_PUBLIC_BACKEND_URL: "https://staging-api",
+            },
+          },
+        },
+      },
+    };
+
+    const supervisor = new LocalRuntimeSupervisor(configuration, spawner, new RecordingProbe());
+
+    await supervisor.start({ client: "local", backend: "staging" });
+
+    expect(spawner.specs[0]).toMatchObject({
+      environment: {
+        NEXT_PUBLIC_API_URL: "/api/proxy",
+        BACKEND_URL: "https://staging-api",
+        NEXT_PUBLIC_BACKEND_URL: "https://staging-api",
+        NEXT_PUBLIC_APP_URL: "http://local-web",
+      },
+    });
+  });
 });
 
 describe("parseRuntimeConfiguration", () => {
