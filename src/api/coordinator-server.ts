@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { text } from "node:stream/consumers";
 import * as v from "valibot";
 import type { DispatchResult, LocalDispatcher } from "../dispatcher/local-dispatcher.ts";
+import type { NotionTaskSource } from "../notion/notion-task-source.ts";
 import type { CreateTaskResult, TaskStore } from "../persistence/task-store.ts";
 import type { Task } from "../task.ts";
 import { TASK_INPUT_SCHEMA } from "../tasks/task-input.ts";
@@ -19,9 +20,10 @@ export function createCoordinatorServer(
   store: TaskStore,
   createId: CreateId = randomUUID,
   dispatcher?: LocalDispatcher,
+  notionTaskSource?: NotionTaskSource,
 ): Server {
   return createServer((request, response) => {
-    void handleRequest(request, response, store, createId, dispatcher);
+    void handleRequest(request, response, store, createId, dispatcher, notionTaskSource);
   });
 }
 
@@ -31,6 +33,7 @@ async function handleRequest(
   store: TaskStore,
   createId: CreateId,
   dispatcher: LocalDispatcher | undefined,
+  notionTaskSource: NotionTaskSource | undefined,
 ): Promise<void> {
   try {
     const url = new URL(request.url ?? "/", "http://coordinator.local");
@@ -43,6 +46,12 @@ async function handleRequest(
 
     if (request.method === "POST" && url.pathname === "/tasks") {
       await createTask(request, response, store, createId);
+
+      return;
+    }
+
+    if (request.method === "POST" && url.pathname === "/tasks/notion") {
+      await importNotionTask(request, response, store, createId, notionTaskSource);
 
       return;
     }
@@ -98,6 +107,50 @@ async function handleRequest(
     sendJson(response, 404, { error: "route_not_found" });
   } catch {
     sendJson(response, 500, { error: "internal_error" });
+  }
+}
+
+async function importNotionTask(
+  request: IncomingMessage,
+  response: ServerResponse,
+  store: TaskStore,
+  createId: CreateId,
+  notionTaskSource: NotionTaskSource | undefined,
+): Promise<void> {
+  if (!notionTaskSource) {
+    sendJson(response, 503, { error: "notion_not_configured" });
+
+    return;
+  }
+
+  if (!request.headers["content-type"]?.startsWith("application/json")) {
+    sendJson(response, 415, { error: "content_type_must_be_application_json" });
+
+    return;
+  }
+
+  let decoded: ReturnType<typeof decodeNotionImportBody>;
+
+  try {
+    decoded = decodeNotionImportBody(await text(request));
+  } catch {
+    sendJson(response, 400, { error: "invalid_json" });
+
+    return;
+  }
+
+  if (!decoded.success) {
+    sendJson(response, 400, { error: "invalid_notion_task_url" });
+
+    return;
+  }
+
+  try {
+    const input = await notionTaskSource.fetchTask(decoded.output.url);
+    const result = store.createTask(createId(), input);
+    sendJson(response, result.created ? 201 : 200, result);
+  } catch {
+    sendJson(response, 422, { error: "notion_task_import_failed" });
   }
 }
 
@@ -165,6 +218,15 @@ function softwareResultFromPath(pathname: string): SoftwareResultPath | null {
 
 function decodeTaskBody(body: string) {
   return v.safeParse(TASK_INPUT_SCHEMA, JSON.parse(body));
+}
+
+function decodeNotionImportBody(body: string) {
+  return v.safeParse(
+    v.object({
+      url: v.pipe(v.string(), v.url()),
+    }),
+    JSON.parse(body),
+  );
 }
 
 async function decodeSoftwarePublication(request: IncomingMessage) {

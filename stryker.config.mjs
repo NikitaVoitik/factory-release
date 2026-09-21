@@ -7,6 +7,7 @@ const config = {
     "src/config-values.ts",
     "src/dispatcher/local-dispatcher.ts",
     "src/dispatcher/local-software-process-launcher.ts",
+    "src/notion/notion-task-source.ts",
     "src/persistence/database.ts",
     "src/persistence/workflow-store.ts",
     "src/tasks/task-input.ts",

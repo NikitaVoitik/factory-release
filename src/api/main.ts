@@ -1,4 +1,5 @@
 import { fileURLToPath } from "node:url";
+import { config as loadDotenv } from "dotenv";
 import { createCoordinatorServer } from "./coordinator-server.ts";
 import {
   LocalDispatcher,
@@ -6,8 +7,11 @@ import {
   type WorkerLauncher,
 } from "../dispatcher/local-dispatcher.ts";
 import { LocalSoftwareProcessLauncher } from "../dispatcher/local-software-process-launcher.ts";
+import { NotionApiTaskSource } from "../notion/notion-task-source.ts";
 import { openFactoryDatabase } from "../persistence/database.ts";
 import { TaskStore } from "../persistence/task-store.ts";
+
+loadDotenv({ quiet: true });
 
 class UnsupportedQaLauncher implements WorkerLauncher {
   async launch(): Promise<WorkerHandle> {
@@ -35,6 +39,8 @@ const softwareAgentExecutable = process.env.FACTORY_SOFTWARE_AGENT_EXECUTABLE;
 
 const softwareRepositoryPath = process.env.FACTORY_SOFTWARE_REPOSITORY_PATH;
 
+const notionAccessToken = process.env.NOTION_ACCESS_TOKEN;
+
 const dispatcher =
   softwareRepositoryPath || softwareAgentExecutable
     ? new LocalDispatcher(
@@ -48,7 +54,12 @@ const dispatcher =
       )
     : undefined;
 
-const server = createCoordinatorServer(store, undefined, dispatcher);
+const server = createCoordinatorServer(
+  store,
+  undefined,
+  dispatcher,
+  notionAccessToken ? new NotionApiTaskSource(notionAccessToken) : undefined,
+);
 
 server.listen(port, host, () => {
   process.stdout.write(`Factory coordinator listening at http://${host}:${port}\n`);

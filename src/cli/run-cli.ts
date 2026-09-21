@@ -25,6 +25,26 @@ export async function runCli(
     return;
   }
 
+  if (action === "add-notion" && commandArgs.length === 1) {
+    const [url] = commandArgs;
+
+    if (!url) {
+      throw new Error(usage());
+    }
+
+    await requestAndWrite(
+      `${dependencies.apiUrl}/tasks/notion`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ url }),
+      },
+      dependencies,
+    );
+
+    return;
+  }
+
   if (action === "show" && commandArgs.length === 1) {
     const [identifier] = commandArgs;
 
@@ -96,6 +116,7 @@ function usage(): string {
   return [
     "Usage:",
     "  factory task add --title <title> --description-file <path> --complexity <size>",
+    "  factory task add-notion <page-url>",
     "  factory task show <task-id>",
   ].join("\n");
 }

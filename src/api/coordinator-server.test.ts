@@ -10,8 +10,10 @@ import {
   type WorkerHandle,
   type WorkerLauncher,
 } from "../dispatcher/local-dispatcher.ts";
+import type { NotionTaskSource } from "../notion/notion-task-source.ts";
 import { openFactoryDatabase } from "../persistence/database.ts";
 import { TaskStore } from "../persistence/task-store.ts";
+import type { TaskInput } from "../tasks/task-input.ts";
 import { createCoordinatorServer } from "./coordinator-server.ts";
 
 describe("coordinator task API", () => {
@@ -178,6 +180,7 @@ describe("coordinator task API", () => {
         [
           "Usage:",
           "  factory task add --title <title> --description-file <path> --complexity <size>",
+          "  factory task add-notion <page-url>",
           "  factory task show <task-id>",
         ].join("\n"),
       );
@@ -213,6 +216,7 @@ describe("coordinator task API", () => {
       await expect(runCli(["task", "show", "absent"], dependencies)).rejects.toThrow(
         "Coordinator returned 404",
       );
+      await expect(runCli(["task", "add-notion"], dependencies)).rejects.toThrow("Usage:");
       await expect(runCli(["task", "other", "absent"], dependencies)).rejects.toThrow("Usage:");
       await expect(runCli(["task", "show", ""], dependencies)).rejects.toThrow("Usage:");
       await expect(runCli(["task", "show", "one", "two"], dependencies)).rejects.toThrow("Usage:");
@@ -260,6 +264,84 @@ describe("coordinator task API", () => {
       expect(output[1]).toContain('"description":"Task body from a file"');
       expect(readPaths).toEqual(["task.md"]);
     });
+  });
+
+  it("imports and deduplicates a task from its Notion URL", async () => {
+    const notionTaskSource = new RecordingNotionTaskSource({
+      source: "notion",
+      sourceId: "notion-page-1",
+      title: "Notion task",
+      description: "Implement this task.",
+      complexity: "XS",
+      taskTypes: [],
+    });
+
+    await withServer(
+      ["software-queue-1"],
+      ["task-1", "unused-duplicate-id"],
+      async ({ apiUrl }) => {
+        const output: string[] = [];
+
+        await runCli(["task", "add-notion", "https://notion.so/task-notion-page-1"], {
+          apiUrl,
+          fetch,
+          readFile: () => "",
+          write: (value) => output.push(value),
+        });
+
+        const duplicate = await fetch(
+          `${apiUrl}/tasks/notion`,
+          jsonRequest({ url: "https://notion.so/task-notion-page-1" }),
+        );
+
+        expect(output).toHaveLength(1);
+        expect(output[0]).toContain('"created":true');
+        expect(output[0]).toContain('"source":"notion"');
+        expect(output[0]).toContain('"sourceId":"notion-page-1"');
+        expect(duplicate.status).toBe(200);
+        await expect(duplicate.json()).resolves.toMatchObject({ created: false });
+        expect(notionTaskSource.urls).toEqual([
+          "https://notion.so/task-notion-page-1",
+          "https://notion.so/task-notion-page-1",
+        ]);
+      },
+      [],
+      notionTaskSource,
+    );
+  });
+
+  it("rejects Notion imports when the integration is unavailable or the URL is invalid", async () => {
+    await withServer([], [], async ({ apiUrl }) => {
+      const unavailable = await fetch(
+        `${apiUrl}/tasks/notion`,
+        jsonRequest({ url: "https://notion.so/task" }),
+      );
+
+      expect(unavailable.status).toBe(503);
+      await expect(unavailable.json()).resolves.toEqual({ error: "notion_not_configured" });
+    });
+
+    const notionTaskSource = new RecordingNotionTaskSource({
+      source: "notion",
+      sourceId: "unused",
+      title: "Unused",
+      description: "Unused",
+      complexity: "XS",
+      taskTypes: [],
+    });
+
+    await withServer(
+      [],
+      [],
+      async ({ apiUrl }) => {
+        const invalid = await fetch(`${apiUrl}/tasks/notion`, jsonRequest({ url: "not a URL" }));
+
+        expect(invalid.status).toBe(400);
+        await expect(invalid.json()).resolves.toEqual({ error: "invalid_notion_task_url" });
+      },
+      [],
+      notionTaskSource,
+    );
   });
 
   it("dispatches a software worker and accepts its prepared result", async () => {
@@ -417,6 +499,7 @@ async function withServer(
   taskIds: readonly string[],
   run: (fixture: ServerFixture) => Promise<void>,
   attemptIds: readonly string[] = [],
+  notionTaskSource?: NotionTaskSource,
 ): Promise<void> {
   const directory = mkdtempSync(join(tmpdir(), "product-factory-api-test-"));
   const database = openFactoryDatabase(join(directory, "factory.sqlite"));
@@ -431,7 +514,12 @@ async function withServer(
     createIdSequence(attemptIds),
   );
 
-  const server = createCoordinatorServer(store, createIdSequence(taskIds), dispatcher);
+  const server = createCoordinatorServer(
+    store,
+    createIdSequence(taskIds),
+    dispatcher,
+    notionTaskSource,
+  );
 
   await new Promise<void>((resolve) => {
     server.listen(0, "127.0.0.1", resolve);
@@ -472,6 +560,21 @@ class RecordingLauncher implements WorkerLauncher {
       abort: () => undefined,
       start: async () => undefined,
     };
+  }
+}
+
+class RecordingNotionTaskSource implements NotionTaskSource {
+  readonly urls: string[] = [];
+  private readonly input: TaskInput;
+
+  constructor(input: TaskInput) {
+    this.input = input;
+  }
+
+  async fetchTask(pageUrl: string): Promise<TaskInput> {
+    this.urls.push(pageUrl);
+
+    return this.input;
   }
 }
 
