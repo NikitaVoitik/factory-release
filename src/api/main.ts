@@ -33,17 +33,20 @@ const coordinatorUrl = process.env.FACTORY_COORDINATOR_URL ?? `http://127.0.0.1:
 
 const softwareAgentExecutable = process.env.FACTORY_SOFTWARE_AGENT_EXECUTABLE;
 
-const dispatcher = softwareAgentExecutable
-  ? new LocalDispatcher(
-      store,
-      new LocalSoftwareProcessLauncher(
-        process.execPath,
-        [fileURLToPath(new URL("../worker/software-worker-main.ts", import.meta.url))],
-        coordinatorUrl,
-      ),
-      new UnsupportedQaLauncher(),
-    )
-  : undefined;
+const softwareWorkspace = process.env.FACTORY_SOFTWARE_WORKSPACE;
+
+const dispatcher =
+  softwareWorkspace || softwareAgentExecutable
+    ? new LocalDispatcher(
+        store,
+        new LocalSoftwareProcessLauncher(
+          process.execPath,
+          [fileURLToPath(new URL("../worker/software-worker-main.ts", import.meta.url))],
+          coordinatorUrl,
+        ),
+        new UnsupportedQaLauncher(),
+      )
+    : undefined;
 
 const server = createCoordinatorServer(store, undefined, dispatcher);
 

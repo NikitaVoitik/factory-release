@@ -1,10 +1,10 @@
-import { spawn } from "node:child_process";
 import { text } from "node:stream/consumers";
 import * as v from "valibot";
 import {
   SOFTWARE_WORKER_PROCESS_INPUT_SCHEMA,
   type SoftwareWorkerProcessInput,
 } from "../dispatcher/local-software-process-launcher.ts";
+import { SpawnCommandRunner, type CommandRunner } from "./command-runner.ts";
 
 export interface SoftwareAgent {
   run(input: SoftwareWorkerProcessInput): Promise<boolean>;
@@ -38,30 +38,20 @@ export async function runSoftwareWorker(
 export class CommandSoftwareAgent implements SoftwareAgent {
   private readonly executable: string;
   private readonly args: readonly string[];
+  private readonly commandRunner: CommandRunner;
 
-  constructor(executable: string, args: readonly string[] = []) {
+  constructor(
+    executable: string,
+    args: readonly string[] = [],
+    commandRunner: CommandRunner = new SpawnCommandRunner(),
+  ) {
     this.executable = executable;
     this.args = args;
+    this.commandRunner = commandRunner;
   }
 
   async run(input: SoftwareWorkerProcessInput): Promise<boolean> {
-    const child = spawn(this.executable, this.args, {
-      stdio: ["pipe", "inherit", "inherit"],
-    });
-
-    const resultPromise = new Promise<{
-      readonly code: number | null;
-      readonly signal: string | null;
-    }>((resolve, reject) => {
-      child.once("error", reject);
-      child.once("exit", (code, signal) => resolve({ code, signal }));
-    });
-
-    child.stdin.end(JSON.stringify(input.request));
-
-    const result = await resultPromise;
-
-    return result.code === 0 && result.signal === null;
+    return this.commandRunner.run(this.executable, this.args, JSON.stringify(input.request));
   }
 }
 
