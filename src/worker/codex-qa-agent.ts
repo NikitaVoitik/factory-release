@@ -5,8 +5,8 @@ import {
   NO_MCP_OVERRIDES,
   type CodexMcpConfiguration,
 } from "./codex-mcp.ts";
+import type { QaWorkspaceResolver } from "./product-workspace-resolver.ts";
 import { SpawnCommandRunner, type OutputCommandRunner } from "./command-runner.ts";
-import type { SoftwareRepository } from "./git-repository.ts";
 import type { QaAgent, QaOutcome } from "./qa-worker.ts";
 import type { ResolvedRuntime, RuntimeSupervisor } from "./runtime-supervisor.ts";
 
@@ -15,7 +15,7 @@ const QA_RESULT_SCHEMA = v.object({
 });
 
 export class CodexQaAgent implements QaAgent {
-  private readonly repository: SoftwareRepository;
+  private readonly workspaceResolver: QaWorkspaceResolver;
   private readonly runtimeSupervisor: RuntimeSupervisor;
   private readonly executable: string;
   private readonly model: string | undefined;
@@ -23,14 +23,14 @@ export class CodexQaAgent implements QaAgent {
   private readonly commandRunner: OutputCommandRunner;
 
   constructor(
-    repository: SoftwareRepository,
+    workspaceResolver: QaWorkspaceResolver,
     runtimeSupervisor: RuntimeSupervisor,
     executable = "codex",
     model?: string,
     mcpConfiguration: CodexMcpConfiguration = NO_MCP_OVERRIDES,
     commandRunner: OutputCommandRunner = new SpawnCommandRunner(),
   ) {
-    this.repository = repository;
+    this.workspaceResolver = workspaceResolver;
     this.runtimeSupervisor = runtimeSupervisor;
     this.executable = executable;
     this.model = model;
@@ -39,24 +39,12 @@ export class CodexQaAgent implements QaAgent {
   }
 
   async run(input: QaWorkerProcessInput): Promise<QaOutcome> {
-    const { task } = input.request;
-
-    const usesLocalSource =
-      input.runtimeSelection.client === "local" || input.runtimeSelection.backend === "local";
-
-    if (usesLocalSource && (!task.pullRequestBranch || !task.pullRequestUrl)) {
-      return "blocked";
-    }
-
-    const prepared = await this.repository.prepare(
-      task.id,
-      usesLocalSource ? task.pullRequestBranch : null,
-    );
+    const prepared = await this.workspaceResolver.prepare(input);
 
     const args = [
       "exec",
       "--cd",
-      prepared.path,
+      prepared.agentPath,
       "--sandbox",
       "workspace-write",
       "--color",

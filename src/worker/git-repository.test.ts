@@ -1,9 +1,14 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { OutputCommandRunner } from "./command-runner.ts";
-import { DedicatedGitRepository, githubHttpsRemote, taskBranch } from "./git-repository.ts";
+import {
+  DedicatedGitRepository,
+  githubHttpsRemote,
+  ProvisionedGitRepository,
+  taskBranch,
+} from "./git-repository.ts";
 
 describe("DedicatedGitRepository", () => {
   it("resets a marked clone and creates a deterministic task branch", async () => {
@@ -61,6 +66,28 @@ describe("DedicatedGitRepository", () => {
       expect(commandRunner.calls.at(-1)).toEqual([
         "git",
         ["-C", directory, "checkout", "-B", "factory/task-1", "origin/factory/task-1"],
+        "",
+      ]);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("forces a non-connected source workspace back to the configured base", async () => {
+    const directory = factoryRepository();
+    const commandRunner = new RecordingCommandRunner([]);
+    const repository = new DedicatedGitRepository(directory, "origin/main", commandRunner);
+
+    try {
+      await repository.prepareBase("task-1");
+      expect(commandRunner.calls).not.toContainEqual([
+        "git",
+        expect.arrayContaining(["show-ref"]),
+        "",
+      ]);
+      expect(commandRunner.calls.at(-1)).toEqual([
+        "git",
+        ["-C", directory, "checkout", "-B", "factory/task-1", "origin/main"],
         "",
       ]);
     } finally {
@@ -188,6 +215,36 @@ describe("DedicatedGitRepository", () => {
   });
 });
 
+describe("ProvisionedGitRepository", () => {
+  it("clones a missing HTTPS repository and marks it before preparation", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "product-provisioned-repository-"));
+    const repositoryPath = join(directory, "client");
+    const commandRunner = new ProvisioningCommandRunner(repositoryPath);
+
+    const repository = new ProvisionedGitRepository(
+      repositoryPath,
+      "git@github.com:example-org/client.git",
+      "origin/main",
+      commandRunner,
+    );
+
+    try {
+      await expect(repository.prepare("task-1", null)).resolves.toEqual({
+        branch: "factory/task-1",
+        path: repositoryPath,
+      });
+      expect(commandRunner.calls[0]).toEqual([
+        "git",
+        ["clone", "--origin", "origin", "https://github.com/example-org/client.git", repositoryPath],
+        "",
+      ]);
+      expect(existsSync(join(repositoryPath, ".git", "product-factory-worker"))).toBe(true);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("taskBranch", () => {
   it.each([
     { taskId: "Task 123 / Fix", expected: "factory/task-123-fix" },
@@ -253,6 +310,29 @@ class RecordingCommandRunner implements OutputCommandRunner {
 
   async read(): Promise<string | null> {
     return this.remoteUrl;
+  }
+}
+
+class ProvisioningCommandRunner implements OutputCommandRunner {
+  readonly calls: CommandCall[] = [];
+  private readonly repositoryPath: string;
+
+  constructor(repositoryPath: string) {
+    this.repositoryPath = repositoryPath;
+  }
+
+  async run(executable: string, args: readonly string[], input: string): Promise<boolean> {
+    this.calls.push([executable, args, input]);
+
+    if (args[0] === "clone") {
+      mkdirSync(join(this.repositoryPath, ".git"), { recursive: true });
+    }
+
+    return true;
+  }
+
+  async read(): Promise<string | null> {
+    return "https://github.com/example-org/client.git";
   }
 }
 

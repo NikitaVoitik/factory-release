@@ -1,18 +1,18 @@
 import { describe, expect, it } from "vitest";
 import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launcher.ts";
+import type { QaWorkspaceResolver } from "./product-workspace-resolver.ts";
 import { CodexQaAgent, createQaPrompt, parseQaOutcome } from "./codex-qa-agent.ts";
 import type { OutputCommandRunner } from "./command-runner.ts";
-import type { PreparedRepository, SoftwareRepository } from "./git-repository.ts";
 import type { RunningRuntime, RuntimeSupervisor } from "./runtime-supervisor.ts";
 
 describe("CodexQaAgent", () => {
   it("checks out the PR branch and invokes Codex with QA MCP overrides", async () => {
-    const repository = new RecordingRepository();
+    const workspaceResolver = new RecordingWorkspaceResolver();
     const commandRunner = new RecordingOutputCommandRunner('{"outcome":"passed"}');
     const runtimeSupervisor = new StaticRuntimeSupervisor();
 
     const agent = new CodexQaAgent(
-      repository,
+      workspaceResolver,
       runtimeSupervisor,
       "/usr/local/bin/codex",
       "gpt-5.6-luna",
@@ -24,9 +24,7 @@ describe("CodexQaAgent", () => {
     );
 
     await expect(agent.run(qaInput())).resolves.toBe("passed");
-    expect(repository.requests).toEqual([
-      { taskId: "task-1", pullRequestBranch: "factory/task-1" },
-    ]);
+    expect(workspaceResolver.requests).toEqual([qaInput()]);
     expect(commandRunner.calls).toEqual([
       {
         executable: "/usr/local/bin/codex",
@@ -55,14 +53,14 @@ describe("CodexQaAgent", () => {
     expect(runtimeSupervisor.stopCount).toBe(1);
   });
 
-  it("blocks before repository preparation when PR context is missing", async () => {
+  it("allows a local run without PR context to use base workspaces", async () => {
     const input = qaInput();
-    const repository = new RecordingRepository();
+    const workspaceResolver = new RecordingWorkspaceResolver();
     const commandRunner = new RecordingOutputCommandRunner('{"outcome":"passed"}');
     const runtimeSupervisor = new StaticRuntimeSupervisor();
 
     const agent = new CodexQaAgent(
-      repository,
+      workspaceResolver,
       runtimeSupervisor,
       "codex",
       undefined,
@@ -82,20 +80,20 @@ describe("CodexQaAgent", () => {
           },
         },
       }),
-    ).resolves.toBe("blocked");
-    expect(repository.requests).toEqual([]);
-    expect(commandRunner.calls).toEqual([]);
-    expect(runtimeSupervisor.selections).toEqual([]);
+    ).resolves.toBe("passed");
+    expect(workspaceResolver.requests).toHaveLength(1);
+    expect(commandRunner.calls).toHaveLength(1);
+    expect(runtimeSupervisor.selections).toEqual([{ client: "local", backend: "staging" }]);
   });
 
   it("allows an all-staging run without PR context", async () => {
     const input = qaInput();
-    const repository = new RecordingRepository();
+    const workspaceResolver = new RecordingWorkspaceResolver();
     const commandRunner = new RecordingOutputCommandRunner('{"outcome":"passed"}');
     const runtimeSupervisor = new StaticRuntimeSupervisor();
 
     const agent = new CodexQaAgent(
-      repository,
+      workspaceResolver,
       runtimeSupervisor,
       "codex",
       undefined,
@@ -117,7 +115,7 @@ describe("CodexQaAgent", () => {
         },
       }),
     ).resolves.toBe("passed");
-    expect(repository.requests).toEqual([{ taskId: "task-1", pullRequestBranch: null }]);
+    expect(workspaceResolver.requests).toHaveLength(1);
     expect(commandRunner.calls).toHaveLength(1);
   });
 
@@ -153,18 +151,15 @@ describe("CodexQaAgent", () => {
   });
 });
 
-class RecordingRepository implements SoftwareRepository {
-  readonly requests: Array<{
-    readonly taskId: string;
-    readonly pullRequestBranch: string | null;
-  }> = [];
+class RecordingWorkspaceResolver implements QaWorkspaceResolver {
+  readonly requests: QaWorkerProcessInput[] = [];
 
-  async prepare(taskId: string, pullRequestBranch: string | null): Promise<PreparedRepository> {
-    this.requests.push({ taskId, pullRequestBranch });
+  async prepare(input: QaWorkerProcessInput) {
+    this.requests.push(input);
 
     return {
-      branch: pullRequestBranch ?? "factory/task-1",
-      path: "/workspaces/qa-client",
+      agentPath: "/workspaces/qa-client",
+      repositories: {},
     };
   }
 }

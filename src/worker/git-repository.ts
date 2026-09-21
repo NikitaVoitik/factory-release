@@ -1,5 +1,5 @@
-import { access } from "node:fs/promises";
-import { join } from "node:path";
+import { access, mkdir, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { SpawnCommandRunner, type OutputCommandRunner } from "./command-runner.ts";
 
 const FACTORY_REPOSITORY_MARKER = "product-factory-worker";
@@ -13,7 +13,11 @@ export interface SoftwareRepository {
   prepare(taskId: string, pullRequestBranch: string | null): Promise<PreparedRepository>;
 }
 
-export class DedicatedGitRepository implements SoftwareRepository {
+export interface SourceRepository extends SoftwareRepository {
+  prepareBase(taskId: string): Promise<PreparedRepository>;
+}
+
+export class DedicatedGitRepository implements SourceRepository {
   private readonly path: string;
   private readonly baseRef: string;
   private readonly commandRunner: OutputCommandRunner;
@@ -29,6 +33,18 @@ export class DedicatedGitRepository implements SoftwareRepository {
   }
 
   async prepare(taskId: string, pullRequestBranch: string | null): Promise<PreparedRepository> {
+    return this.prepareBranch(taskId, pullRequestBranch, true);
+  }
+
+  async prepareBase(taskId: string): Promise<PreparedRepository> {
+    return this.prepareBranch(taskId, null, false);
+  }
+
+  private async prepareBranch(
+    taskId: string,
+    pullRequestBranch: string | null,
+    continueFactoryBranch: boolean,
+  ): Promise<PreparedRepository> {
     await requireFactoryMarker(this.path);
 
     const branch = pullRequestBranch ?? taskBranch(taskId);
@@ -47,11 +63,13 @@ export class DedicatedGitRepository implements SoftwareRepository {
 
     const remoteBranch = `refs/remotes/origin/${branch}`;
 
-    const branchExists = await this.commandRunner.run(
-      "git",
-      ["-C", this.path, "show-ref", "--verify", "--quiet", remoteBranch],
-      "",
-    );
+    const branchExists =
+      continueFactoryBranch &&
+      (await this.commandRunner.run(
+        "git",
+        ["-C", this.path, "show-ref", "--verify", "--quiet", remoteBranch],
+        "",
+      ));
 
     if (pullRequestBranch && !branchExists) {
       throw new Error(`Connected pull request branch was not found on origin: ${branch}`);
@@ -87,6 +105,55 @@ export class DedicatedGitRepository implements SoftwareRepository {
 
     if (httpsUrl !== remoteUrl) {
       await this.runGit(["-C", this.path, "remote", "set-url", "origin", httpsUrl]);
+    }
+  }
+}
+
+export class ProvisionedGitRepository implements SourceRepository {
+  private readonly path: string;
+  private readonly remoteUrl: string;
+  private readonly repository: DedicatedGitRepository;
+  private readonly commandRunner: OutputCommandRunner;
+
+  constructor(
+    path: string,
+    remoteUrl: string,
+    baseRef: string,
+    commandRunner: OutputCommandRunner = new SpawnCommandRunner(),
+  ) {
+    this.path = path;
+    this.remoteUrl = githubHttpsRemote(remoteUrl);
+    this.repository = new DedicatedGitRepository(path, baseRef, commandRunner);
+    this.commandRunner = commandRunner;
+  }
+
+  async prepare(taskId: string, pullRequestBranch: string | null): Promise<PreparedRepository> {
+    await this.provision();
+
+    return this.repository.prepare(taskId, pullRequestBranch);
+  }
+
+  async prepareBase(taskId: string): Promise<PreparedRepository> {
+    await this.provision();
+
+    return this.repository.prepareBase(taskId);
+  }
+
+  private async provision(): Promise<void> {
+    if (!(await pathExists(join(this.path, ".git")))) {
+      await mkdir(dirname(this.path), { recursive: true });
+
+      if (
+        !(await this.commandRunner.run(
+          "git",
+          ["clone", "--origin", "origin", this.remoteUrl, this.path],
+          "",
+        ))
+      ) {
+        throw new Error(`Git repository provisioning failed: ${this.remoteUrl}`);
+      }
+
+      await writeFile(join(this.path, ".git", FACTORY_REPOSITORY_MARKER), "");
     }
   }
 }
@@ -131,5 +198,15 @@ async function requireFactoryMarker(repositoryPath: string): Promise<void> {
     throw new Error(
       `Refusing to reset ${repositoryPath}: .git/${FACTORY_REPOSITORY_MARKER} is missing`,
     );
+  }
+}
+
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await access(path);
+
+    return true;
+  } catch {
+    return false;
   }
 }

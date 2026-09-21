@@ -49,7 +49,7 @@ const softwareRepositoryPath = process.env.FACTORY_SOFTWARE_REPOSITORY_PATH;
 
 const qaAgentExecutable = process.env.FACTORY_QA_AGENT_EXECUTABLE;
 
-const qaRepositoryPath = process.env.FACTORY_QA_REPOSITORY_PATH;
+const qaWorkspaceRoot = process.env.FACTORY_QA_WORKSPACE_ROOT;
 
 const qaRuntimeSelection = parseRuntimeSelection(
   process.env.FACTORY_QA_CLIENT_TARGET,
@@ -59,7 +59,7 @@ const qaRuntimeSelection = parseRuntimeSelection(
 const notionAccessToken = process.env.NOTION_ACCESS_TOKEN;
 
 const dispatcher =
-  softwareRepositoryPath || softwareAgentExecutable || qaRepositoryPath || qaAgentExecutable
+  softwareRepositoryPath || softwareAgentExecutable || qaWorkspaceRoot || qaAgentExecutable
     ? new LocalDispatcher(
         store,
         softwareRepositoryPath || softwareAgentExecutable
@@ -69,7 +69,7 @@ const dispatcher =
               coordinatorUrl,
             )
           : new UnsupportedWorkerLauncher("software"),
-        qaRepositoryPath || qaAgentExecutable
+        qaWorkspaceRoot || qaAgentExecutable
           ? new LocalQaProcessLauncher(
               process.execPath,
               [fileURLToPath(new URL("../worker/qa-worker-main.ts", import.meta.url))],

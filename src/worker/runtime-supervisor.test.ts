@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  createProductRuntimeConfiguration,
   LocalRuntimeSupervisor,
   parseRuntimeConfiguration,
   type ReadinessProbe,
@@ -127,6 +128,66 @@ describe("parseRuntimeConfiguration", () => {
         }),
       ),
     ).toThrow("Invalid type");
+  });
+});
+
+describe("createProductRuntimeConfiguration", () => {
+  it("configures the real local commands and an optional staging deployment", () => {
+    expect(
+      createProductRuntimeConfiguration("/factory/workspaces", {
+        FACTORY_QA_STAGING_WEB_URL: "https://staging.example.com/",
+        FACTORY_QA_STAGING_API_URL: "https://api.staging.example.com/",
+        FACTORY_QA_API_HEALTH_PATH: "/api/health",
+      }),
+    ).toEqual({
+      local: {
+        client: {
+          process: {
+            executable: "pnpm",
+            args: ["dev"],
+            cwd: "/factory/workspaces/client",
+          },
+          web: {
+            url: "http://127.0.0.1:3001",
+            readinessUrl: "http://127.0.0.1:3001",
+          },
+        },
+        backend: {
+          server: {
+            executable: "npm",
+            args: ["run", "start:dev"],
+            cwd: "/factory/workspaces/server",
+          },
+          parser: {
+            executable: "npm",
+            args: ["run", "dev"],
+            cwd: "/factory/workspaces/parser",
+          },
+          api: {
+            url: "http://127.0.0.1:3000",
+            readinessUrl: "http://127.0.0.1:3000/api/health",
+          },
+        },
+      },
+      staging: {
+        web: {
+          url: "https://staging.example.com",
+          readinessUrl: "https://staging.example.com",
+        },
+        api: {
+          url: "https://api.staging.example.com",
+          readinessUrl: "https://api.staging.example.com/api/health",
+        },
+      },
+    });
+  });
+
+  it("requires staging web and API URLs together", () => {
+    expect(() =>
+      createProductRuntimeConfiguration("/factory/workspaces", {
+        FACTORY_QA_STAGING_WEB_URL: "https://staging.example.com",
+      }),
+    ).toThrow("Staging web and API URLs must be configured together");
   });
 });
 

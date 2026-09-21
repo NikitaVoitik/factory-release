@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { join } from "node:path";
 import * as v from "valibot";
 import type { RuntimeSelection } from "../runtime-selection.ts";
 
@@ -293,10 +294,89 @@ export function parseRuntimeConfiguration(serialized: string): RuntimeConfigurat
   return v.parse(RUNTIME_CONFIGURATION_SCHEMA, JSON.parse(serialized));
 }
 
+export function createProductRuntimeConfiguration(
+  workspaceRoot: string,
+  environment: NodeJS.ProcessEnv = process.env,
+): RuntimeConfiguration {
+  const stagingWebUrl = optionalUrl(environment.FACTORY_QA_STAGING_WEB_URL);
+  const stagingApiUrl = optionalUrl(environment.FACTORY_QA_STAGING_API_URL);
+  const apiHealthPath = environment.FACTORY_QA_API_HEALTH_PATH ?? "/api/health";
+
+  if (!apiHealthPath.startsWith("/")) {
+    throw new Error("FACTORY_QA_API_HEALTH_PATH must start with /");
+  }
+
+  if ((stagingWebUrl === null) !== (stagingApiUrl === null)) {
+    throw new Error("Staging web and API URLs must be configured together");
+  }
+
+  const local: NonNullable<RuntimeConfiguration["local"]> = {
+    client: {
+      process: {
+        executable: "pnpm",
+        args: ["dev"],
+        cwd: join(workspaceRoot, "client"),
+      },
+      web: {
+        url: "http://127.0.0.1:3001",
+        readinessUrl: "http://127.0.0.1:3001",
+      },
+    },
+    backend: {
+      server: {
+        executable: "npm",
+        args: ["run", "start:dev"],
+        cwd: join(workspaceRoot, "server"),
+      },
+      parser: {
+        executable: "npm",
+        args: ["run", "dev"],
+        cwd: join(workspaceRoot, "parser"),
+      },
+      api: {
+        url: "http://127.0.0.1:3000",
+        readinessUrl: `http://127.0.0.1:3000${apiHealthPath}`,
+      },
+    },
+  };
+
+  if (!stagingWebUrl || !stagingApiUrl) {
+    return { local };
+  }
+
+  return {
+    local,
+    staging: {
+      web: {
+        url: stagingWebUrl,
+        readinessUrl: stagingWebUrl,
+      },
+      api: {
+        url: stagingApiUrl,
+        readinessUrl: `${stagingApiUrl}${apiHealthPath}`,
+      },
+    },
+  };
+}
+
 async function stopProcesses(processes: readonly RuntimeProcess[]): Promise<void> {
   await Promise.all(processes.toReversed().map(async (process) => process.stop()));
 }
 
 async function delay(milliseconds: number): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
+}
+
+function optionalUrl(value: string | undefined): string | null {
+  if (!value) {
+    return null;
+  }
+
+  const url = new URL(value);
+
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error(`Runtime URL must use HTTP or HTTPS: ${value}`);
+  }
+
+  return url.toString().replace(/\/$/u, "");
 }
