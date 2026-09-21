@@ -136,6 +136,9 @@ describe("CodexQaAgent", () => {
     expect(prompt).toContain("Task ID: task-1");
     expect(prompt).toContain("Client runtime: local");
     expect(prompt).toContain("Backend runtime: staging (server and parser together)");
+    expect(prompt).toContain("QA mode: frontend");
+    expect(prompt).toContain("Use Playwright to exercise the web application");
+    expect(prompt).not.toContain("Exercise the backend directly through API requests");
     expect(prompt).toContain("Web URL: http://client.test");
     expect(prompt).toContain("API URL: http://api.test");
     expect(prompt).not.toContain("Parser URL:");
@@ -148,6 +151,29 @@ describe("CodexQaAgent", () => {
     expect(prompt).toContain("origin/<branch> remote reference");
     expect(prompt).toContain("Do not update Notion, merge, commit, push");
     expect(prompt).toContain('{"outcome":"passed"}');
+  });
+
+  it("uses direct API testing for backend QA without browser instructions", () => {
+    const input = qaInput();
+
+    const prompt = createQaPrompt(
+      {
+        ...input,
+        request: {
+          ...input.request,
+          task: {
+            ...input.request.task,
+            side: "Back",
+          },
+        },
+      },
+      resolvedRuntime(),
+    );
+
+    expect(prompt).toContain("QA mode: backend");
+    expect(prompt).toContain("Exercise the backend directly through API requests");
+    expect(prompt).toContain("test parser-backed behavior only through the backend API");
+    expect(prompt).not.toContain("Use Playwright to exercise the web application");
   });
 });
 

@@ -31,15 +31,6 @@ describe("LocalRuntimeSupervisor", () => {
       },
     },
     {
-      selection: { client: "staging", backend: "local" },
-      processes: ["server", "parser"],
-      readiness: ["https://staging-web/ready", "http://local-api/ready"],
-      urls: {
-        webUrl: "https://staging-web",
-        apiUrl: "http://local-api",
-      },
-    },
-    {
       selection: { client: "staging", backend: "staging" },
       processes: [],
       readiness: ["https://staging-web/ready", "https://staging-api/ready"],
@@ -77,11 +68,11 @@ describe("LocalRuntimeSupervisor", () => {
       new RecordingProbe(),
     );
 
-    await expect(supervisor.start({ client: "staging", backend: "local" })).rejects.toThrow(
+    await expect(supervisor.start({ client: "local", backend: "local" })).rejects.toThrow(
       "Could not start parser",
     );
-    expect(spawner.started).toEqual(["server", "parser"]);
-    expect(spawner.stopped).toEqual(["server"]);
+    expect(spawner.started).toEqual(["client", "server", "parser"]);
+    expect(spawner.stopped).toEqual(["server", "client"]);
   });
 
   it("stops all selected processes when readiness fails", async () => {
@@ -105,6 +96,26 @@ describe("LocalRuntimeSupervisor", () => {
     await expect(supervisor.start({ client: "local", backend: "staging" })).rejects.toThrow(
       "Local client runtime is not configured",
     );
+  });
+
+  it("points a local client at the selected backend", async () => {
+    const spawner = new RecordingSpawner();
+
+    const supervisor = new LocalRuntimeSupervisor(
+      runtimeConfiguration(),
+      spawner,
+      new RecordingProbe(),
+    );
+
+    await supervisor.start({ client: "local", backend: "staging" });
+
+    expect(spawner.specs[0]).toMatchObject({
+      executable: "client",
+      environment: {
+        NEXT_PUBLIC_API_URL: "https://staging-api",
+        NEXT_PUBLIC_APP_URL: "http://local-web",
+      },
+    });
   });
 });
 
@@ -194,6 +205,7 @@ describe("createProductRuntimeConfiguration", () => {
 class RecordingSpawner implements RuntimeProcessSpawner {
   readonly started: string[] = [];
   readonly stopped: string[] = [];
+  readonly specs: RuntimeProcessSpec[] = [];
   private readonly failingExecutable: string | undefined;
 
   constructor(failingExecutable?: string) {
@@ -202,6 +214,7 @@ class RecordingSpawner implements RuntimeProcessSpawner {
 
   async spawn(spec: RuntimeProcessSpec): Promise<RuntimeProcess> {
     this.started.push(spec.executable);
+    this.specs.push(spec);
 
     if (spec.executable === this.failingExecutable) {
       throw new Error(`Could not start ${spec.executable}`);

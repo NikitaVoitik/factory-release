@@ -8,6 +8,7 @@ import {
 import type { QaWorkspaceResolver } from "./product-workspace-resolver.ts";
 import { SpawnCommandRunner, type OutputCommandRunner } from "./command-runner.ts";
 import type { QaAgent, QaOutcome } from "./qa-worker.ts";
+import { qaModeForTask } from "./qa-mode.ts";
 import type { ResolvedRuntime, RuntimeSupervisor } from "./runtime-supervisor.ts";
 
 const QA_RESULT_SCHEMA = v.object({
@@ -93,6 +94,7 @@ export function createQaPrompt(input: QaWorkerProcessInput, runtime: ResolvedRun
   const summary = task.summary ?? "Not provided";
   const side = task.side ?? "Not specified";
   const taskTypes = task.taskTypes.length > 0 ? task.taskTypes.join(", ") : "Not specified";
+  const qaMode = qaModeForTask(task);
 
   return [
     "You are the independent QA worker for the factory.",
@@ -112,12 +114,29 @@ export function createQaPrompt(input: QaWorkerProcessInput, runtime: ResolvedRun
     `Complexity: ${task.complexity}`,
     `Side: ${side}`,
     `Task types: ${taskTypes}`,
+    `QA mode: ${qaMode}`,
     `Client runtime: ${input.runtimeSelection.client}`,
     `Backend runtime: ${input.runtimeSelection.backend} (server and parser together)`,
     `Web URL: ${runtime.webUrl}`,
     `API URL: ${runtime.apiUrl}`,
     `Pull request: ${task.pullRequestUrl ?? "Missing"}`,
     `Branch: ${task.pullRequestBranch ?? "Missing"}`,
+    "",
+    "Testing interface:",
+    ...(qaMode === "frontend" || qaMode === "full"
+      ? [
+          `- Use Playwright to exercise the web application at ${runtime.webUrl}.`,
+          "- Prefer user-visible roles, labels, and API contracts over CSS selectors.",
+          "- Capture browser console errors and failed network requests relevant to the task.",
+        ]
+      : []),
+    ...(qaMode === "backend" || qaMode === "full"
+      ? [
+          `- Exercise the backend directly through API requests at ${runtime.apiUrl}.`,
+          "- Validate response status, schema, and task-specific behavior without a browser.",
+          "- The parser is internal; test parser-backed behavior only through the backend API.",
+        ]
+      : []),
     "",
     "Task description:",
     "<task-description>",

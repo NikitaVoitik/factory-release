@@ -7,6 +7,7 @@ const PROCESS_SPEC_SCHEMA = v.object({
   executable: v.pipe(v.string(), v.nonEmpty()),
   args: v.optional(v.array(v.string()), []),
   cwd: v.pipe(v.string(), v.nonEmpty()),
+  environment: v.optional(v.record(v.string(), v.string())),
 });
 
 const ENDPOINT_SCHEMA = v.object({
@@ -44,6 +45,7 @@ export interface RuntimeProcessSpec {
   readonly executable: string;
   readonly args: readonly string[];
   readonly cwd: string;
+  readonly environment?: Readonly<Record<string, string>>;
 }
 
 export interface RuntimeEndpoint {
@@ -116,7 +118,16 @@ export class LocalRuntimeSupervisor implements RuntimeSupervisor {
 
     try {
       if (client.process) {
-        processes.push(await this.processSpawner.spawn(client.process));
+        processes.push(
+          await this.processSpawner.spawn({
+            ...client.process,
+            environment: {
+              ...client.process.environment,
+              NEXT_PUBLIC_API_URL: backend.api.url,
+              NEXT_PUBLIC_APP_URL: client.endpoint.url,
+            },
+          }),
+        );
       }
 
       if (backend.processes) {
@@ -204,6 +215,10 @@ export class NodeRuntimeProcessSpawner implements RuntimeProcessSpawner {
   async spawn(spec: RuntimeProcessSpec): Promise<RuntimeProcess> {
     const child = spawn(spec.executable, spec.args, {
       cwd: spec.cwd,
+      env: {
+        ...process.env,
+        ...spec.environment,
+      },
       stdio: "inherit",
     });
 
@@ -300,7 +315,7 @@ export function createProductRuntimeConfiguration(
 ): RuntimeConfiguration {
   const stagingWebUrl = optionalUrl(environment.FACTORY_QA_STAGING_WEB_URL);
   const stagingApiUrl = optionalUrl(environment.FACTORY_QA_STAGING_API_URL);
-  const apiHealthPath = environment.FACTORY_QA_API_HEALTH_PATH ?? "/api/health";
+  const apiHealthPath = environment.FACTORY_QA_API_HEALTH_PATH ?? "/health";
 
   if (!apiHealthPath.startsWith("/")) {
     throw new Error("FACTORY_QA_API_HEALTH_PATH must start with /");

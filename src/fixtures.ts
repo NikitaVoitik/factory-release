@@ -10,7 +10,12 @@ function isFirstParty(url: string, baseURL: string | undefined): boolean {
     return false;
   }
 
-  return new URL(url).origin === new URL(baseURL).origin;
+  const requestUrl = new URL(url);
+
+  return (
+    requestUrl.origin === new URL(baseURL).origin &&
+    requestUrl.pathname !== "/.well-known/vercel/jwe"
+  );
 }
 
 export const test = base.extend<{ runtimeIssues: RuntimeIssue[] }>({

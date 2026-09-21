@@ -36,6 +36,6 @@ export function createQaConfig(environment: QaEnvironment = process.env) {
   return Object.freeze({
     webUrl: requiredUrl(environment, "QA_WEB_URL", "http://localhost:3001"),
     apiUrl: requiredUrl(environment, "QA_API_URL", "http://localhost:3000"),
-    apiHealthPath: path(environment, "QA_API_HEALTH_PATH", "/api/health"),
+    apiHealthPath: path(environment, "QA_API_HEALTH_PATH", "/health"),
   });
 }

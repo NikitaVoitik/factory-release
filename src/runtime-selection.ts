@@ -2,10 +2,16 @@ import * as v from "valibot";
 
 export const RUNTIME_TARGETS = ["local", "staging"] as const;
 
-export const RUNTIME_SELECTION_SCHEMA = v.object({
-  client: v.picklist(RUNTIME_TARGETS),
-  backend: v.picklist(RUNTIME_TARGETS),
-});
+export const RUNTIME_SELECTION_SCHEMA = v.pipe(
+  v.object({
+    client: v.picklist(RUNTIME_TARGETS),
+    backend: v.picklist(RUNTIME_TARGETS),
+  }),
+  v.check(
+    (selection) => selection.client !== "staging" || selection.backend !== "local",
+    "A local backend requires a local client",
+  ),
+);
 
 export type RuntimeTarget = (typeof RUNTIME_TARGETS)[number];
 

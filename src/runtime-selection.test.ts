@@ -5,7 +5,6 @@ describe("parseRuntimeSelection", () => {
   it.each([
     { client: "local", backend: "local" },
     { client: "local", backend: "staging" },
-    { client: "staging", backend: "local" },
     { client: "staging", backend: "staging" },
   ])("accepts client=$client with backend=$backend", ({ client, backend }) => {
     expect(parseRuntimeSelection(client, backend)).toEqual({ client, backend });
@@ -20,5 +19,11 @@ describe("parseRuntimeSelection", () => {
 
   it("rejects unknown runtime targets", () => {
     expect(() => parseRuntimeSelection("preview", "staging")).toThrow("Invalid type");
+  });
+
+  it("rejects a staging client with a local backend", () => {
+    expect(() => parseRuntimeSelection("staging", "local")).toThrow(
+      "A local backend requires a local client",
+    );
   });
 });

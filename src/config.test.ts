@@ -4,7 +4,7 @@ import { createQaConfig } from "./config-values.ts";
 describe("createQaConfig", () => {
   it("provides local defaults", () => {
     expect(createQaConfig({})).toEqual({
-      apiHealthPath: "/api/health",
+      apiHealthPath: "/health",
       apiUrl: "http://localhost:3000",
       webUrl: "http://localhost:3001",
     });
