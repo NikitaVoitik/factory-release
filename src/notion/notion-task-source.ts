@@ -56,6 +56,12 @@ export interface NotionTaskSource {
   fetchTask(pageUrl: string): Promise<TaskInput>;
 }
 
+export type NotionTaskStatus = "Prepped" | "QA Passed" | "QA Failed";
+
+export interface NotionTaskStatusSink {
+  updateStatus(pageId: string, status: NotionTaskStatus): Promise<void>;
+}
+
 export class NotionApiTaskSource implements NotionTaskSource {
   private readonly token: string;
   private readonly fetch: typeof fetch;
@@ -92,6 +98,20 @@ export class NotionApiTaskSource implements NotionTaskSource {
       complexity: selected(page, "Complexity"),
       side: optionalSelected(page, "Side"),
       taskTypes: multiSelected(page, "Type of task "),
+    });
+  }
+
+  async updateStatus(pageId: string, status: NotionTaskStatus): Promise<void> {
+    await this.request(`/v1/pages/${encodeURIComponent(pageId)}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        properties: {
+          Status: {
+            status: { name: status },
+          },
+        },
+      }),
     });
   }
 
@@ -138,12 +158,15 @@ export class NotionApiTaskSource implements NotionTaskSource {
     return [...page.results, ...(await this.readChildren(blockId, page.next_cursor))];
   }
 
-  private async request(path: string): Promise<string> {
+  private async request(path: string, init: RequestInit = {}): Promise<string> {
+    const headers = new Headers(init.headers);
+    headers.set("authorization", `Bearer ${this.token}`);
+    headers.set("notion-version", NOTION_VERSION);
+
     const response = await this.fetch(`https://api.notion.com${path}`, {
-      headers: {
-        authorization: `Bearer ${this.token}`,
-        "notion-version": NOTION_VERSION,
-      },
+      ...init,
+      headers,
+      signal: init.signal ?? AbortSignal.timeout(30_000),
     });
 
     if (!response.ok) {

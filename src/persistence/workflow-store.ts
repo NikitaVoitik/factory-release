@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import {
   initializeTask,
@@ -10,9 +10,10 @@ import {
   type TransitionRejection,
   type WorkType,
 } from "../task.ts";
+import type { NotionTaskStatus } from "../notion/notion-task-source.ts";
 import type { TaskInput } from "../tasks/task-input.ts";
 import type { FactoryDatabase } from "./database.ts";
-import { attempts, queueEntries, tasks, transitions } from "./schema.ts";
+import { attempts, notionStatusUpdates, queueEntries, tasks, transitions } from "./schema.ts";
 import type { AttemptStatus, QueueEntryStatus } from "./types.ts";
 
 export type { AttemptStatus, QueueEntryStatus } from "./types.ts";
@@ -60,6 +61,15 @@ export interface TransitionRecord {
   readonly queueEntryId: string | null;
   readonly attemptId: string | null;
   readonly createdAt: string;
+}
+
+export interface NotionStatusUpdateRecord {
+  readonly id: number;
+  readonly taskId: string;
+  readonly pageId: string;
+  readonly status: NotionTaskStatus;
+  readonly createdAt: string;
+  readonly deliveredAt: string | null;
 }
 
 export type StoreRejection =
@@ -221,6 +231,8 @@ export class TaskStore {
         throw new Error(`Task ${taskId} disappeared while recording its pull request`);
       }
 
+      this.enqueueNotionStatus(updatedTask, "Prepped");
+
       return { accepted: true, task: updatedTask };
     });
   }
@@ -240,7 +252,16 @@ export class TaskStore {
             ? { type: "qa.failed", attemptId }
             : { type: "qa.blocked", attemptId };
 
-      return this.applyEvent(taskId, task.version, event);
+      const transition = this.applyEvent(taskId, task.version, event);
+
+      if (transition.accepted && result.outcome !== "blocked") {
+        this.enqueueNotionStatus(
+          transition.task,
+          result.outcome === "passed" ? "QA Passed" : "QA Failed",
+        );
+      }
+
+      return transition;
     });
   }
 
@@ -442,6 +463,37 @@ export class TaskStore {
       .all();
   }
 
+  getPendingNotionStatusUpdates(): readonly NotionStatusUpdateRecord[] {
+    return this.database
+      .select()
+      .from(notionStatusUpdates)
+      .where(isNull(notionStatusUpdates.deliveredAt))
+      .orderBy(asc(notionStatusUpdates.id))
+      .all();
+  }
+
+  getNextPendingNotionStatusUpdate(): NotionStatusUpdateRecord | null {
+    return (
+      this.database
+        .select()
+        .from(notionStatusUpdates)
+        .where(isNull(notionStatusUpdates.deliveredAt))
+        .orderBy(asc(notionStatusUpdates.id))
+        .limit(1)
+        .get() ?? null
+    );
+  }
+
+  markNotionStatusUpdateDelivered(id: number): boolean {
+    const delivered = this.database
+      .update(notionStatusUpdates)
+      .set({ deliveredAt: this.readClock() })
+      .where(and(eq(notionStatusUpdates.id, id), isNull(notionStatusUpdates.deliveredAt)))
+      .run();
+
+    return delivered.changes === 1;
+  }
+
   private applyEvent(
     taskId: string,
     expectedVersion: number,
@@ -532,6 +584,22 @@ export class TaskStore {
     }
 
     return task;
+  }
+
+  private enqueueNotionStatus(task: Task, status: NotionTaskStatus): void {
+    if (task.source !== "notion" || !task.sourceId) {
+      return;
+    }
+
+    this.database
+      .insert(notionStatusUpdates)
+      .values({
+        taskId: task.id,
+        pageId: task.sourceId,
+        status,
+        createdAt: this.readClock(),
+      })
+      .run();
   }
 
   private recordEventSideEffects(taskId: string, event: PersistedEvent): void {

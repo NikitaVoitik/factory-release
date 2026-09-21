@@ -81,6 +81,29 @@ describe("NotionApiTaskSource", () => {
     }
   });
 
+  it("updates the task status without exposing the access token in the body", async () => {
+    let request: Request | undefined;
+
+    const source = new NotionApiTaskSource("secret-token", async (input, init) => {
+      request = new Request(input, init);
+
+      return jsonResponse({});
+    });
+
+    await source.updateStatus(PAGE_ID, "QA Failed");
+
+    expect(request?.url).toBe(`https://api.notion.com/v1/pages/${PAGE_ID}`);
+    expect(request?.method).toBe("PATCH");
+    expect(request?.headers.get("authorization")).toBe("Bearer secret-token");
+    await expect(request?.json()).resolves.toEqual({
+      properties: {
+        Status: {
+          status: { name: "QA Failed" },
+        },
+      },
+    });
+  });
+
   it("rejects a task with a connected pull request until its schema is mapped", async () => {
     const source = new NotionApiTaskSource("secret-token", async () =>
       jsonResponse(taskPage([{ id: "pull-request-page" }])),

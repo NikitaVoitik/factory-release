@@ -10,6 +10,8 @@ import { TASK_INPUT_SCHEMA } from "../tasks/task-input.ts";
 
 type CreateId = () => string;
 
+type StateChanged = () => void;
+
 type ApiResponse =
   | CreateTaskResult
   | DispatchResult
@@ -21,9 +23,18 @@ export function createCoordinatorServer(
   createId: CreateId = randomUUID,
   dispatcher?: LocalDispatcher,
   notionTaskSource?: NotionTaskSource,
+  stateChanged: StateChanged = () => undefined,
 ): Server {
   return createServer((request, response) => {
-    void handleRequest(request, response, store, createId, dispatcher, notionTaskSource);
+    void handleRequest(
+      request,
+      response,
+      store,
+      createId,
+      dispatcher,
+      notionTaskSource,
+      stateChanged,
+    );
   });
 }
 
@@ -34,6 +45,7 @@ async function handleRequest(
   createId: CreateId,
   dispatcher: LocalDispatcher | undefined,
   notionTaskSource: NotionTaskSource | undefined,
+  stateChanged: StateChanged,
 ): Promise<void> {
   try {
     const url = new URL(request.url ?? "/", "http://coordinator.local");
@@ -45,13 +57,13 @@ async function handleRequest(
     }
 
     if (request.method === "POST" && url.pathname === "/tasks") {
-      await createTask(request, response, store, createId);
+      await createTask(request, response, store, createId, stateChanged);
 
       return;
     }
 
     if (request.method === "POST" && url.pathname === "/tasks/notion") {
-      await importNotionTask(request, response, store, createId, notionTaskSource);
+      await importNotionTask(request, response, store, createId, notionTaskSource, stateChanged);
 
       return;
     }
@@ -84,6 +96,7 @@ async function handleRequest(
       }
 
       sendJson(response, 200, { task: result.task });
+      stateChanged();
 
       return;
     }
@@ -103,6 +116,7 @@ async function handleRequest(
       }
 
       sendJson(response, 200, { task: result.task });
+      stateChanged();
 
       return;
     }
@@ -135,6 +149,7 @@ async function importNotionTask(
   store: TaskStore,
   createId: CreateId,
   notionTaskSource: NotionTaskSource | undefined,
+  stateChanged: StateChanged,
 ): Promise<void> {
   if (!notionTaskSource) {
     sendJson(response, 503, { error: "notion_not_configured" });
@@ -168,6 +183,10 @@ async function importNotionTask(
     const input = await notionTaskSource.fetchTask(decoded.output.url);
     const result = store.createTask(createId(), input);
     sendJson(response, result.created ? 201 : 200, result);
+
+    if (result.created) {
+      stateChanged();
+    }
   } catch {
     sendJson(response, 422, { error: "notion_task_import_failed" });
   }
@@ -178,6 +197,7 @@ async function createTask(
   response: ServerResponse,
   store: TaskStore,
   createId: CreateId,
+  stateChanged: StateChanged,
 ): Promise<void> {
   if (!request.headers["content-type"]?.startsWith("application/json")) {
     sendJson(response, 415, { error: "content_type_must_be_application_json" });
@@ -207,6 +227,10 @@ async function createTask(
 
   const result = store.createTask(createId(), decoded.output);
   sendJson(response, result.created ? 201 : 200, result);
+
+  if (result.created) {
+    stateChanged();
+  }
 }
 
 function taskIdFromPath(pathname: string): string | null {

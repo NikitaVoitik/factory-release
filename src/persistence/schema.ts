@@ -117,6 +117,25 @@ export const attempts = sqliteTable(
   ],
 );
 
+export const notionStatusUpdates = sqliteTable(
+  "notion_status_updates",
+  {
+    id: integer().primaryKey(),
+    taskId: text("task_id")
+      .notNull()
+      .references(() => tasks.id),
+    pageId: text("page_id").notNull(),
+    status: text({ enum: ["Prepped", "QA Passed", "QA Failed"] }).notNull(),
+    createdAt: text("created_at").notNull(),
+    deliveredAt: text("delivered_at"),
+  },
+  (table) => [
+    index("pending_notion_status_updates")
+      .on(table.id)
+      .where(sql`${table.deliveredAt} IS NULL`),
+  ],
+);
+
 export const transitions = sqliteTable(
   "transitions",
   {

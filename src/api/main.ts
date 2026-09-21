@@ -12,6 +12,7 @@ import { NotionApiTaskSource } from "../notion/notion-task-source.ts";
 import { openFactoryDatabase } from "../persistence/database.ts";
 import { TaskStore } from "../persistence/task-store.ts";
 import { parseRuntimeSelection } from "../runtime-selection.ts";
+import { CoordinatorRunner } from "../coordinator/coordinator-runner.ts";
 
 loadDotenv({ quiet: true });
 
@@ -58,6 +59,8 @@ const qaRuntimeSelection = parseRuntimeSelection(
 
 const notionAccessToken = process.env.NOTION_ACCESS_TOKEN;
 
+const notion = notionAccessToken ? new NotionApiTaskSource(notionAccessToken) : undefined;
+
 const dispatcher =
   softwareRepositoryPath || softwareAgentExecutable || qaWorkspaceRoot || qaAgentExecutable
     ? new LocalDispatcher(
@@ -80,13 +83,13 @@ const dispatcher =
       )
     : undefined;
 
-const server = createCoordinatorServer(
-  store,
-  undefined,
-  dispatcher,
-  notionAccessToken ? new NotionApiTaskSource(notionAccessToken) : undefined,
-);
+const runner = dispatcher ? new CoordinatorRunner(store, dispatcher, notion) : undefined;
+
+const server = createCoordinatorServer(store, undefined, dispatcher, notion, () => runner?.wake());
 
 server.listen(port, host, () => {
   process.stdout.write(`Factory coordinator listening at http://${host}:${port}\n`);
+  runner?.start();
 });
+
+server.once("close", () => runner?.stop());

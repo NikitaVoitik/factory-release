@@ -10,6 +10,7 @@ import {
   type WorkerHandle,
   type WorkerLauncher,
 } from "../dispatcher/local-dispatcher.ts";
+import { CoordinatorRunner } from "../coordinator/coordinator-runner.ts";
 import { LocalQaProcessLauncher } from "../dispatcher/local-qa-process-launcher.ts";
 import {
   LocalSoftwareProcessLauncher,
@@ -40,7 +41,19 @@ describe("local software and QA flow", () => {
       createIdSequence(["software-attempt-1", "qa-attempt-1"]),
     );
 
-    const server = createCoordinatorServer(store, createIdSequence(["task-1"]), dispatcher);
+    const runnerErrors: Error[] = [];
+
+    const runner = new CoordinatorRunner(store, dispatcher, undefined, (error) =>
+      runnerErrors.push(error),
+    );
+
+    const server = createCoordinatorServer(
+      store,
+      createIdSequence(["task-1"]),
+      dispatcher,
+      undefined,
+      () => runner.wake(),
+    );
 
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 
@@ -103,27 +116,7 @@ describe("local software and QA flow", () => {
       });
 
       expect(created.status).toBe(201);
-
-      const dispatched = await fetch(`${apiUrl}/dispatch`, { method: "POST" });
-
-      expect(dispatched.status).toBe(200);
       await expect(softwareWorkerExit.promise).resolves.toEqual({ code: 0, signal: null });
-
-      const qaQueued = await fetch(`${apiUrl}/tasks/task-1`);
-
-      expect(qaQueued.status).toBe(200);
-      await expect(qaQueued.json()).resolves.toMatchObject({
-        task: {
-          id: "task-1",
-          state: "qa_queued",
-          queueEntry: { id: "qa-queue-1", workType: "qa" },
-          activeAttempt: null,
-        },
-      });
-
-      const qaDispatched = await fetch(`${apiUrl}/dispatch`, { method: "POST" });
-
-      expect(qaDispatched.status).toBe(200);
       await expect(qaWorkerExit.promise).resolves.toEqual({ code: 0, signal: null });
 
       const completed = await fetch(`${apiUrl}/tasks/task-1`);
@@ -137,6 +130,7 @@ describe("local software and QA flow", () => {
           activeAttempt: null,
         },
       });
+      expect(runnerErrors).toEqual([]);
     } finally {
       await new Promise<void>((resolve, reject) => {
         server.close((error) => {
