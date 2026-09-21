@@ -6,7 +6,12 @@ import { openFactoryDatabase, type FactoryDatabase } from "../persistence/databa
 import { TaskStore } from "../persistence/task-store.ts";
 import type { TaskInput } from "../tasks/task-input.ts";
 import type { Complexity } from "../task.ts";
-import { LocalDispatcher, type LaunchRequest, type WorkerLauncher } from "./local-dispatcher.ts";
+import {
+  LocalDispatcher,
+  type LaunchRequest,
+  type WorkerHandle,
+  type WorkerLauncher,
+} from "./local-dispatcher.ts";
 
 const NOW = "2026-04-20T10:00:00.000Z";
 
@@ -197,6 +202,35 @@ describe("LocalDispatcher", () => {
         await expect(dispatcher.dispatchNext()).rejects.toThrow(
           "Started worker could not be recorded: queue_claim_mismatch",
         );
+        expect(softwareLauncher.abortCount).toBe(1);
+      },
+    );
+  });
+
+  it("records a worker start failure after the attempt was created", async () => {
+    await withFixture(
+      ["software-queue-1", "claim-1"],
+      async ({ qaLauncher, softwareLauncher, store }) => {
+        store.createTask("task-1", taskInput("S"));
+        const startFailure = new Error("could not send task to worker");
+        softwareLauncher.startFailure = startFailure;
+
+        const dispatcher = new LocalDispatcher(
+          store,
+          softwareLauncher,
+          qaLauncher,
+          createIdSequence(["software-attempt-1"]),
+        );
+
+        await expect(dispatcher.dispatchNext()).rejects.toBe(startFailure);
+        expect(softwareLauncher.abortCount).toBe(1);
+        expect(store.getTask("task-1")).toMatchObject({
+          state: "blocked",
+          activeAttempt: null,
+        });
+        expect(store.getAttempts("task-1")).toMatchObject([
+          { id: "software-attempt-1", status: "failed" },
+        ]);
       },
     );
   });
@@ -226,11 +260,13 @@ type LaunchObserver = (request: LaunchRequest) => void;
 
 class RecordingLauncher implements WorkerLauncher {
   readonly requests: LaunchRequest[] = [];
+  abortCount = 0;
   failure: Error | null = null;
+  startFailure: Error | null = null;
   beforeFailure: LaunchObserver | null = null;
   afterLaunch: LaunchObserver | null = null;
 
-  async launch(request: LaunchRequest): Promise<void> {
+  async launch(request: LaunchRequest): Promise<WorkerHandle> {
     this.requests.push(request);
 
     if (this.failure) {
@@ -239,6 +275,17 @@ class RecordingLauncher implements WorkerLauncher {
     }
 
     this.afterLaunch?.(request);
+
+    return {
+      abort: () => {
+        this.abortCount += 1;
+      },
+      start: async () => {
+        if (this.startFailure) {
+          throw this.startFailure;
+        }
+      },
+    };
   }
 }
 

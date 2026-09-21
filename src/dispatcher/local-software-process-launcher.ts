@@ -1,0 +1,161 @@
+import { spawn, type ChildProcessByStdio } from "node:child_process";
+import type { Writable } from "node:stream";
+import * as v from "valibot";
+import type { LaunchRequest, WorkerHandle, WorkerLauncher } from "./local-dispatcher.ts";
+
+export const SOFTWARE_WORKER_PROCESS_INPUT_SCHEMA = v.object({
+  request: v.object({
+    attemptId: v.string(),
+    claim: v.object({
+      id: v.string(),
+      taskId: v.string(),
+      workType: v.picklist(["software", "qa"]),
+      status: v.literal("claimed"),
+      claimId: v.string(),
+      createdAt: v.string(),
+      claimedAt: v.string(),
+      consumedAt: v.nullable(v.string()),
+      taskVersion: v.number(),
+    }),
+    task: v.object({
+      id: v.string(),
+      source: v.picklist(["notion", "cli"]),
+      sourceId: v.nullable(v.string()),
+      title: v.string(),
+      summary: v.nullable(v.string()),
+      description: v.string(),
+      complexity: v.picklist(["XS", "S", "S+", "M", "L", "XL"]),
+      side: v.nullable(v.picklist(["Parser", "Back", "Front", "Product", "Design"])),
+      taskTypes: v.array(
+        v.picklist(["Bug", "Research", "Feature", "Improvement", "Idea", "Design System"]),
+      ),
+      state: v.picklist([
+        "received",
+        "software_queued",
+        "implementing",
+        "prepped",
+        "qa_queued",
+        "in_qa",
+        "qa_failed",
+        "qa_passed",
+        "blocked",
+      ]),
+      version: v.number(),
+      queueEntry: v.nullable(
+        v.object({
+          id: v.string(),
+          workType: v.picklist(["software", "qa"]),
+        }),
+      ),
+      activeAttempt: v.nullable(
+        v.object({
+          id: v.string(),
+          workType: v.picklist(["software", "qa"]),
+          queueEntryId: v.string(),
+        }),
+      ),
+      createdAt: v.string(),
+      updatedAt: v.string(),
+    }),
+  }),
+  resultUrls: v.object({
+    failed: v.string(),
+    prepped: v.string(),
+  }),
+});
+
+export interface SoftwareWorkerProcessInput {
+  readonly request: LaunchRequest;
+  readonly resultUrls: {
+    readonly failed: string;
+    readonly prepped: string;
+  };
+}
+
+export interface WorkerExit {
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+}
+
+type WorkerChild = ChildProcessByStdio<Writable, null, null>;
+
+export class LocalSoftwareProcessLauncher implements WorkerLauncher {
+  private readonly executable: string;
+  private readonly args: readonly string[];
+  private readonly coordinatorUrl: string;
+  private readonly environment: NodeJS.ProcessEnv;
+  private readonly onExit: (exit: WorkerExit) => void;
+
+  constructor(
+    executable: string,
+    args: readonly string[],
+    coordinatorUrl: string,
+    environment: NodeJS.ProcessEnv = process.env,
+    onExit: (exit: WorkerExit) => void = () => undefined,
+  ) {
+    this.executable = executable;
+    this.args = args;
+    this.coordinatorUrl = coordinatorUrl.replace(/\/$/u, "");
+    this.environment = environment;
+    this.onExit = onExit;
+  }
+
+  async launch(request: LaunchRequest): Promise<WorkerHandle> {
+    const child = spawn(this.executable, this.args, {
+      env: this.environment,
+      stdio: ["pipe", "inherit", "inherit"],
+    });
+
+    await waitForSpawn(child);
+    child.once("exit", (code, signal) => this.onExit({ code, signal }));
+
+    const taskId = encodeURIComponent(request.task.id);
+    const attemptId = encodeURIComponent(request.attemptId);
+    const resultBase = `${this.coordinatorUrl}/tasks/${taskId}/software-attempts/${attemptId}`;
+
+    const input: SoftwareWorkerProcessInput = {
+      request,
+      resultUrls: {
+        failed: `${resultBase}/failed`,
+        prepped: `${resultBase}/prepped`,
+      },
+    };
+
+    return new SpawnedWorker(child, input);
+  }
+}
+
+class SpawnedWorker implements WorkerHandle {
+  private readonly child: WorkerChild;
+  private readonly input: SoftwareWorkerProcessInput;
+
+  constructor(child: WorkerChild, input: SoftwareWorkerProcessInput) {
+    this.child = child;
+    this.input = input;
+  }
+
+  async start(): Promise<void> {
+    await new Promise<void>((resolve, reject) => {
+      this.child.stdin.end(JSON.stringify(this.input), (error?: Error | null) => {
+        if (error) {
+          reject(error);
+
+          return;
+        }
+
+        resolve();
+      });
+    });
+  }
+
+  abort(): void {
+    this.child.kill();
+  }
+}
+
+async function waitForSpawn(child: WorkerChild): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    child.once("spawn", resolve);
+    child.once("error", reject);
+  });
+}

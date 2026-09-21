@@ -1,0 +1,168 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import {
+  LocalDispatcher,
+  type LaunchRequest,
+  type WorkerHandle,
+  type WorkerLauncher,
+} from "../dispatcher/local-dispatcher.ts";
+import {
+  LocalSoftwareProcessLauncher,
+  type WorkerExit,
+} from "../dispatcher/local-software-process-launcher.ts";
+import { openFactoryDatabase } from "../persistence/database.ts";
+import { TaskStore } from "../persistence/task-store.ts";
+import { createCoordinatorServer } from "./coordinator-server.ts";
+
+describe("local software flow", () => {
+  it("moves a task from intake through a separate worker process to the QA queue", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "product-factory-process-flow-"));
+    const database = openFactoryDatabase(join(directory, "factory.sqlite"));
+
+    const store = new TaskStore(
+      database,
+      createIdSequence(["software-queue-1", "claim-1", "qa-queue-1"]),
+      () => "2026-04-20T10:00:00Z",
+    );
+
+    const softwareLauncher = new DelegatingLauncher();
+
+    const dispatcher = new LocalDispatcher(
+      store,
+      softwareLauncher,
+      new UnsupportedLauncher(),
+      createIdSequence(["software-attempt-1"]),
+    );
+
+    const server = createCoordinatorServer(store, createIdSequence(["task-1"]), dispatcher);
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+    const address = server.address();
+
+    if (address === null || !(address instanceof Object)) {
+      throw new Error("Expected coordinator to listen on a TCP address");
+    }
+
+    const workerExit = deferred<WorkerExit>();
+    const apiUrl = addressUrl(address);
+
+    softwareLauncher.delegate = new LocalSoftwareProcessLauncher(
+      process.execPath,
+      [fileURLToPath(new URL("../worker/software-worker-main.ts", import.meta.url))],
+      apiUrl,
+      {
+        ...process.env,
+        FACTORY_SOFTWARE_AGENT_EXECUTABLE: process.execPath,
+        FACTORY_SOFTWARE_AGENT_ARGS: JSON.stringify(["-e", "process.stdin.resume()"]),
+      },
+      workerExit.resolve,
+    );
+
+    try {
+      const created = await fetch(`${apiUrl}/tasks`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Implement through a child process",
+          description: "Prove the local process boundary.",
+          complexity: "S",
+        }),
+      });
+
+      expect(created.status).toBe(201);
+
+      const dispatched = await fetch(`${apiUrl}/dispatch`, { method: "POST" });
+
+      expect(dispatched.status).toBe(200);
+      await expect(workerExit.promise).resolves.toEqual({ code: 0, signal: null });
+
+      const completed = await fetch(`${apiUrl}/tasks/task-1`);
+
+      expect(completed.status).toBe(200);
+      await expect(completed.json()).resolves.toMatchObject({
+        task: {
+          id: "task-1",
+          state: "qa_queued",
+          queueEntry: { id: "qa-queue-1", workType: "qa" },
+          activeAttempt: null,
+        },
+      });
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => {
+          if (error) {
+            reject(error);
+
+            return;
+          }
+
+          resolve();
+        });
+      });
+      database.$client.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});
+
+class DelegatingLauncher implements WorkerLauncher {
+  delegate: WorkerLauncher | null = null;
+
+  async launch(request: LaunchRequest): Promise<WorkerHandle> {
+    if (!this.delegate) {
+      throw new Error("Software launcher is not configured");
+    }
+
+    return this.delegate.launch(request);
+  }
+}
+
+class UnsupportedLauncher implements WorkerLauncher {
+  async launch(): Promise<WorkerHandle> {
+    throw new Error("Unexpected QA launch");
+  }
+}
+
+interface Deferred<Value> {
+  readonly promise: Promise<Value>;
+  readonly resolve: (value: Value) => void;
+}
+
+function deferred<Value>(): Deferred<Value> {
+  let resolvePromise: ((value: Value) => void) | undefined;
+
+  const promise = new Promise<Value>((resolve) => {
+    resolvePromise = resolve;
+  });
+
+  if (!resolvePromise) {
+    throw new Error("Deferred promise did not expose its resolver");
+  }
+
+  return { promise, resolve: resolvePromise };
+}
+
+function addressUrl(address: AddressInfo): string {
+  return `http://127.0.0.1:${address.port}`;
+}
+
+function createIdSequence(ids: readonly string[]): () => string {
+  let index = 0;
+
+  return () => {
+    const id = ids[index];
+
+    if (!id) {
+      throw new Error("Test requested more IDs than provided");
+    }
+
+    index += 1;
+
+    return id;
+  };
+}

@@ -190,6 +190,23 @@ export class TaskStore {
     });
   }
 
+  failAttempt(taskId: string, attemptId: string, workType: WorkType): TaskUpdateResult {
+    return this.database.transaction(() => {
+      const task = this.getTask(taskId);
+
+      if (!task) {
+        return { accepted: false, reason: "task_not_found" };
+      }
+
+      const event: StoreEvent =
+        workType === "software"
+          ? { type: "software.failed", attemptId }
+          : { type: "qa.blocked", attemptId };
+
+      return this.applyEvent(taskId, task.version, event);
+    });
+  }
+
   claimNext(): QueueClaim | null {
     return this.database.transaction(
       (): QueueClaim | null => {

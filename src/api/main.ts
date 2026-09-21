@@ -1,6 +1,19 @@
+import { fileURLToPath } from "node:url";
 import { createCoordinatorServer } from "./coordinator-server.ts";
+import {
+  LocalDispatcher,
+  type WorkerHandle,
+  type WorkerLauncher,
+} from "../dispatcher/local-dispatcher.ts";
+import { LocalSoftwareProcessLauncher } from "../dispatcher/local-software-process-launcher.ts";
 import { openFactoryDatabase } from "../persistence/database.ts";
 import { TaskStore } from "../persistence/task-store.ts";
+
+class UnsupportedQaLauncher implements WorkerLauncher {
+  async launch(): Promise<WorkerHandle> {
+    throw new Error("Local QA workers are not implemented");
+  }
+}
 
 const databasePath = process.env.FACTORY_DATABASE_PATH ?? "factory.sqlite";
 
@@ -14,7 +27,25 @@ if (!Number.isInteger(port) || port < 1 || port > 65_535) {
 
 const database = openFactoryDatabase(databasePath);
 
-const server = createCoordinatorServer(new TaskStore(database));
+const store = new TaskStore(database);
+
+const coordinatorUrl = process.env.FACTORY_COORDINATOR_URL ?? `http://127.0.0.1:${port}`;
+
+const softwareAgentExecutable = process.env.FACTORY_SOFTWARE_AGENT_EXECUTABLE;
+
+const dispatcher = softwareAgentExecutable
+  ? new LocalDispatcher(
+      store,
+      new LocalSoftwareProcessLauncher(
+        process.execPath,
+        [fileURLToPath(new URL("../worker/software-worker-main.ts", import.meta.url))],
+        coordinatorUrl,
+      ),
+      new UnsupportedQaLauncher(),
+    )
+  : undefined;
+
+const server = createCoordinatorServer(store, undefined, dispatcher);
 
 server.listen(port, host, () => {
   process.stdout.write(`Factory coordinator listening at http://${host}:${port}\n`);

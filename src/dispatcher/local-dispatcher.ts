@@ -8,8 +8,13 @@ export interface LaunchRequest {
   readonly task: Task;
 }
 
+export interface WorkerHandle {
+  start(): Promise<void>;
+  abort(): void;
+}
+
 export interface WorkerLauncher {
-  launch(request: LaunchRequest): Promise<void>;
+  launch(request: LaunchRequest): Promise<WorkerHandle>;
 }
 
 export type DispatchResult =
@@ -64,8 +69,10 @@ export class LocalDispatcher {
       throw new Error(`Claimed task ${claim.taskId} was not found`);
     }
 
+    let worker: WorkerHandle;
+
     try {
-      await launcher.launch({ claim, attemptId, task });
+      worker = await launcher.launch({ claim, attemptId, task });
     } catch (error) {
       const released = this.store.releaseClaim(claim.id, claim.claimId);
 
@@ -81,7 +88,23 @@ export class LocalDispatcher {
     const started = this.store.startClaim(claim.id, claim.claimId, attemptId, claim.taskVersion);
 
     if (!started.accepted) {
+      worker.abort();
       throw new Error(`Started worker could not be recorded: ${started.reason}`);
+    }
+
+    try {
+      await worker.start();
+    } catch (error) {
+      worker.abort();
+      const failed = this.store.failAttempt(claim.taskId, attemptId, claim.workType);
+
+      if (!failed.accepted) {
+        throw new Error(`Worker start failed and could not be recorded: ${failed.reason}`, {
+          cause: error,
+        });
+      }
+
+      throw error;
     }
 
     return {

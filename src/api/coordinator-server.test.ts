@@ -7,6 +7,7 @@ import { runCli } from "../cli/run-cli.ts";
 import {
   LocalDispatcher,
   type LaunchRequest,
+  type WorkerHandle,
   type WorkerLauncher,
 } from "../dispatcher/local-dispatcher.ts";
 import { openFactoryDatabase } from "../persistence/database.ts";
@@ -425,8 +426,13 @@ async function withServer(
 class RecordingLauncher implements WorkerLauncher {
   readonly requests: LaunchRequest[] = [];
 
-  async launch(request: LaunchRequest): Promise<void> {
+  async launch(request: LaunchRequest): Promise<WorkerHandle> {
     this.requests.push(request);
+
+    return {
+      abort: () => undefined,
+      start: async () => undefined,
+    };
   }
 }
 
