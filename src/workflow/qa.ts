@@ -1,24 +1,25 @@
 import { validateAttempt } from "./attempt.ts";
-import type { Complexity, TransitionResult, Workflow } from "./types.ts";
+import type { Complexity, Task, TransitionResult } from "./types.ts";
 
-export function queueQa(workflow: Workflow, queueEntryId: string): TransitionResult {
-  if (workflow.state !== "prepped") {
+export function queueQa(task: Task, queueEntryId: string): TransitionResult {
+  if (task.state !== "prepped") {
     return { accepted: false, reason: "invalid_transition" };
   }
 
   return {
     accepted: true,
-    workflow: {
-      ...workflow,
+    task: {
+      ...task,
       state: "qa_queued",
+      version: task.version + 1,
       queueEntry: { id: queueEntryId, workType: "qa" },
     },
     nextAction: { type: "none" },
   };
 }
 
-export function passQa(workflow: Workflow, attemptId: string): TransitionResult {
-  const mismatch = validateAttempt(workflow, "in_qa", "qa", attemptId);
+export function passQa(task: Task, attemptId: string): TransitionResult {
+  const mismatch = validateAttempt(task, "in_qa", "qa", attemptId);
 
   if (mismatch) {
     return mismatch;
@@ -26,17 +27,18 @@ export function passQa(workflow: Workflow, attemptId: string): TransitionResult 
 
   return {
     accepted: true,
-    workflow: {
-      ...workflow,
+    task: {
+      ...task,
       state: "qa_passed",
+      version: task.version + 1,
       activeAttempt: null,
     },
     nextAction: { type: "none" },
   };
 }
 
-export function failQa(workflow: Workflow, attemptId: string): TransitionResult {
-  const mismatch = validateAttempt(workflow, "in_qa", "qa", attemptId);
+export function failQa(task: Task, attemptId: string): TransitionResult {
+  const mismatch = validateAttempt(task, "in_qa", "qa", attemptId);
 
   if (mismatch) {
     return mismatch;
@@ -44,19 +46,20 @@ export function failQa(workflow: Workflow, attemptId: string): TransitionResult 
 
   return {
     accepted: true,
-    workflow: {
-      ...workflow,
+    task: {
+      ...task,
       state: "qa_failed",
+      version: task.version + 1,
       activeAttempt: null,
     },
-    nextAction: needsAutomaticRepair(workflow.complexity)
+    nextAction: needsAutomaticRepair(task.complexity)
       ? { type: "enqueue", workType: "software" }
       : { type: "wait_for_human" },
   };
 }
 
-export function blockQa(workflow: Workflow, attemptId: string): TransitionResult {
-  const mismatch = validateAttempt(workflow, "in_qa", "qa", attemptId);
+export function blockQa(task: Task, attemptId: string): TransitionResult {
+  const mismatch = validateAttempt(task, "in_qa", "qa", attemptId);
 
   if (mismatch) {
     return mismatch;
@@ -64,9 +67,10 @@ export function blockQa(workflow: Workflow, attemptId: string): TransitionResult
 
   return {
     accepted: true,
-    workflow: {
-      ...workflow,
+    task: {
+      ...task,
       state: "blocked",
+      version: task.version + 1,
       activeAttempt: null,
     },
     nextAction: { type: "wait_for_human" },

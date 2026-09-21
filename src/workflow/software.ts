@@ -1,28 +1,25 @@
 import { validateAttempt } from "./attempt.ts";
-import type { TransitionResult, Workflow } from "./types.ts";
+import type { Task, TransitionResult } from "./types.ts";
 
-export function queueSoftware(workflow: Workflow, queueEntryId: string): TransitionResult {
-  if (workflow.state !== "received" && workflow.state !== "qa_failed") {
+export function queueSoftware(task: Task, queueEntryId: string): TransitionResult {
+  if (task.state !== "received" && task.state !== "qa_failed") {
     return { accepted: false, reason: "invalid_transition" };
   }
 
   return {
     accepted: true,
-    workflow: {
-      ...workflow,
+    task: {
+      ...task,
       state: "software_queued",
+      version: task.version + 1,
       queueEntry: { id: queueEntryId, workType: "software" },
     },
     nextAction: { type: "none" },
   };
 }
 
-export function finishSoftware(
-  workflow: Workflow,
-  attemptId: string,
-  prepped: boolean,
-): TransitionResult {
-  const mismatch = validateAttempt(workflow, "implementing", "software", attemptId);
+export function finishSoftware(task: Task, attemptId: string, prepped: boolean): TransitionResult {
+  const mismatch = validateAttempt(task, "implementing", "software", attemptId);
 
   if (mismatch) {
     return mismatch;
@@ -31,9 +28,10 @@ export function finishSoftware(
   if (!prepped) {
     return {
       accepted: true,
-      workflow: {
-        ...workflow,
+      task: {
+        ...task,
         state: "blocked",
+        version: task.version + 1,
         activeAttempt: null,
       },
       nextAction: { type: "wait_for_human" },
@@ -42,9 +40,10 @@ export function finishSoftware(
 
   return {
     accepted: true,
-    workflow: {
-      ...workflow,
+    task: {
+      ...task,
       state: "prepped",
+      version: task.version + 1,
       activeAttempt: null,
     },
     nextAction: { type: "enqueue", workType: "qa" },

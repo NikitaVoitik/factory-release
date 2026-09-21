@@ -3,26 +3,26 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { openWorkflowDatabase, type WorkflowDatabase } from "./database.ts";
-import { WorkflowStore } from "./workflow-store.ts";
+import type { TaskInput } from "../tasks/task-input.ts";
+import type { Complexity } from "../task.ts";
+import { openFactoryDatabase, type FactoryDatabase } from "./database.ts";
+import { TaskStore } from "./task-store.ts";
 
 const TASK_ID = "task-1";
 
 const NOW = "2026-04-20T10:00:00.000Z";
 
-describe("WorkflowStore", () => {
+describe("TaskStore", () => {
   it("receives a task and durably queues software work", () => {
     withStore(["software-queue-1"], ({ store }) => {
-      const stored = store.receiveTask(TASK_ID, "M");
+      const stored = store.createTask(TASK_ID, taskInput("M")).task;
 
-      expect(stored).toEqual({
-        workflow: {
-          taskId: TASK_ID,
-          complexity: "M",
-          state: "software_queued",
-          queueEntry: { id: "software-queue-1", workType: "software" },
-          activeAttempt: null,
-        },
+      expect(stored).toMatchObject({
+        id: TASK_ID,
+        complexity: "M",
+        state: "software_queued",
+        queueEntry: { id: "software-queue-1", workType: "software" },
+        activeAttempt: null,
         version: 2,
       });
       expect(store.getQueuedEntries()).toEqual([
@@ -55,17 +55,56 @@ describe("WorkflowStore", () => {
     });
   });
 
+  it("stores a Notion task snapshot and deduplicates its source page", () => {
+    withStore(["software-queue-1"], ({ store }) => {
+      const input: TaskInput = {
+        source: "notion",
+        sourceId: "notion-page-1",
+        title: "Repair board loading",
+        summary: "The board remains blank",
+        description: "## Expected\n\nThe board loads its cards.",
+        complexity: "S+",
+        side: "Front",
+        taskTypes: ["Bug", "Improvement"],
+      };
+
+      const created = store.createTask(TASK_ID, input);
+
+      const duplicate = store.createTask("duplicate-task-id", {
+        ...input,
+        title: "A later duplicate delivery",
+      });
+
+      expect(created).toMatchObject({
+        created: true,
+        task: {
+          id: TASK_ID,
+          source: "notion",
+          sourceId: "notion-page-1",
+          title: "Repair board loading",
+          summary: "The board remains blank",
+          description: "## Expected\n\nThe board loads its cards.",
+          side: "Front",
+          taskTypes: ["Bug", "Improvement"],
+        },
+      });
+      expect(duplicate).toEqual({ created: false, task: created.task });
+      expect(store.getQueuedEntries()).toHaveLength(1);
+      expect(store.getTask("duplicate-task-id")).toBeNull();
+    });
+  });
+
   it("persists attempts and automatic QA and repair queue entries", () => {
     withStore(
       ["software-queue-1", "claim-1", "qa-queue-1", "claim-2", "software-queue-2"],
       ({ store }) => {
-        store.receiveTask(TASK_ID, "M");
+        store.createTask(TASK_ID, taskInput("M"));
 
         const implementing = startNext(store, 2, "software-attempt-1");
 
         expect(implementing).toMatchObject({
           version: 3,
-          workflow: { state: "implementing" },
+          state: "implementing",
         });
 
         const qaQueued = expectStored(
@@ -77,10 +116,8 @@ describe("WorkflowStore", () => {
 
         expect(qaQueued).toMatchObject({
           version: 5,
-          workflow: {
-            state: "qa_queued",
-            queueEntry: { id: "qa-queue-1", workType: "qa" },
-          },
+          state: "qa_queued",
+          queueEntry: { id: "qa-queue-1", workType: "qa" },
         });
 
         startNext(store, 5, "qa-attempt-1");
@@ -94,11 +131,9 @@ describe("WorkflowStore", () => {
 
         expect(repairQueued).toMatchObject({
           version: 8,
-          workflow: {
-            state: "software_queued",
-            queueEntry: { id: "software-queue-2", workType: "software" },
-            activeAttempt: null,
-          },
+          state: "software_queued",
+          queueEntry: { id: "software-queue-2", workType: "software" },
+          activeAttempt: null,
         });
         expect(store.getAttempts(TASK_ID)).toEqual([
           {
@@ -165,7 +200,7 @@ describe("WorkflowStore", () => {
 
   it("leaves large failed tasks waiting without creating repair work", () => {
     withStore(["software-queue-1", "claim-1", "qa-queue-1", "claim-2"], ({ store }) => {
-      store.receiveTask(TASK_ID, "L");
+      store.createTask(TASK_ID, taskInput("L"));
       startNext(store, 2, "software-attempt-1");
       expectStored(
         store.handleEvent(TASK_ID, 3, {
@@ -184,7 +219,9 @@ describe("WorkflowStore", () => {
 
       expect(failed).toMatchObject({
         version: 7,
-        workflow: { state: "qa_failed", queueEntry: null, activeAttempt: null },
+        state: "qa_failed",
+        queueEntry: null,
+        activeAttempt: null,
       });
       expect(store.getQueuedEntries()).toEqual([]);
     });
@@ -192,7 +229,7 @@ describe("WorkflowStore", () => {
 
   it("records software failures as blocked attempts", () => {
     withStore(["software-queue-1", "claim-1"], ({ store }) => {
-      store.receiveTask(TASK_ID, "S");
+      store.createTask(TASK_ID, taskInput("S"));
       startNext(store, 2, "software-attempt-1");
 
       const blocked = expectStored(
@@ -204,7 +241,8 @@ describe("WorkflowStore", () => {
 
       expect(blocked).toMatchObject({
         version: 4,
-        workflow: { state: "blocked", activeAttempt: null },
+        state: "blocked",
+        activeAttempt: null,
       });
       expect(store.getAttempts(TASK_ID)).toMatchObject([
         { id: "software-attempt-1", status: "failed", finishedAt: NOW },
@@ -219,7 +257,7 @@ describe("WorkflowStore", () => {
     "records $eventType as a finished QA attempt",
     ({ eventType, expectedState, attemptStatus }) => {
       withStore(["software-queue-1", "claim-1", "qa-queue-1", "claim-2"], ({ store }) => {
-        store.receiveTask(TASK_ID, "M");
+        store.createTask(TASK_ID, taskInput("M"));
         startNext(store, 2, "software-attempt-1");
         expectStored(
           store.handleEvent(TASK_ID, 3, {
@@ -238,7 +276,8 @@ describe("WorkflowStore", () => {
 
         expect(finished).toMatchObject({
           version: 7,
-          workflow: { state: expectedState, activeAttempt: null },
+          state: expectedState,
+          activeAttempt: null,
         });
         expect(store.getAttempts(TASK_ID)).toContainEqual(
           expect.objectContaining({
@@ -260,7 +299,7 @@ describe("WorkflowStore", () => {
         }),
       ).toEqual({ accepted: false, reason: "task_not_found" });
 
-      store.receiveTask(TASK_ID, "S");
+      store.createTask(TASK_ID, taskInput("S"));
       const historyLength = store.getTaskHistory(TASK_ID).length;
 
       expect(
@@ -281,7 +320,7 @@ describe("WorkflowStore", () => {
 
   it("claims, releases, reclaims, and starts queued work", () => {
     withStore(["software-queue-1", "claim-1", "claim-2"], ({ store }) => {
-      store.receiveTask(TASK_ID, "M");
+      store.createTask(TASK_ID, taskInput("M"));
 
       const firstClaim = expectClaim(store.claimNext());
 
@@ -321,14 +360,12 @@ describe("WorkflowStore", () => {
 
       expect(implementing).toMatchObject({
         version: 3,
-        workflow: {
-          state: "implementing",
-          queueEntry: null,
-          activeAttempt: {
-            id: "software-attempt-1",
-            queueEntryId: "software-queue-1",
-            workType: "software",
-          },
+        state: "implementing",
+        queueEntry: null,
+        activeAttempt: {
+          id: "software-attempt-1",
+          queueEntryId: "software-queue-1",
+          workType: "software",
         },
       });
       expect(store.getTaskQueueEntries(TASK_ID)).toMatchObject([
@@ -345,8 +382,8 @@ describe("WorkflowStore", () => {
 
   it("claims queued entries in stable FIFO order", () => {
     withStore(["queue-b", "queue-a", "claim-1"], ({ store }) => {
-      store.receiveTask("task-b", "S");
-      store.receiveTask("task-a", "S");
+      store.createTask("task-b", taskInput("S"));
+      store.createTask("task-a", taskInput("S"));
 
       expect(store.claimNext()).toMatchObject({
         id: "queue-a",
@@ -358,7 +395,7 @@ describe("WorkflowStore", () => {
 
   it("rolls back a transition when its automatic queue insert fails", () => {
     withStore(["duplicate-queue", "claim-1", "duplicate-queue"], ({ store }) => {
-      store.receiveTask(TASK_ID, "S");
+      store.createTask(TASK_ID, taskInput("S"));
       startNext(store, 2, "software-attempt-1");
 
       expect(() =>
@@ -367,12 +404,10 @@ describe("WorkflowStore", () => {
           attemptId: "software-attempt-1",
         }),
       ).toThrow(/UNIQUE constraint failed/u);
-      expect(store.getWorkflow(TASK_ID)).toMatchObject({
+      expect(store.getTask(TASK_ID)).toMatchObject({
         version: 3,
-        workflow: {
-          state: "implementing",
-          activeAttempt: { id: "software-attempt-1" },
-        },
+        state: "implementing",
+        activeAttempt: { id: "software-attempt-1" },
       });
       expect(store.getAttempts(TASK_ID)).toMatchObject([
         { id: "software-attempt-1", status: "running", finishedAt: null },
@@ -383,17 +418,17 @@ describe("WorkflowStore", () => {
 
   it("reopens a database without reapplying migrations", () => {
     withDatabase(({ database, databasePath }) => {
-      const store = new WorkflowStore(database, createIdSequence(["software-queue-1"]), () => NOW);
-      store.receiveTask(TASK_ID, "XS");
+      const store = new TaskStore(database, createIdSequence(["software-queue-1"]), () => NOW);
+      store.createTask(TASK_ID, taskInput("XS"));
       expect(journalMode(database)).toBe("wal");
       database.$client.close();
 
-      const reopened = openWorkflowDatabase(databasePath);
+      const reopened = openFactoryDatabase(databasePath);
 
       try {
-        expect(new WorkflowStore(reopened).getWorkflow(TASK_ID)).toMatchObject({
+        expect(new TaskStore(reopened).getTask(TASK_ID)).toMatchObject({
           version: 2,
-          workflow: { state: "software_queued" },
+          state: "software_queued",
         });
         expect(
           reopened.$client
@@ -404,6 +439,7 @@ describe("WorkflowStore", () => {
         ).toEqual([
           { version: 1, filename: "001_initial.sql" },
           { version: 2, filename: "002_queue_claims.sql" },
+          { version: 3, filename: "003_task_snapshots.sql" },
         ]);
       } finally {
         reopened.$client.close();
@@ -443,10 +479,10 @@ describe("WorkflowStore", () => {
       legacy.close();
     }
 
-    const migrated = openWorkflowDatabase(databasePath);
+    const migrated = openFactoryDatabase(databasePath);
 
     try {
-      const store = new WorkflowStore(migrated);
+      const store = new TaskStore(migrated);
 
       expect(store.getTaskQueueEntries(TASK_ID)).toMatchObject([
         {
@@ -475,19 +511,17 @@ describe("WorkflowStore", () => {
   });
 
   it("supports an in-memory database and default IDs and timestamps", () => {
-    const database = openWorkflowDatabase(":memory:");
+    const database = openFactoryDatabase(":memory:");
 
     try {
-      const stored = new WorkflowStore(database).receiveTask(TASK_ID, "XS");
+      const stored = new TaskStore(database).createTask(TASK_ID, taskInput("XS")).task;
 
       expect(stored).toMatchObject({
         version: 2,
-        workflow: {
-          state: "software_queued",
-          queueEntry: { workType: "software" },
-        },
+        state: "software_queued",
+        queueEntry: { workType: "software" },
       });
-      expect(stored.workflow.queueEntry?.id).toMatch(
+      expect(stored.queueEntry?.id).toMatch(
         /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[\dA-Fa-f]{4}-[\da-f]{12}$/u,
       );
       expect(storeTimestamp(database)).toMatch(/^\d{4}-\d{2}-\d{2}T/u);
@@ -499,7 +533,7 @@ describe("WorkflowStore", () => {
 
   it("enforces enum and single-active-work constraints in SQLite", () => {
     withStore(["software-queue-1"], ({ database, store }) => {
-      store.receiveTask(TASK_ID, "M");
+      store.createTask(TASK_ID, taskInput("M"));
 
       expect(() =>
         database.$client
@@ -524,18 +558,18 @@ describe("WorkflowStore", () => {
 });
 
 interface StoreFixture {
-  readonly database: WorkflowDatabase;
-  readonly store: WorkflowStore;
+  readonly database: FactoryDatabase;
+  readonly store: TaskStore;
 }
 
 interface DatabaseFixture {
-  readonly database: WorkflowDatabase;
+  readonly database: FactoryDatabase;
   readonly databasePath: string;
 }
 
 function withStore(ids: readonly string[], run: (fixture: StoreFixture) => void): void {
   withDatabase(({ database }) => {
-    const store = new WorkflowStore(database, createIdSequence(ids), () => NOW);
+    const store = new TaskStore(database, createIdSequence(ids), () => NOW);
     run({ database, store });
   });
 }
@@ -543,7 +577,7 @@ function withStore(ids: readonly string[], run: (fixture: StoreFixture) => void)
 function withDatabase(run: (fixture: DatabaseFixture) => void): void {
   const directory = mkdtempSync(join(tmpdir(), "product-factory-test-"));
   const databasePath = join(directory, "factory.sqlite");
-  const database = openWorkflowDatabase(databasePath);
+  const database = openFactoryDatabase(databasePath);
 
   try {
     run({ database, databasePath });
@@ -572,13 +606,23 @@ function createIdSequence(ids: readonly string[]): () => string {
   };
 }
 
-function startNext(store: WorkflowStore, version: number, attemptId: string) {
+function taskInput(complexity: Complexity): TaskInput {
+  return {
+    source: "cli",
+    title: "Test task",
+    description: "Test task description",
+    complexity,
+    taskTypes: [],
+  };
+}
+
+function startNext(store: TaskStore, version: number, attemptId: string) {
   const claim = expectClaim(store.claimNext());
 
   return expectStored(store.startClaim(claim.id, claim.claimId, attemptId, version));
 }
 
-function expectClaim(claim: ReturnType<WorkflowStore["claimNext"]>) {
+function expectClaim(claim: ReturnType<TaskStore["claimNext"]>) {
   expect(claim).not.toBeNull();
 
   if (!claim) {
@@ -589,18 +633,18 @@ function expectClaim(claim: ReturnType<WorkflowStore["claimNext"]>) {
 }
 
 function expectStored(
-  result: ReturnType<WorkflowStore["handleEvent"]>,
-): Extract<ReturnType<WorkflowStore["handleEvent"]>, { accepted: true }>["stored"] {
+  result: ReturnType<TaskStore["handleEvent"]>,
+): Extract<ReturnType<TaskStore["handleEvent"]>, { accepted: true }>["task"] {
   expect(result.accepted).toBe(true);
 
   if (!result.accepted) {
-    throw new Error(`Expected stored transition, received ${result.reason}`);
+    throw new Error(`Expected accepted transition, received ${result.reason}`);
   }
 
-  return result.stored;
+  return result.task;
 }
 
-function storeTimestamp(database: WorkflowDatabase): string {
+function storeTimestamp(database: FactoryDatabase): string {
   const row = database.$client
     .prepare<[], { created_at: string }>("SELECT created_at FROM tasks WHERE id = 'task-1'")
     .get();
@@ -612,7 +656,7 @@ function storeTimestamp(database: WorkflowDatabase): string {
   return row.created_at;
 }
 
-function journalMode(database: WorkflowDatabase): string {
+function journalMode(database: FactoryDatabase): string {
   const row = database.$client.prepare<[], { journal_mode: string }>("PRAGMA journal_mode").get();
 
   if (!row) {
@@ -622,7 +666,7 @@ function journalMode(database: WorkflowDatabase): string {
   return row.journal_mode;
 }
 
-function foreignKeysEnabled(database: WorkflowDatabase): number {
+function foreignKeysEnabled(database: FactoryDatabase): number {
   const row = database.$client.prepare<[], { foreign_keys: number }>("PRAGMA foreign_keys").get();
 
   if (!row) {

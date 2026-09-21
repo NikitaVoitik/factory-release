@@ -10,6 +10,8 @@
   },
   "scripts": {
     "check": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test:coverage",
+    "factory": "node src/cli/main.ts",
+    "factory:server": "node src/api/main.ts",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "lint": "oxlint --deny-warnings .",

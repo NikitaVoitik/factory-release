@@ -9,13 +9,14 @@ const MIGRATIONS_DIRECTORY = fileURLToPath(new URL("./migrations", import.meta.u
 const MIGRATIONS = [
   { version: 1, filename: "001_initial.sql" },
   { version: 2, filename: "002_queue_claims.sql" },
+  { version: 3, filename: "003_task_snapshots.sql" },
 ] as const;
 
-export type WorkflowDatabase = BetterSQLite3Database<typeof schema> & {
+export type FactoryDatabase = BetterSQLite3Database<typeof schema> & {
   readonly $client: Database.Database;
 };
 
-export function openWorkflowDatabase(path: string): WorkflowDatabase {
+export function openFactoryDatabase(path: string): FactoryDatabase {
   const database = new Database(path);
   database.pragma("foreign_keys = ON");
   database.pragma("busy_timeout = 5000");

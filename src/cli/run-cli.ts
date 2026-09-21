@@ -1,0 +1,101 @@
+import { parseArgs } from "node:util";
+import * as v from "valibot";
+import { TASK_INPUT_SCHEMA } from "../tasks/task-input.ts";
+
+export interface CliDependencies {
+  readonly apiUrl: string;
+  readonly fetch: typeof fetch;
+  readonly readFile: (path: string) => string;
+  readonly write: (output: string) => void;
+}
+
+export async function runCli(
+  args: readonly string[],
+  dependencies: CliDependencies,
+): Promise<void> {
+  const [resource, action, ...commandArgs] = args;
+
+  if (resource !== "task") {
+    throw new Error(usage());
+  }
+
+  if (action === "add") {
+    await addTask(commandArgs, dependencies);
+
+    return;
+  }
+
+  if (action === "show" && commandArgs.length === 1) {
+    const [identifier] = commandArgs;
+
+    if (!identifier) {
+      throw new Error(usage());
+    }
+
+    await requestAndWrite(
+      `${dependencies.apiUrl}/tasks/${encodeURIComponent(identifier)}`,
+      undefined,
+      dependencies,
+    );
+
+    return;
+  }
+
+  throw new Error(usage());
+}
+
+async function addTask(args: readonly string[], dependencies: CliDependencies): Promise<void> {
+  const { values } = parseArgs({
+    args,
+    options: {
+      title: { type: "string" },
+      "description-file": { type: "string" },
+      complexity: { type: "string" },
+    },
+    strict: true,
+  });
+
+  if (!values.title || !values["description-file"] || !values.complexity) {
+    throw new Error("task add requires --title, --description-file, and --complexity");
+  }
+
+  const input = v.parse(TASK_INPUT_SCHEMA, {
+    source: "cli",
+    title: values.title,
+    description: dependencies.readFile(values["description-file"]),
+    complexity: values.complexity,
+  });
+
+  await requestAndWrite(
+    `${dependencies.apiUrl}/tasks`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+    },
+    dependencies,
+  );
+}
+
+async function requestAndWrite(
+  url: string,
+  init: RequestInit | undefined,
+  dependencies: CliDependencies,
+): Promise<void> {
+  const response = await dependencies.fetch(url, init);
+  const body = await response.text();
+
+  if (!response.ok) {
+    throw new Error(`Coordinator returned ${response.status}: ${body}`);
+  }
+
+  dependencies.write(body);
+}
+
+function usage(): string {
+  return [
+    "Usage:",
+    "  factory task add --title <title> --description-file <path> --complexity <size>",
+    "  factory task show <task-id>",
+  ].join("\n");
+}

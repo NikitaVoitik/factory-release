@@ -1,3 +1,5 @@
+import type { TaskSide, TaskSource, TaskType } from "../tasks/task-input.ts";
+
 export type Complexity = "XS" | "S" | "S+" | "M" | "L" | "XL";
 
 export type WorkType = "software" | "qa";
@@ -24,15 +26,25 @@ export interface ActiveAttempt {
   readonly queueEntryId: string;
 }
 
-export interface Workflow {
-  readonly taskId: string;
+export interface Task {
+  readonly id: string;
+  readonly source: TaskSource;
+  readonly sourceId: string | null;
+  readonly title: string;
+  readonly summary: string | null;
+  readonly description: string;
   readonly complexity: Complexity;
+  readonly side: TaskSide | null;
+  readonly taskTypes: readonly TaskType[];
   readonly state: TaskState;
+  readonly version: number;
   readonly queueEntry: QueueEntry | null;
   readonly activeAttempt: ActiveAttempt | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
 }
 
-export type WorkflowEvent =
+export type TaskEvent =
   | {
       readonly type: "software.queued";
       readonly queueEntryId: string;
@@ -90,7 +102,7 @@ export type TransitionRejection =
 export type TransitionResult =
   | {
       readonly accepted: true;
-      readonly workflow: Workflow;
+      readonly task: Task;
       readonly nextAction: NextAction;
     }
   | {

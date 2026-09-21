@@ -4,10 +4,13 @@ export default defineConfig({
   test: {
     coverage: {
       include: [
+        "src/api/coordinator-server.ts",
+        "src/cli/run-cli.ts",
         "src/config-values.ts",
         "src/dispatcher/local-dispatcher.ts",
         "src/persistence/database.ts",
         "src/persistence/workflow-store.ts",
+        "src/tasks/task-input.ts",
         "src/workflow/attempt.ts",
         "src/workflow/qa.ts",
         "src/workflow/software.ts",

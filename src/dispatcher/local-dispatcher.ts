@@ -1,9 +1,6 @@
 import { randomUUID } from "node:crypto";
-import {
-  type QueueClaim,
-  type StoredWorkflow,
-  type WorkflowStore,
-} from "../persistence/workflow-store.ts";
+import { type QueueClaim, type TaskStore } from "../persistence/task-store.ts";
+import type { Task } from "../task.ts";
 
 export interface LaunchRequest {
   readonly claim: QueueClaim;
@@ -22,19 +19,19 @@ export type DispatchResult =
       readonly type: "started";
       readonly attemptId: string;
       readonly claim: QueueClaim;
-      readonly stored: StoredWorkflow;
+      readonly task: Task;
     };
 
 type CreateId = () => string;
 
 export class LocalDispatcher {
-  private readonly store: WorkflowStore;
+  private readonly store: TaskStore;
   private readonly softwareLauncher: WorkerLauncher;
   private readonly qaLauncher: WorkerLauncher;
   private readonly createId: CreateId;
 
   constructor(
-    store: WorkflowStore,
+    store: TaskStore,
     softwareLauncher: WorkerLauncher,
     qaLauncher: WorkerLauncher,
     createId: CreateId = randomUUID,
@@ -79,7 +76,7 @@ export class LocalDispatcher {
       type: "started",
       attemptId,
       claim,
-      stored: started.stored,
+      task: started.task,
     };
   }
 }

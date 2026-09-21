@@ -1,25 +1,25 @@
 import { and, asc, eq, inArray } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import {
-  createWorkflow,
-  transitionWorkflow,
-  type Complexity,
+  initializeTask,
+  transitionTask,
   type NextAction,
+  type Task,
+  type TaskEvent,
   type TaskState,
   type TransitionRejection,
-  type Workflow,
-  type WorkflowEvent,
   type WorkType,
-} from "../workflow/workflow.ts";
-import type { WorkflowDatabase } from "./database.ts";
+} from "../task.ts";
+import type { TaskInput } from "../tasks/task-input.ts";
+import type { FactoryDatabase } from "./database.ts";
 import { attempts, queueEntries, tasks, transitions } from "./schema.ts";
 import type { AttemptStatus, QueueEntryStatus } from "./types.ts";
 
 export type { AttemptStatus, QueueEntryStatus } from "./types.ts";
 
-export interface StoredWorkflow {
-  readonly workflow: Workflow;
-  readonly version: number;
+export interface CreateTaskResult {
+  readonly created: boolean;
+  readonly task: Task;
 }
 
 export interface QueueEntryRecord {
@@ -65,10 +65,10 @@ export interface TransitionRecord {
 export type StoreRejection =
   TransitionRejection | "queue_claim_mismatch" | "task_not_found" | "version_mismatch";
 
-export type StoredTransitionResult =
+export type TaskUpdateResult =
   | {
       readonly accepted: true;
-      readonly stored: StoredWorkflow;
+      readonly task: Task;
     }
   | {
       readonly accepted: false;
@@ -76,11 +76,11 @@ export type StoredTransitionResult =
     };
 
 export type StoreEvent = Exclude<
-  WorkflowEvent,
+  TaskEvent,
   { readonly type: "software.queued" | "software.started" | "qa.queued" | "qa.started" }
 >;
 
-type StartEvent = Extract<WorkflowEvent, { readonly type: "software.started" | "qa.started" }>;
+type StartEvent = Extract<TaskEvent, { readonly type: "software.started" | "qa.started" }>;
 
 type PersistedEvent = StoreEvent | StartEvent;
 
@@ -88,13 +88,13 @@ type CreateId = () => string;
 
 type ReadClock = () => string;
 
-export class WorkflowStore {
-  private readonly database: WorkflowDatabase;
+export class TaskStore {
+  private readonly database: FactoryDatabase;
   private readonly createId: CreateId;
   private readonly readClock: ReadClock;
 
   constructor(
-    database: WorkflowDatabase,
+    database: FactoryDatabase,
     createId: CreateId = randomUUID,
     readClock: ReadClock = () => new Date().toISOString(),
   ) {
@@ -103,29 +103,67 @@ export class WorkflowStore {
     this.readClock = readClock;
   }
 
-  receiveTask(taskId: string, complexity: Complexity): StoredWorkflow {
-    return this.database.transaction(() => {
-      const created = createWorkflow(taskId, complexity);
+  createTask(taskId: string, input: TaskInput): CreateTaskResult {
+    return this.database.transaction(
+      () => {
+        if (input.sourceId !== undefined) {
+          const existing = this.database
+            .select({ id: tasks.id })
+            .from(tasks)
+            .where(and(eq(tasks.source, input.source), eq(tasks.sourceId, input.sourceId)))
+            .get();
 
-      const now = this.readClock();
-      this.database
-        .insert(tasks)
-        .values({
-          id: taskId,
-          complexity,
-          state: created.workflow.state,
-          version: 1,
-          createdAt: now,
-          updatedAt: now,
-        })
-        .run();
-      this.insertTransition(taskId, 1, "task.created", null, created.workflow.state, null, null);
+          if (existing) {
+            const task = this.getTask(existing.id);
 
-      return this.settleNextAction(taskId, 1, created.workflow, created.nextAction);
-    });
+            if (!task) {
+              throw new Error(`Task ${existing.id} disappeared during creation`);
+            }
+
+            return { created: false, task };
+          }
+        }
+
+        const now = this.readClock();
+        const created = initializeTask(taskId, input, now);
+        this.database
+          .insert(tasks)
+          .values({
+            id: taskId,
+            source: created.task.source,
+            sourceId: created.task.sourceId,
+            title: created.task.title,
+            summary: created.task.summary,
+            description: created.task.description,
+            complexity: created.task.complexity,
+            side: created.task.side,
+            taskTypes: created.task.taskTypes,
+            state: created.task.state,
+            version: created.task.version,
+            createdAt: created.task.createdAt,
+            updatedAt: created.task.updatedAt,
+          })
+          .run();
+        this.insertTransition(
+          taskId,
+          created.task.version,
+          "task.created",
+          null,
+          created.task.state,
+          null,
+          null,
+        );
+
+        return {
+          created: true,
+          task: this.settleNextAction(created.task, created.nextAction),
+        };
+      },
+      { behavior: "immediate" },
+    );
   }
 
-  handleEvent(taskId: string, expectedVersion: number, event: StoreEvent): StoredTransitionResult {
+  handleEvent(taskId: string, expectedVersion: number, event: StoreEvent): TaskUpdateResult {
     return this.database.transaction(() => this.applyEvent(taskId, expectedVersion, event));
   }
 
@@ -196,9 +234,9 @@ export class WorkflowStore {
     claimId: string,
     attemptId: string,
     expectedVersion: number,
-  ): StoredTransitionResult {
+  ): TaskUpdateResult {
     return this.database.transaction(
-      (): StoredTransitionResult => {
+      (): TaskUpdateResult => {
         const entry = this.database
           .select()
           .from(queueEntries)
@@ -226,10 +264,10 @@ export class WorkflowStore {
     );
   }
 
-  getWorkflow(taskId: string): StoredWorkflow | null {
-    const task = this.database.select().from(tasks).where(eq(tasks.id, taskId)).get();
+  getTask(taskId: string): Task | null {
+    const taskRow = this.database.select().from(tasks).where(eq(tasks.id, taskId)).get();
 
-    if (!task) {
+    if (!taskRow) {
       return null;
     }
 
@@ -248,20 +286,27 @@ export class WorkflowStore {
       .get();
 
     return {
-      workflow: {
-        taskId: task.id,
-        complexity: task.complexity,
-        state: task.state,
-        queueEntry: queueEntry ? { id: queueEntry.id, workType: queueEntry.workType } : null,
-        activeAttempt: activeAttempt
-          ? {
-              id: activeAttempt.id,
-              workType: activeAttempt.workType,
-              queueEntryId: activeAttempt.queueEntryId,
-            }
-          : null,
-      },
-      version: task.version,
+      id: taskRow.id,
+      source: taskRow.source,
+      sourceId: taskRow.sourceId,
+      title: taskRow.title,
+      summary: taskRow.summary,
+      description: taskRow.description,
+      complexity: taskRow.complexity,
+      side: taskRow.side,
+      taskTypes: taskRow.taskTypes,
+      state: taskRow.state,
+      version: taskRow.version,
+      queueEntry: queueEntry ? { id: queueEntry.id, workType: queueEntry.workType } : null,
+      activeAttempt: activeAttempt
+        ? {
+            id: activeAttempt.id,
+            workType: activeAttempt.workType,
+            queueEntryId: activeAttempt.queueEntryId,
+          }
+        : null,
+      createdAt: taskRow.createdAt,
+      updatedAt: taskRow.updatedAt,
     };
   }
 
@@ -305,55 +350,44 @@ export class WorkflowStore {
     taskId: string,
     expectedVersion: number,
     event: PersistedEvent,
-  ): StoredTransitionResult {
-    const stored = this.getWorkflow(taskId);
+  ): TaskUpdateResult {
+    const task = this.getTask(taskId);
 
-    if (!stored) {
+    if (!task) {
       return { accepted: false, reason: "task_not_found" };
     }
 
-    if (stored.version !== expectedVersion) {
+    if (task.version !== expectedVersion) {
       return { accepted: false, reason: "version_mismatch" };
     }
 
-    const transitioned = transitionWorkflow(stored.workflow, event);
+    const transitioned = transitionTask(task, event);
 
     if (!transitioned.accepted) {
       return transitioned;
     }
 
     this.recordEventSideEffects(taskId, event);
-    const version = stored.version + 1;
-    this.updateTask(taskId, transitioned.workflow.state, version);
+    this.updateTask(taskId, transitioned.task.state, transitioned.task.version);
     this.insertTransition(
       taskId,
-      version,
+      transitioned.task.version,
       event.type,
-      stored.workflow.state,
-      transitioned.workflow.state,
-      queueEntryIdFor(event, stored.workflow),
+      task.state,
+      transitioned.task.state,
+      queueEntryIdFor(event, task),
       event.attemptId,
     );
 
     return {
       accepted: true,
-      stored: this.settleNextAction(
-        taskId,
-        version,
-        transitioned.workflow,
-        transitioned.nextAction,
-      ),
+      task: this.settleNextAction(transitioned.task, transitioned.nextAction),
     };
   }
 
-  private settleNextAction(
-    taskId: string,
-    version: number,
-    workflow: Workflow,
-    nextAction: NextAction,
-  ): StoredWorkflow {
+  private settleNextAction(task: Task, nextAction: NextAction): Task {
     if (nextAction.type !== "enqueue") {
-      return { workflow, version };
+      return this.requireTask(task.id);
     }
 
     const queueEntryId = this.createId();
@@ -362,37 +396,46 @@ export class WorkflowStore {
       .insert(queueEntries)
       .values({
         id: queueEntryId,
-        taskId,
+        taskId: task.id,
         workType: nextAction.workType,
         status: "queued",
         createdAt: now,
       })
       .run();
 
-    const queuedEvent: WorkflowEvent =
+    const queuedEvent: TaskEvent =
       nextAction.workType === "software"
         ? { type: "software.queued", queueEntryId }
         : { type: "qa.queued", queueEntryId };
 
-    const queued = transitionWorkflow(workflow, queuedEvent);
+    const queued = transitionTask(task, queuedEvent);
 
     if (!queued.accepted) {
       throw new Error(`Automatic queue transition was rejected: ${queued.reason}`);
     }
 
-    const queuedVersion = version + 1;
-    this.updateTask(taskId, queued.workflow.state, queuedVersion);
+    this.updateTask(task.id, queued.task.state, queued.task.version);
     this.insertTransition(
-      taskId,
-      queuedVersion,
+      task.id,
+      queued.task.version,
       queuedEvent.type,
-      workflow.state,
-      queued.workflow.state,
+      task.state,
+      queued.task.state,
       queueEntryId,
       null,
     );
 
-    return { workflow: queued.workflow, version: queuedVersion };
+    return this.requireTask(task.id);
+  }
+
+  private requireTask(taskId: string): Task {
+    const task = this.getTask(taskId);
+
+    if (!task) {
+      throw new Error(`Task ${taskId} disappeared while being updated`);
+    }
+
+    return task;
   }
 
   private recordEventSideEffects(taskId: string, event: PersistedEvent): void {
@@ -473,12 +516,12 @@ export class WorkflowStore {
   }
 }
 
-function queueEntryIdFor(event: PersistedEvent, workflow: Workflow): string | null {
+function queueEntryIdFor(event: PersistedEvent, task: Task): string | null {
   if (event.type === "software.started" || event.type === "qa.started") {
     return event.queueEntryId;
   }
 
-  return workflow.activeAttempt?.queueEntryId ?? null;
+  return task.activeAttempt?.queueEntryId ?? null;
 }
 
 function completedAttemptStatus(event: StoreEvent): Exclude<AttemptStatus, "running"> {

@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
-  createWorkflow,
-  transitionWorkflow,
+  initializeTask,
+  transitionTask,
   type Complexity,
+  type Task,
+  type TaskEvent,
   type TransitionResult,
-  type Workflow,
-  type WorkflowEvent,
-} from "./workflow.ts";
+} from "../task.ts";
 
 const TASK_ID = "task-1";
 
@@ -18,111 +18,87 @@ const QA_QUEUE_ID = "queue-qa-1";
 
 const QA_ATTEMPT_ID = "attempt-qa-1";
 
-describe("workflow", () => {
+const NOW = "2026-04-20T10:00:00.000Z";
+
+describe("task progress", () => {
   it("completes the successful software and QA flow", () => {
-    const received = expectAccepted(createWorkflow(TASK_ID, "M"));
+    const received = initialTask("M");
+
     expect(received).toMatchObject({
-      workflow: {
-        taskId: TASK_ID,
-        complexity: "M",
-        state: "received",
-        queueEntry: null,
-        activeAttempt: null,
-      },
-      nextAction: { type: "enqueue", workType: "software" },
+      id: TASK_ID,
+      title: "Test task",
+      complexity: "M",
+      state: "received",
+      version: 1,
+      queueEntry: null,
+      activeAttempt: null,
     });
 
-    const softwareQueued = apply(received.workflow, {
+    const softwareQueued = apply(received, {
       type: "software.queued",
       queueEntryId: SOFTWARE_QUEUE_ID,
     });
 
-    expect(softwareQueued).toMatchObject({
-      workflow: {
-        state: "software_queued",
-        queueEntry: { id: SOFTWARE_QUEUE_ID, workType: "software" },
-        activeAttempt: null,
-      },
-      nextAction: { type: "none" },
-    });
-
-    const implementing = apply(softwareQueued.workflow, {
+    const implementing = apply(softwareQueued.task, {
       type: "software.started",
       queueEntryId: SOFTWARE_QUEUE_ID,
       attemptId: SOFTWARE_ATTEMPT_ID,
     });
 
-    expect(implementing).toMatchObject({
-      workflow: {
-        state: "implementing",
-        queueEntry: null,
-        activeAttempt: {
-          id: SOFTWARE_ATTEMPT_ID,
-          workType: "software",
-          queueEntryId: SOFTWARE_QUEUE_ID,
-        },
-      },
-      nextAction: { type: "none" },
-    });
-
-    const prepped = apply(implementing.workflow, {
+    const prepped = apply(implementing.task, {
       type: "software.prepped",
       attemptId: SOFTWARE_ATTEMPT_ID,
     });
 
-    expect(prepped).toMatchObject({
-      workflow: {
-        state: "prepped",
-        queueEntry: null,
-        activeAttempt: null,
-      },
-      nextAction: { type: "enqueue", workType: "qa" },
-    });
-
-    const qaQueued = apply(prepped.workflow, {
+    const qaQueued = apply(prepped.task, {
       type: "qa.queued",
       queueEntryId: QA_QUEUE_ID,
     });
 
-    expect(qaQueued).toMatchObject({
-      workflow: {
-        state: "qa_queued",
-        queueEntry: { id: QA_QUEUE_ID, workType: "qa" },
-        activeAttempt: null,
-      },
-      nextAction: { type: "none" },
-    });
-
-    const inQa = apply(qaQueued.workflow, {
+    const inQa = apply(qaQueued.task, {
       type: "qa.started",
       queueEntryId: QA_QUEUE_ID,
       attemptId: QA_ATTEMPT_ID,
     });
 
-    expect(inQa.workflow).toMatchObject({
-      state: "in_qa",
-      queueEntry: null,
-      activeAttempt: {
-        id: QA_ATTEMPT_ID,
-        workType: "qa",
-        queueEntryId: QA_QUEUE_ID,
-      },
-    });
-
-    const passed = apply(inQa.workflow, {
+    const passed = apply(inQa.task, {
       type: "qa.passed",
       attemptId: QA_ATTEMPT_ID,
     });
 
-    expect(passed).toEqual({
-      accepted: true,
-      workflow: {
-        taskId: TASK_ID,
-        complexity: "M",
-        state: "qa_passed",
-        queueEntry: null,
-        activeAttempt: null,
+    expect(softwareQueued).toMatchObject({
+      task: {
+        state: "software_queued",
+        version: 2,
+        queueEntry: { id: SOFTWARE_QUEUE_ID, workType: "software" },
       },
+      nextAction: { type: "none" },
+    });
+    expect(implementing.task).toMatchObject({
+      state: "implementing",
+      version: 3,
+      activeAttempt: {
+        id: SOFTWARE_ATTEMPT_ID,
+        workType: "software",
+        queueEntryId: SOFTWARE_QUEUE_ID,
+      },
+    });
+    expect(prepped).toMatchObject({
+      task: { state: "prepped", version: 4, activeAttempt: null },
+      nextAction: { type: "enqueue", workType: "qa" },
+    });
+    expect(qaQueued.task).toMatchObject({
+      state: "qa_queued",
+      version: 5,
+      queueEntry: { id: QA_QUEUE_ID, workType: "qa" },
+    });
+    expect(inQa.task).toMatchObject({
+      state: "in_qa",
+      version: 6,
+      activeAttempt: { id: QA_ATTEMPT_ID, workType: "qa", queueEntryId: QA_QUEUE_ID },
+    });
+    expect(passed).toMatchObject({
+      task: { state: "qa_passed", version: 7, queueEntry: null, activeAttempt: null },
       nextAction: { type: "none" },
     });
   });
@@ -130,20 +106,22 @@ describe("workflow", () => {
   it.each(["XS", "S", "S+", "M"] as const)(
     "queues automatic repair when QA fails for complexity %s",
     (complexity) => {
-      const inQa = buildInQaWorkflow(complexity);
-      const failed = apply(inQa, { type: "qa.failed", attemptId: QA_ATTEMPT_ID });
+      const failed = apply(buildInQaTask(complexity), {
+        type: "qa.failed",
+        attemptId: QA_ATTEMPT_ID,
+      });
 
       expect(failed).toMatchObject({
-        workflow: { state: "qa_failed", activeAttempt: null },
+        task: { state: "qa_failed", activeAttempt: null },
         nextAction: { type: "enqueue", workType: "software" },
       });
 
-      const repairQueued = apply(failed.workflow, {
-        type: "software.queued",
-        queueEntryId: "queue-software-2",
-      });
-
-      expect(repairQueued.workflow).toMatchObject({
+      expect(
+        apply(failed.task, {
+          type: "software.queued",
+          queueEntryId: "queue-software-2",
+        }).task,
+      ).toMatchObject({
         state: "software_queued",
         queueEntry: { id: "queue-software-2", workType: "software" },
       });
@@ -153,49 +131,45 @@ describe("workflow", () => {
   it.each(["L", "XL"] as const)(
     "waits for a human when QA fails for complexity %s",
     (complexity) => {
-      const failed = apply(buildInQaWorkflow(complexity), {
-        type: "qa.failed",
-        attemptId: QA_ATTEMPT_ID,
-      });
-
-      expect(failed).toMatchObject({
-        workflow: { state: "qa_failed", activeAttempt: null },
+      expect(
+        apply(buildInQaTask(complexity), {
+          type: "qa.failed",
+          attemptId: QA_ATTEMPT_ID,
+        }),
+      ).toMatchObject({
+        task: { state: "qa_failed", activeAttempt: null },
         nextAction: { type: "wait_for_human" },
       });
     },
   );
 
   it("blocks the task when software fails", () => {
-    const implementing = buildImplementingWorkflow("M");
-
-    const blocked = apply(implementing, {
-      type: "software.failed",
-      attemptId: SOFTWARE_ATTEMPT_ID,
-    });
-
-    expect(blocked).toMatchObject({
-      workflow: { state: "blocked", activeAttempt: null },
+    expect(
+      apply(buildImplementingTask("M"), {
+        type: "software.failed",
+        attemptId: SOFTWARE_ATTEMPT_ID,
+      }),
+    ).toMatchObject({
+      task: { state: "blocked", activeAttempt: null },
       nextAction: { type: "wait_for_human" },
     });
   });
 
   it("blocks the task when QA cannot conclude", () => {
-    const blocked = apply(buildInQaWorkflow("M"), {
-      type: "qa.blocked",
-      attemptId: QA_ATTEMPT_ID,
-    });
-
-    expect(blocked).toMatchObject({
-      workflow: { state: "blocked", activeAttempt: null },
+    expect(
+      apply(buildInQaTask("M"), {
+        type: "qa.blocked",
+        attemptId: QA_ATTEMPT_ID,
+      }),
+    ).toMatchObject({
+      task: { state: "blocked", activeAttempt: null },
       nextAction: { type: "wait_for_human" },
     });
   });
 
   it("rejects a worker claiming the wrong queue entry", () => {
-    const queued = queueInitialSoftware("M");
-
     expect(
-      transitionWorkflow(queued, {
+      transitionTask(queueInitialSoftware("M"), {
         type: "software.started",
         queueEntryId: "stale-queue-entry",
         attemptId: SOFTWARE_ATTEMPT_ID,
@@ -206,14 +180,11 @@ describe("workflow", () => {
   it.each([
     { queueEntry: null },
     { queueEntry: { id: SOFTWARE_QUEUE_ID, workType: "qa" } },
-  ] as const)("rejects an inconsistent queued workflow: $queueEntry", ({ queueEntry }) => {
-    const queued = {
-      ...queueInitialSoftware("M"),
-      queueEntry,
-    };
+  ] as const)("rejects an inconsistent queued task: $queueEntry", ({ queueEntry }) => {
+    const task = { ...queueInitialSoftware("M"), queueEntry };
 
     expect(
-      transitionWorkflow(queued, {
+      transitionTask(task, {
         type: "software.started",
         queueEntryId: SOFTWARE_QUEUE_ID,
         attemptId: SOFTWARE_ATTEMPT_ID,
@@ -222,13 +193,10 @@ describe("workflow", () => {
   });
 
   it("rejects a queue entry attached to the wrong task state", () => {
-    const receivedWithQueueEntry = {
-      ...queueInitialSoftware("M"),
-      state: "received",
-    } as const;
+    const task = { ...queueInitialSoftware("M"), state: "received" } as const;
 
     expect(
-      transitionWorkflow(receivedWithQueueEntry, {
+      transitionTask(task, {
         type: "software.started",
         queueEntryId: SOFTWARE_QUEUE_ID,
         attemptId: SOFTWARE_ATTEMPT_ID,
@@ -237,10 +205,8 @@ describe("workflow", () => {
   });
 
   it("rejects a completion from the wrong attempt", () => {
-    const implementing = buildImplementingWorkflow("M");
-
     expect(
-      transitionWorkflow(implementing, {
+      transitionTask(buildImplementingTask("M"), {
         type: "software.prepped",
         attemptId: "stale-attempt",
       }),
@@ -256,14 +222,11 @@ describe("workflow", () => {
         queueEntryId: SOFTWARE_QUEUE_ID,
       },
     },
-  ] as const)("rejects an inconsistent active workflow: $activeAttempt", ({ activeAttempt }) => {
-    const implementing = {
-      ...buildImplementingWorkflow("M"),
-      activeAttempt,
-    };
+  ] as const)("rejects an inconsistent active task: $activeAttempt", ({ activeAttempt }) => {
+    const task = { ...buildImplementingTask("M"), activeAttempt };
 
     expect(
-      transitionWorkflow(implementing, {
+      transitionTask(task, {
         type: "software.prepped",
         attemptId: SOFTWARE_ATTEMPT_ID,
       }),
@@ -271,13 +234,10 @@ describe("workflow", () => {
   });
 
   it("rejects an active attempt attached to the wrong task state", () => {
-    const preppedWithActiveAttempt = {
-      ...buildImplementingWorkflow("M"),
-      state: "prepped",
-    } as const;
+    const task = { ...buildImplementingTask("M"), state: "prepped" } as const;
 
     expect(
-      transitionWorkflow(preppedWithActiveAttempt, {
+      transitionTask(task, {
         type: "software.prepped",
         attemptId: SOFTWARE_ATTEMPT_ID,
       }),
@@ -285,12 +245,12 @@ describe("workflow", () => {
   });
 
   it("rejects invalid transitions", () => {
-    const passed = apply(buildInQaWorkflow("M"), {
+    const passed = apply(buildInQaTask("M"), {
       type: "qa.passed",
       attemptId: QA_ATTEMPT_ID,
-    }).workflow;
+    }).task;
 
-    const events: readonly WorkflowEvent[] = [
+    const events: readonly TaskEvent[] = [
       { type: "software.queued", queueEntryId: SOFTWARE_QUEUE_ID },
       {
         type: "software.started",
@@ -307,64 +267,78 @@ describe("workflow", () => {
     ];
 
     for (const event of events) {
-      expect(transitionWorkflow(passed, event)).toEqual({
+      expect(transitionTask(passed, event)).toEqual({
         accepted: false,
         reason: "invalid_transition",
       });
     }
   });
 
-  it("does not mutate the input workflow", () => {
-    const queued = queueInitialSoftware("M");
-    const before = structuredClone(queued);
+  it("does not mutate the input task", () => {
+    const task = queueInitialSoftware("M");
+    const before = structuredClone(task);
 
-    apply(queued, {
+    apply(task, {
       type: "software.started",
       queueEntryId: SOFTWARE_QUEUE_ID,
       attemptId: SOFTWARE_ATTEMPT_ID,
     });
 
-    expect(queued).toEqual(before);
+    expect(task).toEqual(before);
   });
 });
 
-function queueInitialSoftware(complexity: Complexity): Workflow {
-  const received = expectAccepted(createWorkflow(TASK_ID, complexity)).workflow;
-
-  return apply(received, {
-    type: "software.queued",
-    queueEntryId: SOFTWARE_QUEUE_ID,
-  }).workflow;
+function initialTask(complexity: Complexity): Task {
+  return expectAccepted(
+    initializeTask(
+      TASK_ID,
+      {
+        source: "cli",
+        title: "Test task",
+        description: "Test description",
+        complexity,
+        taskTypes: [],
+      },
+      NOW,
+    ),
+  ).task;
 }
 
-function buildImplementingWorkflow(complexity: Complexity): Workflow {
+function queueInitialSoftware(complexity: Complexity): Task {
+  return apply(initialTask(complexity), {
+    type: "software.queued",
+    queueEntryId: SOFTWARE_QUEUE_ID,
+  }).task;
+}
+
+function buildImplementingTask(complexity: Complexity): Task {
   return apply(queueInitialSoftware(complexity), {
     type: "software.started",
     queueEntryId: SOFTWARE_QUEUE_ID,
     attemptId: SOFTWARE_ATTEMPT_ID,
-  }).workflow;
+  }).task;
 }
 
-function buildInQaWorkflow(complexity: Complexity): Workflow {
-  const prepped = apply(buildImplementingWorkflow(complexity), {
+function buildInQaTask(complexity: Complexity): Task {
+  const prepped = apply(buildImplementingTask(complexity), {
     type: "software.prepped",
     attemptId: SOFTWARE_ATTEMPT_ID,
-  }).workflow;
+  }).task;
 
   const queued = apply(prepped, {
     type: "qa.queued",
     queueEntryId: QA_QUEUE_ID,
-  }).workflow;
+  }).task;
 
   return apply(queued, {
     type: "qa.started",
     queueEntryId: QA_QUEUE_ID,
     attemptId: QA_ATTEMPT_ID,
-  }).workflow;
+  }).task;
 }
 
-function apply(workflow: Workflow, event: WorkflowEvent) {
-  return expectAccepted(transitionWorkflow(workflow, event));
+function apply(task: Task, event: TaskEvent) {
+  return expectAccepted(transitionTask(task, event));
 }
 
 function expectAccepted(result: TransitionResult): Extract<TransitionResult, { accepted: true }> {

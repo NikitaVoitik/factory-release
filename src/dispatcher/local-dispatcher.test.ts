@@ -2,8 +2,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { openWorkflowDatabase, type WorkflowDatabase } from "../persistence/database.ts";
-import { WorkflowStore } from "../persistence/workflow-store.ts";
+import { openFactoryDatabase, type FactoryDatabase } from "../persistence/database.ts";
+import { TaskStore } from "../persistence/task-store.ts";
+import type { TaskInput } from "../tasks/task-input.ts";
+import type { Complexity } from "../task.ts";
 import { LocalDispatcher, type LaunchRequest, type WorkerLauncher } from "./local-dispatcher.ts";
 
 const NOW = "2026-04-20T10:00:00.000Z";
@@ -28,7 +30,7 @@ describe("LocalDispatcher", () => {
     await withFixture(
       ["software-queue-1", "claim-1"],
       async ({ qaLauncher, softwareLauncher, store }) => {
-        store.receiveTask("task-1", "M");
+        store.createTask("task-1", taskInput("M"));
 
         const dispatcher = new LocalDispatcher(
           store,
@@ -47,9 +49,9 @@ describe("LocalDispatcher", () => {
             taskId: "task-1",
             workType: "software",
           },
-          stored: {
+          task: {
             version: 3,
-            workflow: { state: "implementing" },
+            state: "implementing",
           },
         });
         expect(softwareLauncher.requests).toMatchObject([
@@ -74,7 +76,7 @@ describe("LocalDispatcher", () => {
     await withFixture(
       ["software-queue-1", "software-claim-1", "qa-queue-1", "qa-claim-1"],
       async ({ qaLauncher, softwareLauncher, store }) => {
-        store.receiveTask("task-1", "M");
+        store.createTask("task-1", taskInput("M"));
         const softwareClaim = expectClaim(store.claimNext());
         expectStarted(
           store.startClaim(
@@ -104,9 +106,9 @@ describe("LocalDispatcher", () => {
           type: "started",
           attemptId: "qa-attempt-1",
           claim: { id: "qa-queue-1", workType: "qa" },
-          stored: {
+          task: {
             version: 6,
-            workflow: { state: "in_qa" },
+            state: "in_qa",
           },
         });
         expect(softwareLauncher.requests).toEqual([]);
@@ -124,7 +126,7 @@ describe("LocalDispatcher", () => {
     await withFixture(
       ["software-queue-1", "claim-1"],
       async ({ qaLauncher, softwareLauncher, store }) => {
-        store.receiveTask("task-1", "S");
+        store.createTask("task-1", taskInput("S"));
         const launchFailure = new Error("launch failed");
         softwareLauncher.failure = launchFailure;
 
@@ -153,7 +155,7 @@ describe("LocalDispatcher", () => {
     await withFixture(
       ["software-queue-1", "claim-1"],
       async ({ qaLauncher, softwareLauncher, store }) => {
-        store.receiveTask("task-1", "S");
+        store.createTask("task-1", taskInput("S"));
         const launchFailure = new Error("launch failed");
         softwareLauncher.beforeFailure = (request) => {
           store.releaseClaim(request.claim.id, request.claim.claimId);
@@ -180,7 +182,7 @@ describe("LocalDispatcher", () => {
     await withFixture(
       ["software-queue-1", "claim-1"],
       async ({ qaLauncher, softwareLauncher, store }) => {
-        store.receiveTask("task-1", "S");
+        store.createTask("task-1", taskInput("S"));
         softwareLauncher.afterLaunch = (request) => {
           store.releaseClaim(request.claim.id, request.claim.claimId);
         };
@@ -203,7 +205,7 @@ describe("LocalDispatcher", () => {
     await withFixture(
       ["software-queue-1", "claim-1"],
       async ({ qaLauncher, softwareLauncher, store }) => {
-        store.receiveTask("task-1", "S");
+        store.createTask("task-1", taskInput("S"));
         expectClaim(store.claimNext());
 
         const dispatcher = new LocalDispatcher(
@@ -241,10 +243,10 @@ class RecordingLauncher implements WorkerLauncher {
 }
 
 interface Fixture {
-  readonly database: WorkflowDatabase;
+  readonly database: FactoryDatabase;
   readonly qaLauncher: RecordingLauncher;
   readonly softwareLauncher: RecordingLauncher;
-  readonly store: WorkflowStore;
+  readonly store: TaskStore;
 }
 
 async function withFixture(
@@ -252,13 +254,13 @@ async function withFixture(
   run: (fixture: Fixture) => Promise<void>,
 ): Promise<void> {
   const directory = mkdtempSync(join(tmpdir(), "product-factory-dispatcher-test-"));
-  const database = openWorkflowDatabase(join(directory, "factory.sqlite"));
+  const database = openFactoryDatabase(join(directory, "factory.sqlite"));
 
   const fixture = {
     database,
     qaLauncher: new RecordingLauncher(),
     softwareLauncher: new RecordingLauncher(),
-    store: new WorkflowStore(database, createIdSequence(storeIds), () => NOW),
+    store: new TaskStore(database, createIdSequence(storeIds), () => NOW),
   };
 
   try {
@@ -285,7 +287,17 @@ function createIdSequence(ids: readonly string[]): () => string {
   };
 }
 
-function expectClaim(claim: ReturnType<WorkflowStore["claimNext"]>) {
+function taskInput(complexity: Complexity): TaskInput {
+  return {
+    source: "cli",
+    title: "Test task",
+    description: "Test task description",
+    complexity,
+    taskTypes: [],
+  };
+}
+
+function expectClaim(claim: ReturnType<TaskStore["claimNext"]>) {
   expect(claim).not.toBeNull();
 
   if (!claim) {
@@ -295,7 +307,7 @@ function expectClaim(claim: ReturnType<WorkflowStore["claimNext"]>) {
   return claim;
 }
 
-function expectStarted(result: ReturnType<WorkflowStore["startClaim"]>): void {
+function expectStarted(result: ReturnType<TaskStore["startClaim"]>): void {
   expect(result.accepted).toBe(true);
 
   if (!result.accepted) {

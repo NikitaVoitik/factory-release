@@ -1,9 +1,10 @@
 import { sql } from "drizzle-orm";
 import { check, index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
-import type { Complexity, TaskState, WorkType } from "../workflow/workflow.ts";
+import type { Complexity, TaskState, WorkType } from "../task.ts";
+import { TASK_COMPLEXITIES, TASK_SIDES, TASK_SOURCES, type TaskType } from "../tasks/task-input.ts";
 import type { AttemptStatus, QueueEntryStatus } from "./types.ts";
 
-const COMPLEXITIES = ["XS", "S", "S+", "M", "L", "XL"] as const satisfies readonly Complexity[];
+const COMPLEXITIES = TASK_COMPLEXITIES satisfies readonly Complexity[];
 
 const TASK_STATES = [
   "received",
@@ -32,14 +33,29 @@ const ATTEMPT_STATUSES = [
   "blocked",
 ] as const satisfies readonly AttemptStatus[];
 
-export const tasks = sqliteTable("tasks", {
-  id: text().primaryKey(),
-  complexity: text({ enum: COMPLEXITIES }).notNull(),
-  state: text({ enum: TASK_STATES }).notNull(),
-  version: integer().notNull(),
-  createdAt: text("created_at").notNull(),
-  updatedAt: text("updated_at").notNull(),
-});
+export const tasks = sqliteTable(
+  "tasks",
+  {
+    id: text().primaryKey(),
+    source: text({ enum: TASK_SOURCES }).notNull(),
+    sourceId: text("source_id"),
+    title: text().notNull(),
+    summary: text(),
+    description: text().notNull(),
+    complexity: text({ enum: COMPLEXITIES }).notNull(),
+    side: text({ enum: TASK_SIDES }),
+    taskTypes: text("task_types", { mode: "json" }).$type<readonly TaskType[]>().notNull(),
+    state: text({ enum: TASK_STATES }).notNull(),
+    version: integer().notNull(),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("unique_task_source")
+      .on(table.source, table.sourceId)
+      .where(sql`${table.sourceId} IS NOT NULL`),
+  ],
+);
 
 export const queueEntries = sqliteTable(
   "queue_entries",
