@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
+import { resolve as resolvePath } from "node:path";
 import type { Writable } from "node:stream";
 import * as v from "valibot";
 import { RUNTIME_SELECTION_SCHEMA, type RuntimeSelection } from "../runtime-selection.ts";
@@ -11,6 +12,7 @@ import {
 export const QA_WORKER_PROCESS_INPUT_SCHEMA = v.object({
   request: WORKER_LAUNCH_REQUEST_SCHEMA,
   runtimeSelection: RUNTIME_SELECTION_SCHEMA,
+  artifactDirectory: v.string(),
   resultUrls: v.object({
     passed: v.string(),
     failed: v.string(),
@@ -21,6 +23,7 @@ export const QA_WORKER_PROCESS_INPUT_SCHEMA = v.object({
 export interface QaWorkerProcessInput {
   readonly request: LaunchRequest;
   readonly runtimeSelection: RuntimeSelection;
+  readonly artifactDirectory: string;
   readonly resultUrls: {
     readonly passed: string;
     readonly failed: string;
@@ -36,6 +39,7 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
   private readonly coordinatorUrl: string;
   private readonly runtimeSelection: RuntimeSelection;
   private readonly environment: NodeJS.ProcessEnv;
+  private readonly artifactRoot: string;
   private readonly onExit: (exit: WorkerExit) => void;
   private active = false;
 
@@ -52,6 +56,7 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
     this.coordinatorUrl = coordinatorUrl.replace(/\/$/u, "");
     this.runtimeSelection = runtimeSelection;
     this.environment = environment;
+    this.artifactRoot = resolvePath(environment.FACTORY_QA_ARTIFACT_ROOT ?? "artifacts");
     this.onExit = onExit;
   }
 
@@ -86,6 +91,7 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
     return new SpawnedQaWorker(child, {
       request,
       runtimeSelection: this.runtimeSelection,
+      artifactDirectory: qaArtifactDirectory(this.artifactRoot, request.task.id, request.attemptId),
       resultUrls: {
         passed: `${resultBase}/passed`,
         failed: `${resultBase}/failed`,
@@ -93,6 +99,18 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
       },
     });
   }
+}
+
+export function qaArtifactDirectory(
+  artifactRoot: string,
+  taskId: string,
+  attemptId: string,
+): string {
+  return resolvePath(
+    artifactRoot,
+    `task-${encodeURIComponent(taskId)}`,
+    `attempt-${encodeURIComponent(attemptId)}`,
+  );
 }
 
 class SpawnedQaWorker implements WorkerHandle {

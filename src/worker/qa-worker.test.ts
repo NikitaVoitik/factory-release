@@ -103,6 +103,7 @@ function qaInput(): QaWorkerProcessInput {
       client: "local",
       backend: "staging",
     },
+    artifactDirectory: "/artifacts/task-task-1/attempt-qa-attempt-1",
     request: {
       attemptId: "qa-attempt-1",
       claim: {

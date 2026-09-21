@@ -1,3 +1,4 @@
+import { mkdir } from "node:fs/promises";
 import * as v from "valibot";
 import { createProductWorkspaceResolver } from "./product-workspace-resolver.ts";
 import { CodexQaAgent } from "./codex-qa-agent.ts";
@@ -40,7 +41,13 @@ const agent = workspaceRoot
     )
   : new CommandQaAgent(executable ?? "", args);
 
-await runQaWorker(await readQaWorkerInput(), {
+const input = await readQaWorkerInput();
+
+await mkdir(input.artifactDirectory, { recursive: true });
+
+process.env.FACTORY_QA_ARTIFACT_DIR = input.artifactDirectory;
+
+await runQaWorker(input, {
   agent,
   fetch,
 });

@@ -34,6 +34,8 @@ describe("CodexQaAgent", () => {
           "/workspaces/qa-client",
           "--sandbox",
           "workspace-write",
+          "--add-dir",
+          "/artifacts/task-task-1/attempt-qa-attempt-1",
           "--color",
           "never",
           "--model",
@@ -141,6 +143,11 @@ describe("CodexQaAgent", () => {
     expect(prompt).not.toContain("Exercise the backend directly through API requests");
     expect(prompt).toContain("Web URL: http://client.test");
     expect(prompt).toContain("API URL: http://api.test");
+    expect(prompt).toContain(
+      "Local artifact directory: /artifacts/task-task-1/attempt-qa-attempt-1",
+    );
+    expect(prompt).toContain("Record video for every browser run");
+    expect(prompt).toContain("FACTORY_QA_ARTIFACT_DIR");
     expect(prompt).not.toContain("Parser URL:");
     expect(prompt).toContain("Pull request: https://github.com/product/client/pull/42");
     expect(prompt).toContain("Branch: factory/task-1");
@@ -247,6 +254,7 @@ function qaInput(): QaWorkerProcessInput {
       client: "local",
       backend: "staging",
     },
+    artifactDirectory: "/artifacts/task-task-1/attempt-qa-attempt-1",
     request: {
       attemptId: "qa-attempt-1",
       claim: {

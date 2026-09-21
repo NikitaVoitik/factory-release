@@ -3,8 +3,11 @@ import { qaConfig } from "./src/config.js";
 
 const isCI = Boolean(process.env.CI);
 
+const artifactDirectory = process.env.FACTORY_QA_ARTIFACT_DIR ?? "test-results";
+
 export default defineConfig({
   testDir: "./tests",
+  outputDir: artifactDirectory,
   fullyParallel: true,
   forbidOnly: isCI,
   retries: isCI ? 1 : 0,
@@ -19,7 +22,7 @@ export default defineConfig({
   use: {
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
-    video: "retain-on-failure",
+    video: "on",
   },
   projects: [
     {

@@ -204,6 +204,7 @@ function repositoryRequests(
 function qaInput(client: "local" | "staging", backend: "local" | "staging"): QaWorkerProcessInput {
   return {
     runtimeSelection: { client, backend },
+    artifactDirectory: "/artifacts/task-task-1/attempt-qa-attempt-1",
     request: {
       attemptId: "qa-attempt-1",
       claim: {

@@ -48,6 +48,8 @@ export class CodexQaAgent implements QaAgent {
       prepared.agentPath,
       "--sandbox",
       "workspace-write",
+      "--add-dir",
+      input.artifactDirectory,
       "--color",
       "never",
     ];
@@ -119,6 +121,7 @@ export function createQaPrompt(input: QaWorkerProcessInput, runtime: ResolvedRun
     `Backend runtime: ${input.runtimeSelection.backend} (server and parser together)`,
     `Web URL: ${runtime.webUrl}`,
     `API URL: ${runtime.apiUrl}`,
+    `Local artifact directory: ${input.artifactDirectory}`,
     `Pull request: ${task.pullRequestUrl ?? "Missing"}`,
     `Branch: ${task.pullRequestBranch ?? "Missing"}`,
     "",
@@ -128,6 +131,9 @@ export function createQaPrompt(input: QaWorkerProcessInput, runtime: ResolvedRun
           `- Use Playwright to exercise the web application at ${runtime.webUrl}.`,
           "- Prefer user-visible roles, labels, and API contracts over CSS selectors.",
           "- Capture browser console errors and failed network requests relevant to the task.",
+          "- Record video for every browser run, including successful runs.",
+          `- Save browser videos and related screenshots or traces under ${input.artifactDirectory}.`,
+          "- FACTORY_QA_ARTIFACT_DIR points to that same attempt-specific directory.",
         ]
       : []),
     ...(qaMode === "backend" || qaMode === "full"
