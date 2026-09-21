@@ -5,6 +5,7 @@ import type { Task } from "../task.ts";
 export interface LaunchRequest {
   readonly claim: QueueClaim;
   readonly attemptId: string;
+  readonly task: Task;
 }
 
 export interface WorkerLauncher {
@@ -51,9 +52,20 @@ export class LocalDispatcher {
 
     const attemptId = this.createId();
     const launcher = claim.workType === "software" ? this.softwareLauncher : this.qaLauncher;
+    const task = this.store.getTask(claim.taskId);
+
+    if (!task) {
+      const released = this.store.releaseClaim(claim.id, claim.claimId);
+
+      if (!released) {
+        throw new Error("Claimed task was missing and its queue claim could not be released");
+      }
+
+      throw new Error(`Claimed task ${claim.taskId} was not found`);
+    }
 
     try {
-      await launcher.launch({ claim, attemptId });
+      await launcher.launch({ claim, attemptId, task });
     } catch (error) {
       const released = this.store.releaseClaim(claim.id, claim.claimId);
 

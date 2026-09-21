@@ -4,6 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { runCli } from "../cli/run-cli.ts";
+import {
+  LocalDispatcher,
+  type LaunchRequest,
+  type WorkerLauncher,
+} from "../dispatcher/local-dispatcher.ts";
 import { openFactoryDatabase } from "../persistence/database.ts";
 import { TaskStore } from "../persistence/task-store.ts";
 import { createCoordinatorServer } from "./coordinator-server.ts";
@@ -253,10 +258,117 @@ describe("coordinator task API", () => {
       expect(readPaths).toEqual(["task.md"]);
     });
   });
+
+  it("dispatches a software worker and accepts its prepared result", async () => {
+    await withServer(
+      ["software-queue-1", "claim-1", "qa-queue-1"],
+      ["task-1"],
+      async ({ apiUrl, softwareLauncher, store }) => {
+        const created = await fetch(
+          `${apiUrl}/tasks`,
+          jsonRequest({
+            title: "Implement a task",
+            description: "Make the requested change.",
+            complexity: "S",
+          }),
+        );
+
+        expect(created.status).toBe(201);
+
+        const dispatched = await fetch(`${apiUrl}/dispatch`, { method: "POST" });
+
+        expect(dispatched.status).toBe(200);
+        await expect(dispatched.json()).resolves.toMatchObject({
+          type: "started",
+          attemptId: "software-attempt-1",
+          task: { id: "task-1", state: "implementing" },
+        });
+        expect(softwareLauncher.requests).toMatchObject([
+          {
+            attemptId: "software-attempt-1",
+            claim: {
+              id: "software-queue-1",
+              taskId: "task-1",
+              workType: "software",
+            },
+            task: {
+              id: "task-1",
+              title: "Implement a task",
+              description: "Make the requested change.",
+              state: "software_queued",
+            },
+          },
+        ]);
+
+        const prepared = await fetch(
+          `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/prepped`,
+          { method: "POST" },
+        );
+
+        expect(prepared.status).toBe(200);
+        await expect(prepared.json()).resolves.toMatchObject({
+          task: {
+            id: "task-1",
+            state: "qa_queued",
+            queueEntry: { id: "qa-queue-1", workType: "qa" },
+            activeAttempt: null,
+          },
+        });
+        expect(store.getAttempts("task-1")).toMatchObject([
+          { id: "software-attempt-1", status: "succeeded" },
+        ]);
+      },
+      ["software-attempt-1"],
+    );
+  });
+
+  it("rejects an invalid worker result and records software failure", async () => {
+    await withServer(
+      ["software-queue-1", "claim-1"],
+      ["task-1"],
+      async ({ apiUrl }) => {
+        await fetch(
+          `${apiUrl}/tasks`,
+          jsonRequest({
+            title: "Fail a task",
+            description: "This worker will fail.",
+            complexity: "L",
+          }),
+        );
+        await fetch(`${apiUrl}/dispatch`, { method: "POST" });
+
+        const wrongAttempt = await fetch(
+          `${apiUrl}/tasks/task-1/software-attempts/wrong-attempt/prepped`,
+          { method: "POST" },
+        );
+
+        const failed = await fetch(
+          `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/failed`,
+          { method: "POST" },
+        );
+
+        const missingTask = await fetch(
+          `${apiUrl}/tasks/missing/software-attempts/software-attempt-1/failed`,
+          { method: "POST" },
+        );
+
+        expect(wrongAttempt.status).toBe(409);
+        await expect(wrongAttempt.json()).resolves.toEqual({ error: "attempt_mismatch" });
+        expect(failed.status).toBe(200);
+        await expect(failed.json()).resolves.toMatchObject({
+          task: { id: "task-1", state: "blocked" },
+        });
+        expect(missingTask.status).toBe(404);
+        await expect(missingTask.json()).resolves.toEqual({ error: "task_not_found" });
+      },
+      ["software-attempt-1"],
+    );
+  });
 });
 
 interface ServerFixture {
   readonly apiUrl: string;
+  readonly softwareLauncher: RecordingLauncher;
   readonly store: TaskStore;
 }
 
@@ -264,13 +376,22 @@ async function withServer(
   storeIds: readonly string[],
   taskIds: readonly string[],
   run: (fixture: ServerFixture) => Promise<void>,
+  attemptIds: readonly string[] = [],
 ): Promise<void> {
   const directory = mkdtempSync(join(tmpdir(), "product-factory-api-test-"));
   const database = openFactoryDatabase(join(directory, "factory.sqlite"));
 
   const store = new TaskStore(database, createIdSequence(storeIds), () => "2026-04-20T10:00:00Z");
+  const softwareLauncher = new RecordingLauncher();
 
-  const server = createCoordinatorServer(store, createIdSequence(taskIds));
+  const dispatcher = new LocalDispatcher(
+    store,
+    softwareLauncher,
+    new RecordingLauncher(),
+    createIdSequence(attemptIds),
+  );
+
+  const server = createCoordinatorServer(store, createIdSequence(taskIds), dispatcher);
 
   await new Promise<void>((resolve) => {
     server.listen(0, "127.0.0.1", resolve);
@@ -283,7 +404,7 @@ async function withServer(
   }
 
   try {
-    await run({ apiUrl: addressUrl(address), store });
+    await run({ apiUrl: addressUrl(address), softwareLauncher, store });
   } finally {
     await new Promise<void>((resolve, reject) => {
       server.close((error) => {
@@ -298,6 +419,14 @@ async function withServer(
     });
     database.$client.close();
     rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+class RecordingLauncher implements WorkerLauncher {
+  readonly requests: LaunchRequest[] = [];
+
+  async launch(request: LaunchRequest): Promise<void> {
+    this.requests.push(request);
   }
 }
 

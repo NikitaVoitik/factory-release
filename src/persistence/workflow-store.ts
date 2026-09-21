@@ -80,6 +80,8 @@ export type StoreEvent = Exclude<
   { readonly type: "software.queued" | "software.started" | "qa.queued" | "qa.started" }
 >;
 
+export type SoftwareAttemptOutcome = "prepped" | "failed";
+
 type StartEvent = Extract<TaskEvent, { readonly type: "software.started" | "qa.started" }>;
 
 type PersistedEvent = StoreEvent | StartEvent;
@@ -165,6 +167,27 @@ export class TaskStore {
 
   handleEvent(taskId: string, expectedVersion: number, event: StoreEvent): TaskUpdateResult {
     return this.database.transaction(() => this.applyEvent(taskId, expectedVersion, event));
+  }
+
+  finishSoftwareAttempt(
+    taskId: string,
+    attemptId: string,
+    outcome: SoftwareAttemptOutcome,
+  ): TaskUpdateResult {
+    return this.database.transaction(() => {
+      const task = this.getTask(taskId);
+
+      if (!task) {
+        return { accepted: false, reason: "task_not_found" };
+      }
+
+      const event: StoreEvent =
+        outcome === "prepped"
+          ? { type: "software.prepped", attemptId }
+          : { type: "software.failed", attemptId };
+
+      return this.applyEvent(taskId, task.version, event);
+    });
   }
 
   claimNext(): QueueClaim | null {

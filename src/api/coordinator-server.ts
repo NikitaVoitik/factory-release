@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { text } from "node:stream/consumers";
 import * as v from "valibot";
+import type { DispatchResult, LocalDispatcher } from "../dispatcher/local-dispatcher.ts";
 import type { CreateTaskResult, TaskStore } from "../persistence/task-store.ts";
 import type { Task } from "../task.ts";
 import { TASK_INPUT_SCHEMA } from "../tasks/task-input.ts";
@@ -10,12 +11,17 @@ type CreateId = () => string;
 
 type ApiResponse =
   | CreateTaskResult
+  | DispatchResult
   | { readonly task: Task }
   | { readonly error: string; readonly issues?: readonly string[] };
 
-export function createCoordinatorServer(store: TaskStore, createId: CreateId = randomUUID): Server {
+export function createCoordinatorServer(
+  store: TaskStore,
+  createId: CreateId = randomUUID,
+  dispatcher?: LocalDispatcher,
+): Server {
   return createServer((request, response) => {
-    void handleRequest(request, response, store, createId);
+    void handleRequest(request, response, store, createId, dispatcher);
   });
 }
 
@@ -24,12 +30,40 @@ async function handleRequest(
   response: ServerResponse,
   store: TaskStore,
   createId: CreateId,
+  dispatcher: LocalDispatcher | undefined,
 ): Promise<void> {
   try {
     const url = new URL(request.url ?? "/", "http://coordinator.local");
 
+    if (request.method === "POST" && url.pathname === "/dispatch" && dispatcher) {
+      sendJson(response, 200, await dispatcher.dispatchNext());
+
+      return;
+    }
+
     if (request.method === "POST" && url.pathname === "/tasks") {
       await createTask(request, response, store, createId);
+
+      return;
+    }
+
+    const softwareResult = softwareResultFromPath(url.pathname);
+
+    if (request.method === "POST" && softwareResult) {
+      const result = store.finishSoftwareAttempt(
+        softwareResult.taskId,
+        softwareResult.attemptId,
+        softwareResult.outcome,
+      );
+
+      if (!result.accepted) {
+        const status = result.reason === "task_not_found" ? 404 : 409;
+        sendJson(response, status, { error: result.reason });
+
+        return;
+      }
+
+      sendJson(response, 200, { task: result.task });
 
       return;
     }
@@ -96,6 +130,26 @@ function taskIdFromPath(pathname: string): string | null {
   const match = /^\/tasks\/([^/]+)$/u.exec(pathname);
 
   return match?.[1] ? decodeURIComponent(match[1]) : null;
+}
+
+interface SoftwareResultPath {
+  readonly taskId: string;
+  readonly attemptId: string;
+  readonly outcome: "prepped" | "failed";
+}
+
+function softwareResultFromPath(pathname: string): SoftwareResultPath | null {
+  const match = /^\/tasks\/([^/]+)\/software-attempts\/([^/]+)\/(prepped|failed)$/u.exec(pathname);
+
+  if (!match?.[1] || !match[2] || (match[3] !== "prepped" && match[3] !== "failed")) {
+    return null;
+  }
+
+  return {
+    taskId: decodeURIComponent(match[1]),
+    attemptId: decodeURIComponent(match[2]),
+    outcome: match[3],
+  };
 }
 
 function decodeTaskBody(body: string) {
