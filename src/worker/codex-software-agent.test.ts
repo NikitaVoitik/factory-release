@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { SoftwareWorkerProcessInput } from "../dispatcher/local-software-process-launcher.ts";
 import type { CommandRunner } from "./command-runner.ts";
-import { CodexSoftwareAgent, createSoftwarePrompt } from "./codex-software-agent.ts";
+import {
+  CodexSoftwareAgent,
+  createSoftwarePrompt,
+  parseCodexMcpConfiguration,
+} from "./codex-software-agent.ts";
 import type { PreparedRepository, SoftwareRepository } from "./git-repository.ts";
 import type { PublishedSoftware, SoftwarePublisher } from "./software-publisher.ts";
 
@@ -15,6 +19,10 @@ describe("CodexSoftwareAgent", () => {
       new StaticSoftwarePublisher(),
       "/usr/local/bin/codex",
       "gpt-5.4",
+      {
+        enabled: ["context7"],
+        disabled: ["chrome-devtools", "sentry"],
+      },
       commandRunner,
     );
 
@@ -36,6 +44,12 @@ describe("CodexSoftwareAgent", () => {
           "never",
           "--model",
           "gpt-5.4",
+          "--config",
+          "mcp_servers.context7.enabled=true",
+          "--config",
+          "mcp_servers.chrome-devtools.enabled=false",
+          "--config",
+          "mcp_servers.sentry.enabled=false",
           "-",
         ],
         input: createSoftwarePrompt(workerInput()),
@@ -54,11 +68,30 @@ describe("CodexSoftwareAgent", () => {
       new StaticSoftwarePublisher(),
       "codex",
       undefined,
+      undefined,
       commandRunner,
     );
 
     await expect(agent.run(workerInput())).resolves.toBeNull();
     expect(commandRunner.calls[0]?.args).not.toContain("--model");
+  });
+
+  it("parses comma-separated MCP overrides", () => {
+    expect(
+      parseCodexMcpConfiguration(" context7, product,context7 ", "chrome-devtools, sentry"),
+    ).toEqual({
+      enabled: ["context7", "product"],
+      disabled: ["chrome-devtools", "sentry"],
+    });
+  });
+
+  it("rejects conflicting or invalid MCP overrides", () => {
+    expect(() => parseCodexMcpConfiguration("sentry", "sentry")).toThrow(
+      "Codex MCP sentry cannot be both enabled and disabled",
+    );
+    expect(() => parseCodexMcpConfiguration("context7.enabled=false", undefined)).toThrow(
+      "Invalid Codex MCP name",
+    );
   });
 
   it("builds the implementation prompt from the task snapshot", () => {

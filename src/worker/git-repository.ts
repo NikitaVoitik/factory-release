@@ -1,6 +1,6 @@
 import { access } from "node:fs/promises";
 import { join } from "node:path";
-import { SpawnCommandRunner, type CommandRunner } from "./command-runner.ts";
+import { SpawnCommandRunner, type OutputCommandRunner } from "./command-runner.ts";
 
 const FACTORY_REPOSITORY_MARKER = "product-factory-worker";
 
@@ -16,12 +16,12 @@ export interface SoftwareRepository {
 export class DedicatedGitRepository implements SoftwareRepository {
   private readonly path: string;
   private readonly baseRef: string;
-  private readonly commandRunner: CommandRunner;
+  private readonly commandRunner: OutputCommandRunner;
 
   constructor(
     path: string,
     baseRef: string,
-    commandRunner: CommandRunner = new SpawnCommandRunner(),
+    commandRunner: OutputCommandRunner = new SpawnCommandRunner(),
   ) {
     this.path = path;
     this.baseRef = baseRef;
@@ -40,6 +40,7 @@ export class DedicatedGitRepository implements SoftwareRepository {
       throw new Error(`Connected pull request branch is invalid: ${branch}`);
     }
 
+    await this.requireGithubHttpsOrigin();
     await this.runGit(["-C", this.path, "reset", "--hard", "HEAD"]);
     await this.runGit(["-C", this.path, "clean", "-ffdx"]);
     await this.runGit(["-C", this.path, "fetch", "origin", "--prune"]);
@@ -73,6 +74,21 @@ export class DedicatedGitRepository implements SoftwareRepository {
       throw new Error(`Git repository preparation failed: git ${args.join(" ")}`);
     }
   }
+
+  private async requireGithubHttpsOrigin(): Promise<void> {
+    const args = ["-C", this.path, "config", "--get", "remote.origin.url"];
+    const remoteUrl = await this.commandRunner.read("git", args, "");
+
+    if (remoteUrl === null) {
+      throw new Error(`Git repository preparation failed: git ${args.join(" ")}`);
+    }
+
+    const httpsUrl = githubHttpsRemote(remoteUrl);
+
+    if (httpsUrl !== remoteUrl) {
+      await this.runGit(["-C", this.path, "remote", "set-url", "origin", httpsUrl]);
+    }
+  }
 }
 
 export function taskBranch(taskId: string): string {
@@ -86,6 +102,26 @@ export function taskBranch(taskId: string): string {
   }
 
   return `factory/${normalized}`;
+}
+
+export function githubHttpsRemote(remoteUrl: string): string {
+  const sshPath =
+    /^git@github\.com:([a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+)$/u.exec(remoteUrl)?.[1] ??
+    /^ssh:\/\/git@github\.com\/([a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+)$/u.exec(remoteUrl)?.[1];
+
+  const httpsPath = /^https:\/\/github\.com\/([a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+)$/u.exec(
+    remoteUrl,
+  )?.[1];
+
+  const repositoryPath = sshPath ?? httpsPath;
+
+  if (!repositoryPath) {
+    throw new Error(`Origin must be an SSH or HTTPS GitHub repository: ${remoteUrl}`);
+  }
+
+  const pathWithSuffix = repositoryPath.endsWith(".git") ? repositoryPath : `${repositoryPath}.git`;
+
+  return `https://github.com/${pathWithSuffix}`;
 }
 
 async function requireFactoryMarker(repositoryPath: string): Promise<void> {

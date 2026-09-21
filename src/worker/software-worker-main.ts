@@ -3,7 +3,7 @@ import {
   readSoftwareWorkerInput,
   runSoftwareWorker,
 } from "./software-worker.ts";
-import { CodexSoftwareAgent } from "./codex-software-agent.ts";
+import { CodexSoftwareAgent, parseCodexMcpConfiguration } from "./codex-software-agent.ts";
 import { DedicatedGitRepository } from "./git-repository.ts";
 import { GitHubSoftwarePublisher } from "./software-publisher.ts";
 import * as v from "valibot";
@@ -22,6 +22,11 @@ const agentArgs: readonly string[] = process.env.FACTORY_SOFTWARE_AGENT_ARGS
   ? v.parse(v.array(v.string()), JSON.parse(process.env.FACTORY_SOFTWARE_AGENT_ARGS))
   : [];
 
+const mcpConfiguration = parseCodexMcpConfiguration(
+  process.env.FACTORY_SOFTWARE_CODEX_ENABLED_MCPS,
+  process.env.FACTORY_SOFTWARE_CODEX_DISABLED_MCPS,
+);
+
 const agent = repositoryPath
   ? new CodexSoftwareAgent(
       new DedicatedGitRepository(
@@ -31,6 +36,7 @@ const agent = repositoryPath
       new GitHubSoftwarePublisher(process.env.FACTORY_PULL_REQUEST_BASE ?? "staging"),
       process.env.FACTORY_CODEX_EXECUTABLE ?? "codex",
       process.env.FACTORY_CODEX_MODEL,
+      mcpConfiguration,
     )
   : new CommandSoftwareAgent(agentExecutable ?? "", agentArgs);
 
