@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import type { Writable } from "node:stream";
 import * as v from "valibot";
+import { RUNTIME_SELECTION_SCHEMA, type RuntimeSelection } from "../runtime-selection.ts";
 import type { LaunchRequest, WorkerHandle, WorkerLauncher } from "./local-dispatcher.ts";
 import {
   WORKER_LAUNCH_REQUEST_SCHEMA,
@@ -9,6 +10,7 @@ import {
 
 export const QA_WORKER_PROCESS_INPUT_SCHEMA = v.object({
   request: WORKER_LAUNCH_REQUEST_SCHEMA,
+  runtimeSelection: RUNTIME_SELECTION_SCHEMA,
   resultUrls: v.object({
     passed: v.string(),
     failed: v.string(),
@@ -18,6 +20,7 @@ export const QA_WORKER_PROCESS_INPUT_SCHEMA = v.object({
 
 export interface QaWorkerProcessInput {
   readonly request: LaunchRequest;
+  readonly runtimeSelection: RuntimeSelection;
   readonly resultUrls: {
     readonly passed: string;
     readonly failed: string;
@@ -31,6 +34,7 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
   private readonly executable: string;
   private readonly args: readonly string[];
   private readonly coordinatorUrl: string;
+  private readonly runtimeSelection: RuntimeSelection;
   private readonly environment: NodeJS.ProcessEnv;
   private readonly onExit: (exit: WorkerExit) => void;
   private active = false;
@@ -39,12 +43,14 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
     executable: string,
     args: readonly string[],
     coordinatorUrl: string,
+    runtimeSelection: RuntimeSelection,
     environment: NodeJS.ProcessEnv = process.env,
     onExit: (exit: WorkerExit) => void = () => undefined,
   ) {
     this.executable = executable;
     this.args = args;
     this.coordinatorUrl = coordinatorUrl.replace(/\/$/u, "");
+    this.runtimeSelection = runtimeSelection;
     this.environment = environment;
     this.onExit = onExit;
   }
@@ -79,6 +85,7 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
 
     return new SpawnedQaWorker(child, {
       request,
+      runtimeSelection: this.runtimeSelection,
       resultUrls: {
         passed: `${resultBase}/passed`,
         failed: `${resultBase}/failed`,

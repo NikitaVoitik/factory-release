@@ -99,6 +99,10 @@ class RecordingOutputCommandRunner implements OutputCommandRunner {
 
 function qaInput(): QaWorkerProcessInput {
   return {
+    runtimeSelection: {
+      client: "local",
+      backend: "staging",
+    },
     request: {
       attemptId: "qa-attempt-1",
       claim: {

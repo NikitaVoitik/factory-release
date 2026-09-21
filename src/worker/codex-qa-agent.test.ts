@@ -73,6 +73,30 @@ describe("CodexQaAgent", () => {
     expect(commandRunner.calls).toEqual([]);
   });
 
+  it("allows an all-staging run without PR context", async () => {
+    const input = qaInput();
+    const repository = new RecordingRepository();
+    const commandRunner = new RecordingOutputCommandRunner('{"outcome":"passed"}');
+    const agent = new CodexQaAgent(repository, "codex", undefined, undefined, commandRunner);
+
+    await expect(
+      agent.run({
+        ...input,
+        runtimeSelection: { client: "staging", backend: "staging" },
+        request: {
+          ...input.request,
+          task: {
+            ...input.request.task,
+            pullRequestBranch: null,
+            pullRequestUrl: null,
+          },
+        },
+      }),
+    ).resolves.toBe("passed");
+    expect(repository.requests).toEqual([{ taskId: "task-1", pullRequestBranch: null }]);
+    expect(commandRunner.calls).toHaveLength(1);
+  });
+
   it.each([
     { output: '{"outcome":"passed"}', expected: "passed" },
     { output: '{"outcome":"failed"}', expected: "failed" },
@@ -88,6 +112,8 @@ describe("CodexQaAgent", () => {
     const prompt = createQaPrompt(qaInput());
 
     expect(prompt).toContain("Task ID: task-1");
+    expect(prompt).toContain("Client runtime: local");
+    expect(prompt).toContain("Backend runtime: staging (server and parser together)");
     expect(prompt).toContain("Pull request: https://github.com/product/client/pull/42");
     expect(prompt).toContain("Branch: factory/task-1");
     expect(prompt).toContain("Cards must load.");
@@ -140,6 +166,10 @@ class RecordingOutputCommandRunner implements OutputCommandRunner {
 
 function qaInput(): QaWorkerProcessInput {
   return {
+    runtimeSelection: {
+      client: "local",
+      backend: "staging",
+    },
     request: {
       attemptId: "qa-attempt-1",
       claim: {

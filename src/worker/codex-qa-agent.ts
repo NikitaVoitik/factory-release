@@ -37,11 +37,17 @@ export class CodexQaAgent implements QaAgent {
   async run(input: QaWorkerProcessInput): Promise<QaOutcome> {
     const { task } = input.request;
 
-    if (!task.pullRequestBranch || !task.pullRequestUrl) {
+    const usesLocalSource =
+      input.runtimeSelection.client === "local" || input.runtimeSelection.backend === "local";
+
+    if (usesLocalSource && (!task.pullRequestBranch || !task.pullRequestUrl)) {
       return "blocked";
     }
 
-    const prepared = await this.repository.prepare(task.id, task.pullRequestBranch);
+    const prepared = await this.repository.prepare(
+      task.id,
+      usesLocalSource ? task.pullRequestBranch : null,
+    );
 
     const args = [
       "exec",
@@ -89,9 +95,10 @@ export function createQaPrompt(input: QaWorkerProcessInput): string {
   return [
     "You are the independent QA worker for the factory.",
     "",
-    "Evaluate the checked-out pull request against the task specification.",
-    "Read and follow the repository instructions. Inspect the diff, run the relevant existing",
-    "tests, add a focused deterministic regression test when needed, and run a minimal smoke check.",
+    "Evaluate the selected runtime combination against the task specification.",
+    "Read and follow the repository instructions. For local targets, inspect the checked-out",
+    "pull-request diff. Run the relevant existing tests, add a focused deterministic regression",
+    "test when needed, and run a minimal smoke check against the selected runtimes.",
     "",
     `Task ID: ${task.id}`,
     `Title: ${task.title}`,
@@ -99,6 +106,8 @@ export function createQaPrompt(input: QaWorkerProcessInput): string {
     `Complexity: ${task.complexity}`,
     `Side: ${side}`,
     `Task types: ${taskTypes}`,
+    `Client runtime: ${input.runtimeSelection.client}`,
+    `Backend runtime: ${input.runtimeSelection.backend} (server and parser together)`,
     `Pull request: ${task.pullRequestUrl ?? "Missing"}`,
     `Branch: ${task.pullRequestBranch ?? "Missing"}`,
     "",

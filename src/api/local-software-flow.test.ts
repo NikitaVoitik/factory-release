@@ -77,6 +77,7 @@ describe("local software and QA flow", () => {
       process.execPath,
       [fileURLToPath(new URL("../worker/qa-worker-main.ts", import.meta.url))],
       apiUrl,
+      { client: "local", backend: "staging" },
       {
         ...process.env,
         FACTORY_QA_AGENT_EXECUTABLE: process.execPath,

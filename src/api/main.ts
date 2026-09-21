@@ -11,6 +11,7 @@ import { LocalSoftwareProcessLauncher } from "../dispatcher/local-software-proce
 import { NotionApiTaskSource } from "../notion/notion-task-source.ts";
 import { openFactoryDatabase } from "../persistence/database.ts";
 import { TaskStore } from "../persistence/task-store.ts";
+import { parseRuntimeSelection } from "../runtime-selection.ts";
 
 loadDotenv({ quiet: true });
 
@@ -50,6 +51,11 @@ const qaAgentExecutable = process.env.FACTORY_QA_AGENT_EXECUTABLE;
 
 const qaRepositoryPath = process.env.FACTORY_QA_REPOSITORY_PATH;
 
+const qaRuntimeSelection = parseRuntimeSelection(
+  process.env.FACTORY_QA_CLIENT_TARGET,
+  process.env.FACTORY_QA_BACKEND_TARGET,
+);
+
 const notionAccessToken = process.env.NOTION_ACCESS_TOKEN;
 
 const dispatcher =
@@ -68,6 +74,7 @@ const dispatcher =
               process.execPath,
               [fileURLToPath(new URL("../worker/qa-worker-main.ts", import.meta.url))],
               coordinatorUrl,
+              qaRuntimeSelection,
             )
           : new UnsupportedWorkerLauncher("QA"),
       )
