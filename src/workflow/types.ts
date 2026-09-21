@@ -37,6 +37,7 @@ export interface Task {
   readonly side: TaskSide | null;
   readonly taskTypes: readonly TaskType[];
   readonly pullRequestBranch: string | null;
+  readonly pullRequestUrl: string | null;
   readonly state: TaskState;
   readonly version: number;
   readonly queueEntry: QueueEntry | null;

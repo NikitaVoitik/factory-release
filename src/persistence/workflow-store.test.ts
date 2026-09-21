@@ -67,6 +67,7 @@ describe("TaskStore", () => {
         side: "Front",
         taskTypes: ["Bug", "Improvement"],
         pullRequestBranch: "fix/board-loading",
+        pullRequestUrl: "https://github.com/product/client/pull/42",
       };
 
       const created = store.createTask(TASK_ID, input);
@@ -88,6 +89,7 @@ describe("TaskStore", () => {
           side: "Front",
           taskTypes: ["Bug", "Improvement"],
           pullRequestBranch: "fix/board-loading",
+          pullRequestUrl: "https://github.com/product/client/pull/42",
         },
       });
       expect(duplicate).toEqual({ created: false, task: created.task });
@@ -443,6 +445,7 @@ describe("TaskStore", () => {
           { version: 2, filename: "002_queue_claims.sql" },
           { version: 3, filename: "003_task_snapshots.sql" },
           { version: 4, filename: "004_pull_request_branch.sql" },
+          { version: 5, filename: "005_pull_request_url.sql" },
         ]);
       } finally {
         reopened.$client.close();

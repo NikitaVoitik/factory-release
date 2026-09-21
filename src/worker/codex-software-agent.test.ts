@@ -3,6 +3,7 @@ import type { SoftwareWorkerProcessInput } from "../dispatcher/local-software-pr
 import type { CommandRunner } from "./command-runner.ts";
 import { CodexSoftwareAgent, createSoftwarePrompt } from "./codex-software-agent.ts";
 import type { PreparedRepository, SoftwareRepository } from "./git-repository.ts";
+import type { PublishedSoftware, SoftwarePublisher } from "./software-publisher.ts";
 
 describe("CodexSoftwareAgent", () => {
   it("runs Codex non-interactively in the configured workspace", async () => {
@@ -11,12 +12,16 @@ describe("CodexSoftwareAgent", () => {
 
     const agent = new CodexSoftwareAgent(
       repository,
+      new StaticSoftwarePublisher(),
       "/usr/local/bin/codex",
       "gpt-5.4",
       commandRunner,
     );
 
-    await expect(agent.run(workerInput())).resolves.toBe(true);
+    await expect(agent.run(workerInput())).resolves.toEqual({
+      pullRequestBranch: "factory/task-1",
+      pullRequestUrl: "https://github.com/product/client/pull/42",
+    });
     expect(commandRunner.calls).toEqual([
       {
         executable: "/usr/local/bin/codex",
@@ -46,12 +51,13 @@ describe("CodexSoftwareAgent", () => {
 
     const agent = new CodexSoftwareAgent(
       new StaticSoftwareRepository("/workspaces/server"),
+      new StaticSoftwarePublisher(),
       "codex",
       undefined,
       commandRunner,
     );
 
-    await expect(agent.run(workerInput())).resolves.toBe(false);
+    await expect(agent.run(workerInput())).resolves.toBeNull();
     expect(commandRunner.calls[0]?.args).not.toContain("--model");
   });
 
@@ -132,6 +138,15 @@ class StaticSoftwareRepository implements SoftwareRepository {
   }
 }
 
+class StaticSoftwarePublisher implements SoftwarePublisher {
+  async publish(repository: PreparedRepository): Promise<PublishedSoftware> {
+    return {
+      pullRequestBranch: repository.branch,
+      pullRequestUrl: "https://github.com/product/client/pull/42",
+    };
+  }
+}
+
 function workerInput(): SoftwareWorkerProcessInput {
   return {
     request: {
@@ -158,6 +173,7 @@ function workerInput(): SoftwareWorkerProcessInput {
         side: "Front",
         taskTypes: ["Bug", "Improvement"],
         pullRequestBranch: "fix/board-loading",
+        pullRequestUrl: "https://github.com/product/client/pull/41",
         state: "software_queued",
         version: 2,
         queueEntry: { id: "queue-1", workType: "software" },

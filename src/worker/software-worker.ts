@@ -4,10 +4,11 @@ import {
   SOFTWARE_WORKER_PROCESS_INPUT_SCHEMA,
   type SoftwareWorkerProcessInput,
 } from "../dispatcher/local-software-process-launcher.ts";
-import { SpawnCommandRunner, type CommandRunner } from "./command-runner.ts";
+import { SpawnCommandRunner, type OutputCommandRunner } from "./command-runner.ts";
+import type { PublishedSoftware } from "./software-publisher.ts";
 
 export interface SoftwareAgent {
-  run(input: SoftwareWorkerProcessInput): Promise<boolean>;
+  run(input: SoftwareWorkerProcessInput): Promise<PublishedSoftware | null>;
 }
 
 export interface SoftwareWorkerDependencies {
@@ -19,16 +20,21 @@ export async function runSoftwareWorker(
   input: SoftwareWorkerProcessInput,
   dependencies: SoftwareWorkerDependencies,
 ): Promise<void> {
-  let prepped = false;
+  let publication: PublishedSoftware | null = null;
 
   try {
-    prepped = await dependencies.agent.run(input);
+    publication = await dependencies.agent.run(input);
   } catch {
-    prepped = false;
+    publication = null;
   }
 
-  const resultUrl = prepped ? input.resultUrls.prepped : input.resultUrls.failed;
-  const response = await dependencies.fetch(resultUrl, { method: "POST" });
+  const resultUrl = publication ? input.resultUrls.prepped : input.resultUrls.failed;
+
+  const response = await dependencies.fetch(resultUrl, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(publication),
+  });
 
   if (!response.ok) {
     throw new Error(`Coordinator rejected worker result with status ${response.status}`);
@@ -38,20 +44,36 @@ export async function runSoftwareWorker(
 export class CommandSoftwareAgent implements SoftwareAgent {
   private readonly executable: string;
   private readonly args: readonly string[];
-  private readonly commandRunner: CommandRunner;
+  private readonly commandRunner: OutputCommandRunner;
 
   constructor(
     executable: string,
     args: readonly string[] = [],
-    commandRunner: CommandRunner = new SpawnCommandRunner(),
+    commandRunner: OutputCommandRunner = new SpawnCommandRunner(),
   ) {
     this.executable = executable;
     this.args = args;
     this.commandRunner = commandRunner;
   }
 
-  async run(input: SoftwareWorkerProcessInput): Promise<boolean> {
-    return this.commandRunner.run(this.executable, this.args, JSON.stringify(input.request));
+  async run(input: SoftwareWorkerProcessInput): Promise<PublishedSoftware | null> {
+    const output = await this.commandRunner.read(
+      this.executable,
+      this.args,
+      JSON.stringify(input.request),
+    );
+
+    try {
+      return v.parse(
+        v.object({
+          pullRequestBranch: v.pipe(v.string(), v.nonEmpty()),
+          pullRequestUrl: v.pipe(v.string(), v.url()),
+        }),
+        JSON.parse(output ?? "null"),
+      );
+    } catch {
+      return null;
+    }
   }
 }
 

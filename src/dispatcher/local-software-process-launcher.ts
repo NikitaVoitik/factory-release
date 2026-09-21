@@ -30,6 +30,7 @@ export const SOFTWARE_WORKER_PROCESS_INPUT_SCHEMA = v.object({
         v.picklist(["Bug", "Research", "Feature", "Improvement", "Idea", "Design System"]),
       ),
       pullRequestBranch: v.nullable(v.string()),
+      pullRequestUrl: v.nullable(v.string()),
       state: v.picklist([
         "received",
         "software_queued",

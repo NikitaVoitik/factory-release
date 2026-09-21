@@ -58,7 +58,15 @@ describe("local software flow", () => {
       {
         ...process.env,
         FACTORY_SOFTWARE_AGENT_EXECUTABLE: process.execPath,
-        FACTORY_SOFTWARE_AGENT_ARGS: JSON.stringify(["-e", "process.stdin.resume()"]),
+        FACTORY_SOFTWARE_AGENT_ARGS: JSON.stringify([
+          "-e",
+          `process.stdin.resume(); process.stdin.on("end", () => console.log(${JSON.stringify(
+            JSON.stringify({
+              pullRequestBranch: "factory/task-1",
+              pullRequestUrl: "https://github.com/product/client/pull/42",
+            }),
+          )}))`,
+        ]),
       },
       workerExit.resolve,
     );

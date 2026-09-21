@@ -303,15 +303,49 @@ describe("coordinator task API", () => {
           },
         ]);
 
-        const prepared = await fetch(
+        const missingPublication = await fetch(
           `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/prepped`,
           { method: "POST" },
+        );
+
+        const malformedPublication = await fetch(
+          `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/prepped`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: "{",
+          },
+        );
+
+        const invalidPublication = await fetch(
+          `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/prepped`,
+          jsonRequest({
+            pullRequestBranch: "",
+            pullRequestUrl: "not a URL",
+          }),
+        );
+
+        expect(missingPublication.status).toBe(400);
+        await expect(missingPublication.json()).resolves.toEqual({
+          error: "invalid_software_publication",
+        });
+        expect(malformedPublication.status).toBe(400);
+        expect(invalidPublication.status).toBe(400);
+
+        const prepared = await fetch(
+          `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/prepped`,
+          jsonRequest({
+            pullRequestBranch: "factory/task-1",
+            pullRequestUrl: "https://github.com/product/client/pull/42",
+          }),
         );
 
         expect(prepared.status).toBe(200);
         await expect(prepared.json()).resolves.toMatchObject({
           task: {
             id: "task-1",
+            pullRequestBranch: "factory/task-1",
+            pullRequestUrl: "https://github.com/product/client/pull/42",
             state: "qa_queued",
             queueEntry: { id: "qa-queue-1", workType: "qa" },
             activeAttempt: null,
@@ -342,7 +376,10 @@ describe("coordinator task API", () => {
 
         const wrongAttempt = await fetch(
           `${apiUrl}/tasks/task-1/software-attempts/wrong-attempt/prepped`,
-          { method: "POST" },
+          jsonRequest({
+            pullRequestBranch: "factory/task-1",
+            pullRequestUrl: "https://github.com/product/client/pull/42",
+          }),
         );
 
         const failed = await fetch(

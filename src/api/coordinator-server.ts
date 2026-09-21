@@ -50,10 +50,21 @@ async function handleRequest(
     const softwareResult = softwareResultFromPath(url.pathname);
 
     if (request.method === "POST" && softwareResult) {
+      const attemptResult =
+        softwareResult.outcome === "prepped"
+          ? await decodeSoftwarePublication(request)
+          : { success: true as const, output: { outcome: "failed" as const } };
+
+      if (!attemptResult.success) {
+        sendJson(response, 400, { error: "invalid_software_publication" });
+
+        return;
+      }
+
       const result = store.finishSoftwareAttempt(
         softwareResult.taskId,
         softwareResult.attemptId,
-        softwareResult.outcome,
+        attemptResult.output,
       );
 
       if (!result.accepted) {
@@ -154,6 +165,35 @@ function softwareResultFromPath(pathname: string): SoftwareResultPath | null {
 
 function decodeTaskBody(body: string) {
   return v.safeParse(TASK_INPUT_SCHEMA, JSON.parse(body));
+}
+
+async function decodeSoftwarePublication(request: IncomingMessage) {
+  if (!request.headers["content-type"]?.startsWith("application/json")) {
+    return { success: false as const };
+  }
+
+  try {
+    const decoded = v.safeParse(
+      v.object({
+        pullRequestBranch: v.pipe(v.string(), v.nonEmpty()),
+        pullRequestUrl: v.pipe(v.string(), v.url()),
+      }),
+      JSON.parse(await text(request)),
+    );
+
+    return decoded.success
+      ? {
+          success: true as const,
+          output: {
+            outcome: "prepped" as const,
+            pullRequestBranch: decoded.output.pullRequestBranch,
+            pullRequestUrl: decoded.output.pullRequestUrl,
+          },
+        }
+      : { success: false as const };
+  } catch {
+    return { success: false as const };
+  }
 }
 
 function sendJson(response: ServerResponse, status: number, body: ApiResponse): void {

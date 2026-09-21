@@ -5,7 +5,7 @@ export type {
   CreateTaskResult,
   QueueClaim,
   QueueEntryRecord,
-  SoftwareAttemptOutcome,
+  SoftwareAttemptResult,
   StoreEvent,
   StoreRejection,
   TaskUpdateResult,

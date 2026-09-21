@@ -46,6 +46,7 @@ export const tasks = sqliteTable(
     side: text({ enum: TASK_SIDES }),
     taskTypes: text("task_types", { mode: "json" }).$type<readonly TaskType[]>().notNull(),
     pullRequestBranch: text("pull_request_branch"),
+    pullRequestUrl: text("pull_request_url"),
     state: text({ enum: TASK_STATES }).notNull(),
     version: integer().notNull(),
     createdAt: text("created_at").notNull(),

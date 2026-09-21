@@ -2,26 +2,30 @@ import type { SoftwareWorkerProcessInput } from "../dispatcher/local-software-pr
 import type { SoftwareAgent } from "./software-worker.ts";
 import { SpawnCommandRunner, type CommandRunner } from "./command-runner.ts";
 import type { SoftwareRepository } from "./git-repository.ts";
+import type { PublishedSoftware, SoftwarePublisher } from "./software-publisher.ts";
 
 export class CodexSoftwareAgent implements SoftwareAgent {
   private readonly repository: SoftwareRepository;
+  private readonly publisher: SoftwarePublisher;
   private readonly executable: string;
   private readonly model: string | undefined;
   private readonly commandRunner: CommandRunner;
 
   constructor(
     repository: SoftwareRepository,
+    publisher: SoftwarePublisher,
     executable = "codex",
     model?: string,
     commandRunner: CommandRunner = new SpawnCommandRunner(),
   ) {
     this.repository = repository;
+    this.publisher = publisher;
     this.executable = executable;
     this.model = model;
     this.commandRunner = commandRunner;
   }
 
-  async run(input: SoftwareWorkerProcessInput): Promise<boolean> {
+  async run(input: SoftwareWorkerProcessInput): Promise<PublishedSoftware | null> {
     const prepared = await this.repository.prepare(
       input.request.task.id,
       input.request.task.pullRequestBranch,
@@ -44,7 +48,11 @@ export class CodexSoftwareAgent implements SoftwareAgent {
 
     args.push("-");
 
-    return this.commandRunner.run(this.executable, args, createSoftwarePrompt(input));
+    if (!(await this.commandRunner.run(this.executable, args, createSoftwarePrompt(input)))) {
+      return null;
+    }
+
+    return this.publisher.publish(prepared, input.request.task);
   }
 }
 

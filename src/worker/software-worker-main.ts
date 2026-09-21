@@ -5,6 +5,7 @@ import {
 } from "./software-worker.ts";
 import { CodexSoftwareAgent } from "./codex-software-agent.ts";
 import { DedicatedGitRepository } from "./git-repository.ts";
+import { GitHubSoftwarePublisher } from "./software-publisher.ts";
 import * as v from "valibot";
 
 const agentExecutable = process.env.FACTORY_SOFTWARE_AGENT_EXECUTABLE;
@@ -27,6 +28,7 @@ const agent = repositoryPath
         repositoryPath,
         process.env.FACTORY_SOFTWARE_BASE_REF ?? "origin/main",
       ),
+      new GitHubSoftwarePublisher(process.env.FACTORY_PULL_REQUEST_BASE ?? "staging"),
       process.env.FACTORY_CODEX_EXECUTABLE ?? "codex",
       process.env.FACTORY_CODEX_MODEL,
     )

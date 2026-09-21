@@ -6,46 +6,61 @@ import {
   runSoftwareWorker,
   type SoftwareAgent,
 } from "./software-worker.ts";
+import type { PublishedSoftware } from "./software-publisher.ts";
+
+const PUBLICATION: PublishedSoftware = {
+  pullRequestBranch: "factory/task-1",
+  pullRequestUrl: "https://github.com/product/client/pull/42",
+};
 
 describe("runSoftwareWorker", () => {
   it.each([
-    { agent: new ResultAgent(true), expectedUrl: "http://coordinator/prepped" },
-    { agent: new ResultAgent(false), expectedUrl: "http://coordinator/failed" },
+    { agent: new ResultAgent(PUBLICATION), expectedUrl: "http://coordinator/prepped" },
+    { agent: new ResultAgent(null), expectedUrl: "http://coordinator/failed" },
     { agent: new FailingAgent(), expectedUrl: "http://coordinator/failed" },
   ])("reports the agent result to $expectedUrl", async ({ agent, expectedUrl }) => {
-    const requestedUrls: string[] = [];
+    const requests: Request[] = [];
 
     await runSoftwareWorker(workerInput(), {
       agent,
-      fetch: async (input) => {
-        requestedUrls.push(new Request(input).url);
+      fetch: async (input, init) => {
+        requests.push(new Request(input, init));
 
         return new Response(null, { status: 200 });
       },
     });
 
-    expect(requestedUrls).toEqual([expectedUrl]);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.url).toBe(expectedUrl);
+    expect(requests[0]?.method).toBe("POST");
+    expect(requests[0]?.headers.get("content-type")).toBe("application/json");
+    await expect(requests[0]?.json()).resolves.toEqual(
+      expectedUrl.endsWith("/prepped") ? PUBLICATION : null,
+    );
   });
 
   it("rejects a result the coordinator did not accept", async () => {
     await expect(
       runSoftwareWorker(workerInput(), {
-        agent: new ResultAgent(true),
+        agent: new ResultAgent(PUBLICATION),
         fetch: async () => new Response(null, { status: 409 }),
       }),
     ).rejects.toThrow("Coordinator rejected worker result with status 409");
   });
 
   it.each([
-    { exitCode: 0, expected: true },
-    { exitCode: 1, expected: false },
+    { exitCode: 0, expected: PUBLICATION },
+    { exitCode: 1, expected: null },
   ])("maps agent exit code $exitCode to $expected", async ({ exitCode, expected }) => {
     const agent = new CommandSoftwareAgent(process.execPath, [
       "-e",
-      `process.stdin.resume(); process.stdin.on("end", () => process.exit(${exitCode}))`,
+      `process.stdin.resume(); process.stdin.on("end", () => {
+        console.log(${JSON.stringify(JSON.stringify(PUBLICATION))});
+        process.exit(${exitCode});
+      })`,
     ]);
 
-    await expect(agent.run(workerInput())).resolves.toBe(expected);
+    await expect(agent.run(workerInput())).resolves.toEqual(expected);
   });
 
   it("parses the serialized process contract", () => {
@@ -54,19 +69,19 @@ describe("runSoftwareWorker", () => {
 });
 
 class ResultAgent implements SoftwareAgent {
-  private readonly result: boolean;
+  private readonly result: PublishedSoftware | null;
 
-  constructor(result: boolean) {
+  constructor(result: PublishedSoftware | null) {
     this.result = result;
   }
 
-  async run(): Promise<boolean> {
+  async run(): Promise<PublishedSoftware | null> {
     return this.result;
   }
 }
 
 class FailingAgent implements SoftwareAgent {
-  async run(): Promise<boolean> {
+  async run(): Promise<PublishedSoftware | null> {
     throw new Error("agent failed");
   }
 }
@@ -96,7 +111,8 @@ function workerInput(): SoftwareWorkerProcessInput {
         complexity: "S",
         side: null,
         taskTypes: [],
-        pullRequestBranch: null,
+        pullRequestBranch: PUBLICATION.pullRequestBranch,
+        pullRequestUrl: PUBLICATION.pullRequestUrl,
         state: "software_queued",
         version: 2,
         queueEntry: { id: "queue-1", workType: "software" },

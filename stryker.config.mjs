@@ -13,6 +13,7 @@ const config = {
     "src/worker/codex-software-agent.ts",
     "src/worker/command-runner.ts",
     "src/worker/git-repository.ts",
+    "src/worker/software-publisher.ts",
     "src/worker/software-worker.ts",
     "src/workflow/attempt.ts",
     "src/workflow/qa.ts",

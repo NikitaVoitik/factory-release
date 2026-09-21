@@ -34,7 +34,15 @@ describe("local software worker process", () => {
       {
         ...process.env,
         FACTORY_SOFTWARE_AGENT_EXECUTABLE: process.execPath,
-        FACTORY_SOFTWARE_AGENT_ARGS: JSON.stringify(["-e", "process.stdin.resume()"]),
+        FACTORY_SOFTWARE_AGENT_ARGS: JSON.stringify([
+          "-e",
+          `process.stdin.resume(); process.stdin.on("end", () => console.log(${JSON.stringify(
+            JSON.stringify({
+              pullRequestBranch: "factory/task-1",
+              pullRequestUrl: "https://github.com/product/client/pull/42",
+            }),
+          )}))`,
+        ]),
       },
       exit.resolve,
     );
@@ -114,6 +122,7 @@ function launchRequest(): LaunchRequest {
       side: null,
       taskTypes: [],
       pullRequestBranch: null,
+      pullRequestUrl: null,
       state: "software_queued",
       version: 2,
       queueEntry: { id: "queue-1", workType: "software" },

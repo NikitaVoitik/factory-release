@@ -80,7 +80,15 @@ export type StoreEvent = Exclude<
   { readonly type: "software.queued" | "software.started" | "qa.queued" | "qa.started" }
 >;
 
-export type SoftwareAttemptOutcome = "prepped" | "failed";
+export type SoftwareAttemptResult =
+  | {
+      readonly outcome: "prepped";
+      readonly pullRequestBranch: string;
+      readonly pullRequestUrl: string;
+    }
+  | {
+      readonly outcome: "failed";
+    };
 
 type StartEvent = Extract<TaskEvent, { readonly type: "software.started" | "qa.started" }>;
 
@@ -141,6 +149,7 @@ export class TaskStore {
             side: created.task.side,
             taskTypes: created.task.taskTypes,
             pullRequestBranch: created.task.pullRequestBranch,
+            pullRequestUrl: created.task.pullRequestUrl,
             state: created.task.state,
             version: created.task.version,
             createdAt: created.task.createdAt,
@@ -173,7 +182,7 @@ export class TaskStore {
   finishSoftwareAttempt(
     taskId: string,
     attemptId: string,
-    outcome: SoftwareAttemptOutcome,
+    result: SoftwareAttemptResult,
   ): TaskUpdateResult {
     return this.database.transaction(() => {
       const task = this.getTask(taskId);
@@ -183,11 +192,32 @@ export class TaskStore {
       }
 
       const event: StoreEvent =
-        outcome === "prepped"
+        result.outcome === "prepped"
           ? { type: "software.prepped", attemptId }
           : { type: "software.failed", attemptId };
 
-      return this.applyEvent(taskId, task.version, event);
+      const transition = this.applyEvent(taskId, task.version, event);
+
+      if (!transition.accepted || result.outcome === "failed") {
+        return transition;
+      }
+
+      this.database
+        .update(tasks)
+        .set({
+          pullRequestBranch: result.pullRequestBranch,
+          pullRequestUrl: result.pullRequestUrl,
+        })
+        .where(eq(tasks.id, taskId))
+        .run();
+
+      const updatedTask = this.getTask(taskId);
+
+      if (!updatedTask) {
+        throw new Error(`Task ${taskId} disappeared while recording its pull request`);
+      }
+
+      return { accepted: true, task: updatedTask };
     });
   }
 
@@ -337,6 +367,7 @@ export class TaskStore {
       side: taskRow.side,
       taskTypes: taskRow.taskTypes,
       pullRequestBranch: taskRow.pullRequestBranch,
+      pullRequestUrl: taskRow.pullRequestUrl,
       state: taskRow.state,
       version: taskRow.version,
       queueEntry: queueEntry ? { id: queueEntry.id, workType: queueEntry.workType } : null,
