@@ -88,6 +88,25 @@ async function handleRequest(
       return;
     }
 
+    const qaResult = qaResultFromPath(url.pathname);
+
+    if (request.method === "POST" && qaResult) {
+      const result = store.finishQaAttempt(qaResult.taskId, qaResult.attemptId, {
+        outcome: qaResult.outcome,
+      });
+
+      if (!result.accepted) {
+        const status = result.reason === "task_not_found" ? 404 : 409;
+        sendJson(response, status, { error: result.reason });
+
+        return;
+      }
+
+      sendJson(response, 200, { task: result.task });
+
+      return;
+    }
+
     const taskId = taskIdFromPath(url.pathname);
 
     if (request.method === "GET" && taskId !== null) {
@@ -206,6 +225,30 @@ function softwareResultFromPath(pathname: string): SoftwareResultPath | null {
   const match = /^\/tasks\/([^/]+)\/software-attempts\/([^/]+)\/(prepped|failed)$/u.exec(pathname);
 
   if (!match?.[1] || !match[2] || (match[3] !== "prepped" && match[3] !== "failed")) {
+    return null;
+  }
+
+  return {
+    taskId: decodeURIComponent(match[1]),
+    attemptId: decodeURIComponent(match[2]),
+    outcome: match[3],
+  };
+}
+
+interface QaResultPath {
+  readonly taskId: string;
+  readonly attemptId: string;
+  readonly outcome: "passed" | "failed" | "blocked";
+}
+
+function qaResultFromPath(pathname: string): QaResultPath | null {
+  const match = /^\/tasks\/([^/]+)\/qa-attempts\/([^/]+)\/(passed|failed|blocked)$/u.exec(pathname);
+
+  if (
+    !match?.[1] ||
+    !match[2] ||
+    (match[3] !== "passed" && match[3] !== "failed" && match[3] !== "blocked")
+  ) {
     return null;
   }
 

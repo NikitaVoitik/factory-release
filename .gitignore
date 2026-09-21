@@ -30,6 +30,8 @@ reports/mutation/
 .eslintcache
 
 # Local runtime data
+.factory-runs/
+workers/
 logs/
 *.log
 *.pid

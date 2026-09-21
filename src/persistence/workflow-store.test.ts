@@ -127,10 +127,7 @@ describe("TaskStore", () => {
         startNext(store, 5, "qa-attempt-1");
 
         const repairQueued = expectStored(
-          store.handleEvent(TASK_ID, 6, {
-            type: "qa.failed",
-            attemptId: "qa-attempt-1",
-          }),
+          store.finishQaAttempt(TASK_ID, "qa-attempt-1", { outcome: "failed" }),
         );
 
         expect(repairQueued).toMatchObject({
@@ -271,12 +268,8 @@ describe("TaskStore", () => {
         );
         startNext(store, 5, "qa-attempt-1");
 
-        const finished = expectStored(
-          store.handleEvent(TASK_ID, 6, {
-            type: eventType,
-            attemptId: "qa-attempt-1",
-          }),
-        );
+        const outcome = eventType === "qa.passed" ? "passed" : "blocked";
+        const finished = expectStored(store.finishQaAttempt(TASK_ID, "qa-attempt-1", { outcome }));
 
         expect(finished).toMatchObject({
           version: 7,

@@ -6,6 +6,7 @@ import {
   type WorkerHandle,
   type WorkerLauncher,
 } from "../dispatcher/local-dispatcher.ts";
+import { LocalQaProcessLauncher } from "../dispatcher/local-qa-process-launcher.ts";
 import { LocalSoftwareProcessLauncher } from "../dispatcher/local-software-process-launcher.ts";
 import { NotionApiTaskSource } from "../notion/notion-task-source.ts";
 import { openFactoryDatabase } from "../persistence/database.ts";
@@ -13,9 +14,15 @@ import { TaskStore } from "../persistence/task-store.ts";
 
 loadDotenv({ quiet: true });
 
-class UnsupportedQaLauncher implements WorkerLauncher {
+class UnsupportedWorkerLauncher implements WorkerLauncher {
+  private readonly workType: string;
+
+  constructor(workType: string) {
+    this.workType = workType;
+  }
+
   async launch(): Promise<WorkerHandle> {
-    throw new Error("Local QA workers are not implemented");
+    throw new Error(`Local ${this.workType} worker is not configured`);
   }
 }
 
@@ -39,18 +46,28 @@ const softwareAgentExecutable = process.env.FACTORY_SOFTWARE_AGENT_EXECUTABLE;
 
 const softwareRepositoryPath = process.env.FACTORY_SOFTWARE_REPOSITORY_PATH;
 
+const qaAgentExecutable = process.env.FACTORY_QA_AGENT_EXECUTABLE;
+
 const notionAccessToken = process.env.NOTION_ACCESS_TOKEN;
 
 const dispatcher =
-  softwareRepositoryPath || softwareAgentExecutable
+  softwareRepositoryPath || softwareAgentExecutable || qaAgentExecutable
     ? new LocalDispatcher(
         store,
-        new LocalSoftwareProcessLauncher(
-          process.execPath,
-          [fileURLToPath(new URL("../worker/software-worker-main.ts", import.meta.url))],
-          coordinatorUrl,
-        ),
-        new UnsupportedQaLauncher(),
+        softwareRepositoryPath || softwareAgentExecutable
+          ? new LocalSoftwareProcessLauncher(
+              process.execPath,
+              [fileURLToPath(new URL("../worker/software-worker-main.ts", import.meta.url))],
+              coordinatorUrl,
+            )
+          : new UnsupportedWorkerLauncher("software"),
+        qaAgentExecutable
+          ? new LocalQaProcessLauncher(
+              process.execPath,
+              [fileURLToPath(new URL("../worker/qa-worker-main.ts", import.meta.url))],
+              coordinatorUrl,
+            )
+          : new UnsupportedWorkerLauncher("QA"),
       )
     : undefined;
 

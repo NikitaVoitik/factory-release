@@ -90,6 +90,10 @@ export type SoftwareAttemptResult =
       readonly outcome: "failed";
     };
 
+export type QaAttemptResult = {
+  readonly outcome: "passed" | "failed" | "blocked";
+};
+
 type StartEvent = Extract<TaskEvent, { readonly type: "software.started" | "qa.started" }>;
 
 type PersistedEvent = StoreEvent | StartEvent;
@@ -218,6 +222,25 @@ export class TaskStore {
       }
 
       return { accepted: true, task: updatedTask };
+    });
+  }
+
+  finishQaAttempt(taskId: string, attemptId: string, result: QaAttemptResult): TaskUpdateResult {
+    return this.database.transaction(() => {
+      const task = this.getTask(taskId);
+
+      if (!task) {
+        return { accepted: false, reason: "task_not_found" };
+      }
+
+      const event: StoreEvent =
+        result.outcome === "passed"
+          ? { type: "qa.passed", attemptId }
+          : result.outcome === "failed"
+            ? { type: "qa.failed", attemptId }
+            : { type: "qa.blocked", attemptId };
+
+      return this.applyEvent(taskId, task.version, event);
     });
   }
 

@@ -3,63 +3,65 @@ import type { Writable } from "node:stream";
 import * as v from "valibot";
 import type { LaunchRequest, WorkerHandle, WorkerLauncher } from "./local-dispatcher.ts";
 
-export const SOFTWARE_WORKER_PROCESS_INPUT_SCHEMA = v.object({
-  request: v.object({
-    attemptId: v.string(),
-    claim: v.object({
-      id: v.string(),
-      taskId: v.string(),
-      workType: v.picklist(["software", "qa"]),
-      status: v.literal("claimed"),
-      claimId: v.string(),
-      createdAt: v.string(),
-      claimedAt: v.string(),
-      consumedAt: v.nullable(v.string()),
-      taskVersion: v.number(),
-    }),
-    task: v.object({
-      id: v.string(),
-      source: v.picklist(["notion", "cli"]),
-      sourceId: v.nullable(v.string()),
-      title: v.string(),
-      summary: v.nullable(v.string()),
-      description: v.string(),
-      complexity: v.picklist(["XS", "S", "S+", "M", "L", "XL"]),
-      side: v.nullable(v.picklist(["Parser", "Back", "Front", "Product", "Design"])),
-      taskTypes: v.array(
-        v.picklist(["Bug", "Research", "Feature", "Improvement", "Idea", "Design System"]),
-      ),
-      pullRequestBranch: v.nullable(v.string()),
-      pullRequestUrl: v.nullable(v.string()),
-      state: v.picklist([
-        "received",
-        "software_queued",
-        "implementing",
-        "prepped",
-        "qa_queued",
-        "in_qa",
-        "qa_failed",
-        "qa_passed",
-        "blocked",
-      ]),
-      version: v.number(),
-      queueEntry: v.nullable(
-        v.object({
-          id: v.string(),
-          workType: v.picklist(["software", "qa"]),
-        }),
-      ),
-      activeAttempt: v.nullable(
-        v.object({
-          id: v.string(),
-          workType: v.picklist(["software", "qa"]),
-          queueEntryId: v.string(),
-        }),
-      ),
-      createdAt: v.string(),
-      updatedAt: v.string(),
-    }),
+export const WORKER_LAUNCH_REQUEST_SCHEMA = v.object({
+  attemptId: v.string(),
+  claim: v.object({
+    id: v.string(),
+    taskId: v.string(),
+    workType: v.picklist(["software", "qa"]),
+    status: v.literal("claimed"),
+    claimId: v.string(),
+    createdAt: v.string(),
+    claimedAt: v.string(),
+    consumedAt: v.nullable(v.string()),
+    taskVersion: v.number(),
   }),
+  task: v.object({
+    id: v.string(),
+    source: v.picklist(["notion", "cli"]),
+    sourceId: v.nullable(v.string()),
+    title: v.string(),
+    summary: v.nullable(v.string()),
+    description: v.string(),
+    complexity: v.picklist(["XS", "S", "S+", "M", "L", "XL"]),
+    side: v.nullable(v.picklist(["Parser", "Back", "Front", "Product", "Design"])),
+    taskTypes: v.array(
+      v.picklist(["Bug", "Research", "Feature", "Improvement", "Idea", "Design System"]),
+    ),
+    pullRequestBranch: v.nullable(v.string()),
+    pullRequestUrl: v.nullable(v.string()),
+    state: v.picklist([
+      "received",
+      "software_queued",
+      "implementing",
+      "prepped",
+      "qa_queued",
+      "in_qa",
+      "qa_failed",
+      "qa_passed",
+      "blocked",
+    ]),
+    version: v.number(),
+    queueEntry: v.nullable(
+      v.object({
+        id: v.string(),
+        workType: v.picklist(["software", "qa"]),
+      }),
+    ),
+    activeAttempt: v.nullable(
+      v.object({
+        id: v.string(),
+        workType: v.picklist(["software", "qa"]),
+        queueEntryId: v.string(),
+      }),
+    ),
+    createdAt: v.string(),
+    updatedAt: v.string(),
+  }),
+});
+
+export const SOFTWARE_WORKER_PROCESS_INPUT_SCHEMA = v.object({
+  request: WORKER_LAUNCH_REQUEST_SCHEMA,
   resultUrls: v.object({
     failed: v.string(),
     prepped: v.string(),

@@ -10,6 +10,7 @@ import {
   type WorkerHandle,
   type WorkerLauncher,
 } from "../dispatcher/local-dispatcher.ts";
+import { LocalQaProcessLauncher } from "../dispatcher/local-qa-process-launcher.ts";
 import {
   LocalSoftwareProcessLauncher,
   type WorkerExit,
@@ -18,24 +19,25 @@ import { openFactoryDatabase } from "../persistence/database.ts";
 import { TaskStore } from "../persistence/task-store.ts";
 import { createCoordinatorServer } from "./coordinator-server.ts";
 
-describe("local software flow", () => {
-  it("moves a task from intake through a separate worker process to the QA queue", async () => {
+describe("local software and QA flow", () => {
+  it("moves a task through separate software and QA processes", async () => {
     const directory = mkdtempSync(join(tmpdir(), "product-factory-process-flow-"));
     const database = openFactoryDatabase(join(directory, "factory.sqlite"));
 
     const store = new TaskStore(
       database,
-      createIdSequence(["software-queue-1", "claim-1", "qa-queue-1"]),
+      createIdSequence(["software-queue-1", "claim-1", "qa-queue-1", "claim-2"]),
       () => "2026-04-20T10:00:00Z",
     );
 
     const softwareLauncher = new DelegatingLauncher();
+    const qaLauncher = new DelegatingLauncher();
 
     const dispatcher = new LocalDispatcher(
       store,
       softwareLauncher,
-      new UnsupportedLauncher(),
-      createIdSequence(["software-attempt-1"]),
+      qaLauncher,
+      createIdSequence(["software-attempt-1", "qa-attempt-1"]),
     );
 
     const server = createCoordinatorServer(store, createIdSequence(["task-1"]), dispatcher);
@@ -48,7 +50,8 @@ describe("local software flow", () => {
       throw new Error("Expected coordinator to listen on a TCP address");
     }
 
-    const workerExit = deferred<WorkerExit>();
+    const softwareWorkerExit = deferred<WorkerExit>();
+    const qaWorkerExit = deferred<WorkerExit>();
     const apiUrl = addressUrl(address);
 
     softwareLauncher.delegate = new LocalSoftwareProcessLauncher(
@@ -68,7 +71,23 @@ describe("local software flow", () => {
           )}))`,
         ]),
       },
-      workerExit.resolve,
+      softwareWorkerExit.resolve,
+    );
+    qaLauncher.delegate = new LocalQaProcessLauncher(
+      process.execPath,
+      [fileURLToPath(new URL("../worker/qa-worker-main.ts", import.meta.url))],
+      apiUrl,
+      {
+        ...process.env,
+        FACTORY_QA_AGENT_EXECUTABLE: process.execPath,
+        FACTORY_QA_AGENT_ARGS: JSON.stringify([
+          "-e",
+          `process.stdin.resume(); process.stdin.on("end", () => console.log(${JSON.stringify(
+            JSON.stringify({ outcome: "passed" }),
+          )}))`,
+        ]),
+      },
+      qaWorkerExit.resolve,
     );
 
     try {
@@ -87,7 +106,24 @@ describe("local software flow", () => {
       const dispatched = await fetch(`${apiUrl}/dispatch`, { method: "POST" });
 
       expect(dispatched.status).toBe(200);
-      await expect(workerExit.promise).resolves.toEqual({ code: 0, signal: null });
+      await expect(softwareWorkerExit.promise).resolves.toEqual({ code: 0, signal: null });
+
+      const qaQueued = await fetch(`${apiUrl}/tasks/task-1`);
+
+      expect(qaQueued.status).toBe(200);
+      await expect(qaQueued.json()).resolves.toMatchObject({
+        task: {
+          id: "task-1",
+          state: "qa_queued",
+          queueEntry: { id: "qa-queue-1", workType: "qa" },
+          activeAttempt: null,
+        },
+      });
+
+      const qaDispatched = await fetch(`${apiUrl}/dispatch`, { method: "POST" });
+
+      expect(qaDispatched.status).toBe(200);
+      await expect(qaWorkerExit.promise).resolves.toEqual({ code: 0, signal: null });
 
       const completed = await fetch(`${apiUrl}/tasks/task-1`);
 
@@ -95,8 +131,8 @@ describe("local software flow", () => {
       await expect(completed.json()).resolves.toMatchObject({
         task: {
           id: "task-1",
-          state: "qa_queued",
-          queueEntry: { id: "qa-queue-1", workType: "qa" },
+          state: "qa_passed",
+          queueEntry: null,
           activeAttempt: null,
         },
       });
@@ -127,12 +163,6 @@ class DelegatingLauncher implements WorkerLauncher {
     }
 
     return this.delegate.launch(request);
-  }
-}
-
-class UnsupportedLauncher implements WorkerLauncher {
-  async launch(): Promise<WorkerHandle> {
-    throw new Error("Unexpected QA launch");
   }
 }
 

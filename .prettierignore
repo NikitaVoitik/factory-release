@@ -9,6 +9,7 @@
 .pi/
 .roo/
 .windsurf/
+.factory-runs/
 blob-report/
 coverage/
 mutation/
@@ -19,3 +20,4 @@ reports/
 .stryker-tmp/
 test-results/
 tools/oxlint/anti-slop/
+workers/

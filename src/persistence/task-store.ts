@@ -5,6 +5,7 @@ export type {
   CreateTaskResult,
   QueueClaim,
   QueueEntryRecord,
+  QaAttemptResult,
   SoftwareAttemptResult,
   StoreEvent,
   StoreRejection,
