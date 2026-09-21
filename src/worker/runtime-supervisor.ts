@@ -233,16 +233,25 @@ export class NodeRuntimeProcessSpawner implements RuntimeProcessSpawner {
         if (!exited) {
           child.kill();
 
-          await Promise.race([
-            exit,
-            delay(5_000).then(() => {
+          const forceKill = new Promise<void>((resolve) => {
+            const timeout = setTimeout(() => {
               if (!exited) {
                 child.kill("SIGKILL");
               }
 
+              resolve();
+            }, 5_000);
+
+            timeout.unref();
+            void exit.then(() => {
+              clearTimeout(timeout);
+              resolve();
+
               return undefined;
-            }),
-          ]);
+            });
+          });
+
+          await Promise.race([exit, forceKill]);
         }
 
         await exit;
@@ -272,7 +281,9 @@ export class HttpReadinessProbe implements ReadinessProbe {
     }
 
     try {
-      const response = await this.fetch(readinessUrl);
+      const response = await this.fetch(readinessUrl, {
+        signal: AbortSignal.timeout(Math.max(deadline - Date.now(), 1)),
+      });
 
       if (response.ok) {
         return;
