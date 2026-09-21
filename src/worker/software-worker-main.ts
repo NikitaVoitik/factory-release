@@ -3,7 +3,8 @@ import {
   readSoftwareWorkerInput,
   runSoftwareWorker,
 } from "./software-worker.ts";
-import { CodexSoftwareAgent, parseCodexMcpConfiguration } from "./codex-software-agent.ts";
+import { parseCodexMcpConfiguration } from "./codex-mcp.ts";
+import { CodexSoftwareAgent } from "./codex-software-agent.ts";
 import { DedicatedGitRepository } from "./git-repository.ts";
 import { GitHubSoftwarePublisher } from "./software-publisher.ts";
 import * as v from "valibot";

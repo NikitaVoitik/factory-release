@@ -3,16 +3,11 @@ import type { SoftwareAgent } from "./software-worker.ts";
 import { SpawnCommandRunner, type CommandRunner } from "./command-runner.ts";
 import type { SoftwareRepository } from "./git-repository.ts";
 import type { PublishedSoftware, SoftwarePublisher } from "./software-publisher.ts";
-
-export interface CodexMcpConfiguration {
-  readonly enabled: readonly string[];
-  readonly disabled: readonly string[];
-}
-
-const NO_MCP_OVERRIDES: CodexMcpConfiguration = {
-  enabled: [],
-  disabled: [],
-};
+import {
+  appendCodexMcpArguments,
+  NO_MCP_OVERRIDES,
+  type CodexMcpConfiguration,
+} from "./codex-mcp.ts";
 
 export class CodexSoftwareAgent implements SoftwareAgent {
   private readonly repository: SoftwareRepository;
@@ -59,13 +54,7 @@ export class CodexSoftwareAgent implements SoftwareAgent {
       args.push("--model", this.model);
     }
 
-    for (const name of this.mcpConfiguration.enabled) {
-      args.push("--config", `mcp_servers.${name}.enabled=true`);
-    }
-
-    for (const name of this.mcpConfiguration.disabled) {
-      args.push("--config", `mcp_servers.${name}.enabled=false`);
-    }
+    appendCodexMcpArguments(args, this.mcpConfiguration);
 
     args.push("-");
 
@@ -75,40 +64,6 @@ export class CodexSoftwareAgent implements SoftwareAgent {
 
     return this.publisher.publish(prepared, input.request.task);
   }
-}
-
-export function parseCodexMcpConfiguration(
-  enabledValue: string | undefined,
-  disabledValue: string | undefined,
-): CodexMcpConfiguration {
-  const enabled = parseMcpNames(enabledValue);
-  const disabled = parseMcpNames(disabledValue);
-  const conflict = enabled.find((name) => disabled.includes(name));
-
-  if (conflict) {
-    throw new Error(`Codex MCP ${conflict} cannot be both enabled and disabled`);
-  }
-
-  return { enabled, disabled };
-}
-
-function parseMcpNames(value: string | undefined): readonly string[] {
-  if (!value) {
-    return [];
-  }
-
-  const names = value
-    .split(",")
-    .map((name) => name.trim())
-    .filter((name) => name.length > 0);
-
-  for (const name of names) {
-    if (!/^[a-zA-Z0-9_-]+$/u.test(name)) {
-      throw new Error(`Invalid Codex MCP name: ${name}`);
-    }
-  }
-
-  return [...new Set(names)];
 }
 
 export function createSoftwarePrompt(input: SoftwareWorkerProcessInput): string {

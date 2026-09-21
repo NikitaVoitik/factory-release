@@ -1,11 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { SoftwareWorkerProcessInput } from "../dispatcher/local-software-process-launcher.ts";
 import type { CommandRunner } from "./command-runner.ts";
-import {
-  CodexSoftwareAgent,
-  createSoftwarePrompt,
-  parseCodexMcpConfiguration,
-} from "./codex-software-agent.ts";
+import { CodexSoftwareAgent, createSoftwarePrompt } from "./codex-software-agent.ts";
+import { parseCodexMcpConfiguration } from "./codex-mcp.ts";
 import type { PreparedRepository, SoftwareRepository } from "./git-repository.ts";
 import type { PublishedSoftware, SoftwarePublisher } from "./software-publisher.ts";
 

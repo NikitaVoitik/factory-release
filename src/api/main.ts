@@ -48,10 +48,12 @@ const softwareRepositoryPath = process.env.FACTORY_SOFTWARE_REPOSITORY_PATH;
 
 const qaAgentExecutable = process.env.FACTORY_QA_AGENT_EXECUTABLE;
 
+const qaRepositoryPath = process.env.FACTORY_QA_REPOSITORY_PATH;
+
 const notionAccessToken = process.env.NOTION_ACCESS_TOKEN;
 
 const dispatcher =
-  softwareRepositoryPath || softwareAgentExecutable || qaAgentExecutable
+  softwareRepositoryPath || softwareAgentExecutable || qaRepositoryPath || qaAgentExecutable
     ? new LocalDispatcher(
         store,
         softwareRepositoryPath || softwareAgentExecutable
@@ -61,7 +63,7 @@ const dispatcher =
               coordinatorUrl,
             )
           : new UnsupportedWorkerLauncher("software"),
-        qaAgentExecutable
+        qaRepositoryPath || qaAgentExecutable
           ? new LocalQaProcessLauncher(
               process.execPath,
               [fileURLToPath(new URL("../worker/qa-worker-main.ts", import.meta.url))],
