@@ -43,6 +43,9 @@ describe("local software worker process", () => {
       const worker = await launcher.launch(launchRequest());
 
       expect(resultPaths).toEqual([]);
+      await expect(launcher.launch(launchRequest())).rejects.toThrow(
+        "The local software worker is already running",
+      );
 
       await worker.start();
       await expect(exit.promise).resolves.toEqual({ code: 0, signal: null });
@@ -110,6 +113,7 @@ function launchRequest(): LaunchRequest {
       complexity: "S",
       side: null,
       taskTypes: [],
+      pullRequestBranch: null,
       state: "software_queued",
       version: 2,
       queueEntry: { id: "queue-1", workType: "software" },

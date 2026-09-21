@@ -34,6 +34,7 @@ export function initializeTask(
       complexity: input.complexity,
       side: input.side ?? null,
       taskTypes: input.taskTypes,
+      pullRequestBranch: input.pullRequestBranch ?? null,
       state: "received",
       version: 1,
       queueEntry: null,

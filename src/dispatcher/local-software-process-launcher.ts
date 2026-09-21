@@ -29,6 +29,7 @@ export const SOFTWARE_WORKER_PROCESS_INPUT_SCHEMA = v.object({
       taskTypes: v.array(
         v.picklist(["Bug", "Research", "Feature", "Improvement", "Idea", "Design System"]),
       ),
+      pullRequestBranch: v.nullable(v.string()),
       state: v.picklist([
         "received",
         "software_queued",
@@ -85,6 +86,7 @@ export class LocalSoftwareProcessLauncher implements WorkerLauncher {
   private readonly coordinatorUrl: string;
   private readonly environment: NodeJS.ProcessEnv;
   private readonly onExit: (exit: WorkerExit) => void;
+  private active = false;
 
   constructor(
     executable: string,
@@ -101,13 +103,28 @@ export class LocalSoftwareProcessLauncher implements WorkerLauncher {
   }
 
   async launch(request: LaunchRequest): Promise<WorkerHandle> {
-    const child = spawn(this.executable, this.args, {
-      env: this.environment,
-      stdio: ["pipe", "inherit", "inherit"],
-    });
+    if (this.active) {
+      throw new Error("The local software worker is already running");
+    }
 
-    await waitForSpawn(child);
-    child.once("exit", (code, signal) => this.onExit({ code, signal }));
+    this.active = true;
+
+    let child: WorkerChild;
+
+    try {
+      child = spawn(this.executable, this.args, {
+        env: this.environment,
+        stdio: ["pipe", "inherit", "inherit"],
+      });
+      child.once("exit", (code, signal) => {
+        this.active = false;
+        this.onExit({ code, signal });
+      });
+      await waitForSpawn(child);
+    } catch (error) {
+      this.active = false;
+      throw error;
+    }
 
     const taskId = encodeURIComponent(request.task.id);
     const attemptId = encodeURIComponent(request.attemptId);

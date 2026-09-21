@@ -2,13 +2,15 @@ import { describe, expect, it } from "vitest";
 import type { SoftwareWorkerProcessInput } from "../dispatcher/local-software-process-launcher.ts";
 import type { CommandRunner } from "./command-runner.ts";
 import { CodexSoftwareAgent, createSoftwarePrompt } from "./codex-software-agent.ts";
+import type { PreparedRepository, SoftwareRepository } from "./git-repository.ts";
 
 describe("CodexSoftwareAgent", () => {
   it("runs Codex non-interactively in the configured workspace", async () => {
     const commandRunner = new RecordingCommandRunner(true);
+    const repository = new StaticSoftwareRepository("/workspaces/client");
 
     const agent = new CodexSoftwareAgent(
-      "/workspaces/client",
+      repository,
       "/usr/local/bin/codex",
       "gpt-5.4",
       commandRunner,
@@ -34,11 +36,20 @@ describe("CodexSoftwareAgent", () => {
         input: createSoftwarePrompt(workerInput()),
       },
     ]);
+    expect(repository.requests).toEqual([
+      { taskId: "task-1", pullRequestBranch: "fix/board-loading" },
+    ]);
   });
 
   it("uses the Codex default model when none is configured", async () => {
     const commandRunner = new RecordingCommandRunner(false);
-    const agent = new CodexSoftwareAgent("/workspaces/server", "codex", undefined, commandRunner);
+
+    const agent = new CodexSoftwareAgent(
+      new StaticSoftwareRepository("/workspaces/server"),
+      "codex",
+      undefined,
+      commandRunner,
+    );
 
     await expect(agent.run(workerInput())).resolves.toBe(false);
     expect(commandRunner.calls[0]?.args).not.toContain("--model");
@@ -103,6 +114,24 @@ class RecordingCommandRunner implements CommandRunner {
   }
 }
 
+class StaticSoftwareRepository implements SoftwareRepository {
+  readonly requests: Array<{
+    readonly taskId: string;
+    readonly pullRequestBranch: string | null;
+  }> = [];
+  private readonly path: string;
+
+  constructor(path: string) {
+    this.path = path;
+  }
+
+  async prepare(taskId: string, pullRequestBranch: string | null): Promise<PreparedRepository> {
+    this.requests.push({ taskId, pullRequestBranch });
+
+    return { branch: `factory/${taskId}`, path: this.path };
+  }
+}
+
 function workerInput(): SoftwareWorkerProcessInput {
   return {
     request: {
@@ -128,6 +157,7 @@ function workerInput(): SoftwareWorkerProcessInput {
         complexity: "S+",
         side: "Front",
         taskTypes: ["Bug", "Improvement"],
+        pullRequestBranch: "fix/board-loading",
         state: "software_queued",
         version: 2,
         queueEntry: { id: "queue-1", workType: "software" },

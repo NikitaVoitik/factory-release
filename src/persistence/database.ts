@@ -10,6 +10,7 @@ const MIGRATIONS = [
   { version: 1, filename: "001_initial.sql" },
   { version: 2, filename: "002_queue_claims.sql" },
   { version: 3, filename: "003_task_snapshots.sql" },
+  { version: 4, filename: "004_pull_request_branch.sql" },
 ] as const;
 
 export type FactoryDatabase = BetterSQLite3Database<typeof schema> & {

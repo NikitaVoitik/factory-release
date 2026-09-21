@@ -1,30 +1,36 @@
 import type { SoftwareWorkerProcessInput } from "../dispatcher/local-software-process-launcher.ts";
 import type { SoftwareAgent } from "./software-worker.ts";
 import { SpawnCommandRunner, type CommandRunner } from "./command-runner.ts";
+import type { SoftwareRepository } from "./git-repository.ts";
 
 export class CodexSoftwareAgent implements SoftwareAgent {
-  private readonly workspace: string;
+  private readonly repository: SoftwareRepository;
   private readonly executable: string;
   private readonly model: string | undefined;
   private readonly commandRunner: CommandRunner;
 
   constructor(
-    workspace: string,
+    repository: SoftwareRepository,
     executable = "codex",
     model?: string,
     commandRunner: CommandRunner = new SpawnCommandRunner(),
   ) {
-    this.workspace = workspace;
+    this.repository = repository;
     this.executable = executable;
     this.model = model;
     this.commandRunner = commandRunner;
   }
 
   async run(input: SoftwareWorkerProcessInput): Promise<boolean> {
+    const prepared = await this.repository.prepare(
+      input.request.task.id,
+      input.request.task.pullRequestBranch,
+    );
+
     const args = [
       "exec",
       "--cd",
-      this.workspace,
+      prepared.path,
       "--sandbox",
       "workspace-write",
       "--json",

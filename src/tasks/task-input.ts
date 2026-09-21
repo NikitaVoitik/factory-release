@@ -27,6 +27,7 @@ export const TASK_INPUT_SCHEMA = v.pipe(
     complexity: v.picklist(TASK_COMPLEXITIES),
     side: v.optional(v.picklist(TASK_SIDES)),
     taskTypes: v.optional(v.array(v.picklist(TASK_TYPES)), []),
+    pullRequestBranch: v.optional(REQUIRED_TEXT),
   }),
   v.check(
     (input) => input.source !== "notion" || input.sourceId !== undefined,

@@ -96,6 +96,7 @@ function workerInput(): SoftwareWorkerProcessInput {
         complexity: "S",
         side: null,
         taskTypes: [],
+        pullRequestBranch: null,
         state: "software_queued",
         version: 2,
         queueEntry: { id: "queue-1", workType: "software" },

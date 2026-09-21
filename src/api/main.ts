@@ -33,10 +33,10 @@ const coordinatorUrl = process.env.FACTORY_COORDINATOR_URL ?? `http://127.0.0.1:
 
 const softwareAgentExecutable = process.env.FACTORY_SOFTWARE_AGENT_EXECUTABLE;
 
-const softwareWorkspace = process.env.FACTORY_SOFTWARE_WORKSPACE;
+const softwareRepositoryPath = process.env.FACTORY_SOFTWARE_REPOSITORY_PATH;
 
 const dispatcher =
-  softwareWorkspace || softwareAgentExecutable
+  softwareRepositoryPath || softwareAgentExecutable
     ? new LocalDispatcher(
         store,
         new LocalSoftwareProcessLauncher(

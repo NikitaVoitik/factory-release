@@ -4,23 +4,29 @@ import {
   runSoftwareWorker,
 } from "./software-worker.ts";
 import { CodexSoftwareAgent } from "./codex-software-agent.ts";
+import { DedicatedGitRepository } from "./git-repository.ts";
 import * as v from "valibot";
 
 const agentExecutable = process.env.FACTORY_SOFTWARE_AGENT_EXECUTABLE;
 
-const workspace = process.env.FACTORY_SOFTWARE_WORKSPACE;
+const repositoryPath = process.env.FACTORY_SOFTWARE_REPOSITORY_PATH;
 
-if (!workspace && !agentExecutable) {
-  throw new Error("FACTORY_SOFTWARE_WORKSPACE or FACTORY_SOFTWARE_AGENT_EXECUTABLE is required");
+if (!repositoryPath && !agentExecutable) {
+  throw new Error(
+    "FACTORY_SOFTWARE_REPOSITORY_PATH or FACTORY_SOFTWARE_AGENT_EXECUTABLE is required",
+  );
 }
 
 const agentArgs: readonly string[] = process.env.FACTORY_SOFTWARE_AGENT_ARGS
   ? v.parse(v.array(v.string()), JSON.parse(process.env.FACTORY_SOFTWARE_AGENT_ARGS))
   : [];
 
-const agent = workspace
+const agent = repositoryPath
   ? new CodexSoftwareAgent(
-      workspace,
+      new DedicatedGitRepository(
+        repositoryPath,
+        process.env.FACTORY_SOFTWARE_BASE_REF ?? "origin/main",
+      ),
       process.env.FACTORY_CODEX_EXECUTABLE ?? "codex",
       process.env.FACTORY_CODEX_MODEL,
     )

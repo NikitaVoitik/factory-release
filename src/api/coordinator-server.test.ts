@@ -29,6 +29,7 @@ describe("coordinator task API", () => {
           complexity: "S+",
           side: "Front",
           taskTypes: ["Bug", "Improvement"],
+          pullRequestBranch: "fix/board-loading",
         };
 
         const created = await fetch(`${apiUrl}/tasks`, jsonRequest(request));
@@ -59,6 +60,7 @@ describe("coordinator task API", () => {
             id: "task-1",
             description: "## Expected\n\nThe board loads its cards.",
             taskTypes: ["Bug", "Improvement"],
+            pullRequestBranch: "fix/board-loading",
           },
         });
         expect(store.getQueuedEntries()).toHaveLength(1);

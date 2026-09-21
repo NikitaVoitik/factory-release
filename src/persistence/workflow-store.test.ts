@@ -66,6 +66,7 @@ describe("TaskStore", () => {
         complexity: "S+",
         side: "Front",
         taskTypes: ["Bug", "Improvement"],
+        pullRequestBranch: "fix/board-loading",
       };
 
       const created = store.createTask(TASK_ID, input);
@@ -86,6 +87,7 @@ describe("TaskStore", () => {
           description: "## Expected\n\nThe board loads its cards.",
           side: "Front",
           taskTypes: ["Bug", "Improvement"],
+          pullRequestBranch: "fix/board-loading",
         },
       });
       expect(duplicate).toEqual({ created: false, task: created.task });
@@ -440,6 +442,7 @@ describe("TaskStore", () => {
           { version: 1, filename: "001_initial.sql" },
           { version: 2, filename: "002_queue_claims.sql" },
           { version: 3, filename: "003_task_snapshots.sql" },
+          { version: 4, filename: "004_pull_request_branch.sql" },
         ]);
       } finally {
         reopened.$client.close();
