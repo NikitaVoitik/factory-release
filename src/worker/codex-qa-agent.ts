@@ -120,7 +120,9 @@ export function createQaPrompt(input: QaWorkerProcessInput, runtime: ResolvedRun
     `Client runtime: ${input.runtimeSelection.client}`,
     `Backend runtime: ${input.runtimeSelection.backend} (server and parser together)`,
     `Web URL: ${runtime.webUrl}`,
-    `API URL: ${runtime.apiUrl}`,
+    ...(qaMode === "backend" || qaMode === "full"
+      ? [`API URL: ${runtime.apiUrl}`]
+      : ["API URL: unavailable to browser-only QA"]),
     `Local artifact directory: ${input.artifactDirectory}`,
     `Pull request: ${task.pullRequestUrl ?? "Missing"}`,
     `Branch: ${task.pullRequestBranch ?? "Missing"}`,
@@ -129,7 +131,11 @@ export function createQaPrompt(input: QaWorkerProcessInput, runtime: ResolvedRun
     ...(qaMode === "frontend" || qaMode === "full"
       ? [
           `- Use Playwright to exercise the web application at ${runtime.webUrl}.`,
-          "- Prefer user-visible roles, labels, and API contracts over CSS selectors.",
+          "- Prefer user-visible roles, labels, and accessible names over CSS selectors.",
+          "- Browser QA is UI-only: do not issue backend API requests for setup, authentication, actions, or assertions.",
+          "- Do not use Playwright APIRequestContext, request.newContext, fetch, axios, curl, or direct API URLs as a substitute for UI interaction.",
+          "- Authenticate and create or modify test data through visible UI controls. You may observe browser network requests for diagnostics, but must not issue them yourself.",
+          "- In full QA mode, keep direct API checks separate from browser checks; never use them to set up or prove browser behavior.",
           "- Capture browser console errors and failed network requests relevant to the task.",
           "- Record video for every browser run, including successful runs.",
           `- Save browser videos and related screenshots or traces under ${input.artifactDirectory}.`,

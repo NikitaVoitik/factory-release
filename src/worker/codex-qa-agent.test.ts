@@ -140,9 +140,15 @@ describe("CodexQaAgent", () => {
     expect(prompt).toContain("Backend runtime: staging (server and parser together)");
     expect(prompt).toContain("QA mode: frontend");
     expect(prompt).toContain("Use Playwright to exercise the web application");
+    expect(prompt).toContain("Browser QA is UI-only");
+    expect(prompt).toContain("Do not use Playwright APIRequestContext");
+    expect(prompt).toContain(
+      "Authenticate and create or modify test data through visible UI controls",
+    );
     expect(prompt).not.toContain("Exercise the backend directly through API requests");
     expect(prompt).toContain("Web URL: http://client.test");
-    expect(prompt).toContain("API URL: http://api.test");
+    expect(prompt).toContain("API URL: unavailable to browser-only QA");
+    expect(prompt).not.toContain("API URL: http://api.test");
     expect(prompt).toContain(
       "Local artifact directory: /artifacts/task-task-1/attempt-qa-attempt-1",
     );
