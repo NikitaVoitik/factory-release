@@ -99,6 +99,13 @@ describe("coordinator task API", () => {
 
       const missingTask = await fetch(`${apiUrl}/tasks/absent`);
 
+      const missingQaReport = await fetch(`${apiUrl}/tasks/absent/qa-report`);
+
+      const invalidQaReport = await fetch(
+        `${apiUrl}/tasks/absent/qa-attempts/attempt-1/passed`,
+        jsonRequest({ outcome: "passed" }),
+      );
+
       const getCollection = await fetch(`${apiUrl}/tasks`);
 
       const postItem = await fetch(`${apiUrl}/tasks/absent`, jsonRequest({}));
@@ -147,6 +154,10 @@ describe("coordinator task API", () => {
       });
       expect(missingTask.status).toBe(404);
       await expect(missingTask.json()).resolves.toEqual({ error: "task_not_found" });
+      expect(missingQaReport.status).toBe(404);
+      await expect(missingQaReport.json()).resolves.toEqual({ error: "qa_report_not_found" });
+      expect(invalidQaReport.status).toBe(400);
+      await expect(invalidQaReport.json()).resolves.toEqual({ error: "invalid_qa_report" });
       expect(getCollection.status).toBe(404);
       expect(postItem.status).toBe(404);
       expect(postOtherRoute.status).toBe(404);
@@ -182,6 +193,7 @@ describe("coordinator task API", () => {
           "  factory task add --title <title> --description-file <path> --complexity <size>",
           "  factory task add-notion <page-url>",
           "  factory task show <task-id>",
+          "  factory task qa-report <task-id>",
         ].join("\n"),
       );
       await expect(runCli(["task", "add"], dependencies)).rejects.toThrow(
@@ -220,6 +232,10 @@ describe("coordinator task API", () => {
       await expect(runCli(["task", "other", "absent"], dependencies)).rejects.toThrow("Usage:");
       await expect(runCli(["task", "show", ""], dependencies)).rejects.toThrow("Usage:");
       await expect(runCli(["task", "show", "one", "two"], dependencies)).rejects.toThrow("Usage:");
+      await expect(runCli(["task", "qa-report", ""], dependencies)).rejects.toThrow("Usage:");
+      await expect(runCli(["task", "qa-report", "one", "two"], dependencies)).rejects.toThrow(
+        "Usage:",
+      );
       expect(readPaths).toEqual([]);
     });
   });

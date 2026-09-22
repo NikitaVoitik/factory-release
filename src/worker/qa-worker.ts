@@ -5,11 +5,10 @@ import {
   type QaWorkerProcessInput,
 } from "../dispatcher/local-qa-process-launcher.ts";
 import { SpawnCommandRunner, type OutputCommandRunner } from "./command-runner.ts";
-
-export type QaOutcome = "passed" | "failed" | "blocked";
+import { createBlockedQaReport, parseQaReport, type QaReport } from "./qa-report.ts";
 
 export interface QaAgent {
-  run(input: QaWorkerProcessInput): Promise<QaOutcome>;
+  run(input: QaWorkerProcessInput): Promise<QaReport>;
 }
 
 export interface QaWorkerDependencies {
@@ -21,16 +20,18 @@ export async function runQaWorker(
   input: QaWorkerProcessInput,
   dependencies: QaWorkerDependencies,
 ): Promise<void> {
-  let outcome: QaOutcome = "blocked";
+  let report: QaReport;
 
   try {
-    outcome = await dependencies.agent.run(input);
+    report = await dependencies.agent.run(input);
   } catch {
-    outcome = "blocked";
+    report = createBlockedQaReport("The QA agent failed before producing a valid report.");
   }
 
-  const response = await dependencies.fetch(input.resultUrls[outcome], {
+  const response = await dependencies.fetch(input.resultUrls[report.outcome], {
     method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(report),
   });
 
   if (!response.ok) {
@@ -53,22 +54,13 @@ export class CommandQaAgent implements QaAgent {
     this.commandRunner = commandRunner;
   }
 
-  async run(input: QaWorkerProcessInput): Promise<QaOutcome> {
-    const output = await this.commandRunner.read(
-      this.executable,
-      this.args,
-      JSON.stringify(input.request),
-    );
+  async run(input: QaWorkerProcessInput): Promise<QaReport> {
+    const output = await this.commandRunner.read(this.executable, this.args, JSON.stringify(input));
 
     try {
-      const decoded = v.safeParse(
-        v.object({ outcome: v.picklist(["passed", "failed", "blocked"]) }),
-        JSON.parse(output ?? "null"),
-      );
-
-      return decoded.success ? decoded.output.outcome : "blocked";
+      return parseQaReport(output ?? "null");
     } catch {
-      return "blocked";
+      return createBlockedQaReport("The QA command did not return a valid report.");
     }
   }
 }

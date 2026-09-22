@@ -4,9 +4,10 @@ import { text } from "node:stream/consumers";
 import * as v from "valibot";
 import type { DispatchResult, LocalDispatcher } from "../dispatcher/local-dispatcher.ts";
 import type { NotionTaskSource } from "../notion/notion-task-source.ts";
-import type { CreateTaskResult, TaskStore } from "../persistence/task-store.ts";
+import type { CreateTaskResult, QaReportRecord, TaskStore } from "../persistence/task-store.ts";
 import type { Task } from "../task.ts";
 import { TASK_INPUT_SCHEMA } from "../tasks/task-input.ts";
+import { parseQaReport } from "../worker/qa-report.ts";
 
 type CreateId = () => string;
 
@@ -15,6 +16,7 @@ type StateChanged = () => void;
 type ApiResponse =
   | CreateTaskResult
   | DispatchResult
+  | QaReportRecord
   | { readonly task: Task }
   | { readonly error: string; readonly issues?: readonly string[] };
 
@@ -104,9 +106,15 @@ async function handleRequest(
     const qaResult = qaResultFromPath(url.pathname);
 
     if (request.method === "POST" && qaResult) {
-      const result = store.finishQaAttempt(qaResult.taskId, qaResult.attemptId, {
-        outcome: qaResult.outcome,
-      });
+      const report = await decodeQaReportBody(request);
+
+      if (!report || report.outcome !== qaResult.outcome) {
+        sendJson(response, 400, { error: "invalid_qa_report" });
+
+        return;
+      }
+
+      const result = store.finishQaAttempt(qaResult.taskId, qaResult.attemptId, report);
 
       if (!result.accepted) {
         const status = result.reason === "task_not_found" ? 404 : 409;
@@ -117,6 +125,22 @@ async function handleRequest(
 
       sendJson(response, 200, { task: result.task });
       stateChanged();
+
+      return;
+    }
+
+    const qaReportTaskId = qaReportTaskIdFromPath(url.pathname);
+
+    if (request.method === "GET" && qaReportTaskId !== null) {
+      const report = store.getLatestQaReport(qaReportTaskId);
+
+      if (!report) {
+        sendJson(response, 404, { error: "qa_report_not_found" });
+
+        return;
+      }
+
+      sendJson(response, 200, report);
 
       return;
     }
@@ -239,6 +263,12 @@ function taskIdFromPath(pathname: string): string | null {
   return match?.[1] ? decodeURIComponent(match[1]) : null;
 }
 
+function qaReportTaskIdFromPath(pathname: string): string | null {
+  const match = /^\/tasks\/([^/]+)\/qa-report$/u.exec(pathname);
+
+  return match?.[1] ? decodeURIComponent(match[1]) : null;
+}
+
 interface SoftwareResultPath {
   readonly taskId: string;
   readonly attemptId: string;
@@ -281,6 +311,18 @@ function qaResultFromPath(pathname: string): QaResultPath | null {
     attemptId: decodeURIComponent(match[2]),
     outcome: match[3],
   };
+}
+
+async function decodeQaReportBody(request: IncomingMessage) {
+  if (!request.headers["content-type"]?.startsWith("application/json")) {
+    return null;
+  }
+
+  try {
+    return parseQaReport(await text(request));
+  } catch {
+    return null;
+  }
 }
 
 function decodeTaskBody(body: string) {

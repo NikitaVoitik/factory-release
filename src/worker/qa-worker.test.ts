@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launcher.ts";
 import type { OutputCommandRunner } from "./command-runner.ts";
+import type { QaReport } from "./qa-report.ts";
 import { CommandQaAgent, parseQaWorkerInput, runQaWorker, type QaAgent } from "./qa-worker.ts";
 
 describe("QA worker", () => {
@@ -14,6 +15,8 @@ describe("QA worker", () => {
 
     expect(fetchMock).toHaveBeenCalledWith(`http://coordinator.test/${outcome}`, {
       method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(qaReport(outcome)),
     });
   });
 
@@ -31,6 +34,13 @@ describe("QA worker", () => {
 
     expect(fetchMock).toHaveBeenCalledWith("http://coordinator.test/blocked", {
       method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        outcome: "blocked",
+        summary: "The QA agent failed before producing a valid report.",
+        blockingReason: "The QA agent failed before producing a valid report.",
+        checks: [],
+      }),
     });
   });
 
@@ -45,17 +55,20 @@ describe("QA worker", () => {
 
   it("parses command outcomes and treats invalid output as blocked", async () => {
     const runner = new RecordingOutputCommandRunner([
-      JSON.stringify({ outcome: "failed" }),
+      JSON.stringify(qaReport("failed")),
       "not-json",
     ]);
 
     const agent = new CommandQaAgent("qa-command", ["--json"], runner);
 
-    await expect(agent.run(qaInput())).resolves.toBe("failed");
-    await expect(agent.run(qaInput())).resolves.toBe("blocked");
+    await expect(agent.run(qaInput())).resolves.toEqual(qaReport("failed"));
+    await expect(agent.run(qaInput())).resolves.toMatchObject({
+      outcome: "blocked",
+      blockingReason: "The QA command did not return a valid report.",
+    });
     expect(runner.calls).toEqual([
-      ["qa-command", ["--json"], JSON.stringify(qaInput().request)],
-      ["qa-command", ["--json"], JSON.stringify(qaInput().request)],
+      ["qa-command", ["--json"], JSON.stringify(qaInput())],
+      ["qa-command", ["--json"], JSON.stringify(qaInput())],
     ]);
   });
 
@@ -65,14 +78,14 @@ describe("QA worker", () => {
 });
 
 class StaticQaAgent implements QaAgent {
-  private readonly outcome: "passed" | "failed" | "blocked";
+  private readonly report: QaReport;
 
   constructor(outcome: "passed" | "failed" | "blocked") {
-    this.outcome = outcome;
+    this.report = qaReport(outcome);
   }
 
-  async run(): Promise<"passed" | "failed" | "blocked"> {
-    return this.outcome;
+  async run(): Promise<QaReport> {
+    return this.report;
   }
 }
 
@@ -142,5 +155,25 @@ function qaInput(): QaWorkerProcessInput {
       failed: "http://coordinator.test/failed",
       blocked: "http://coordinator.test/blocked",
     },
+  };
+}
+
+function qaReport(outcome: "passed" | "failed" | "blocked"): QaReport {
+  return {
+    outcome,
+    summary: `QA ${outcome}.`,
+    blockingReason: outcome === "blocked" ? "QA was blocked." : null,
+    checks: [
+      {
+        checkId: "task-check",
+        name: "Task check",
+        status: outcome,
+        expected: "Cards load.",
+        observed: `QA ${outcome}.`,
+        evidence: [],
+        startedAt: "2026-04-20T10:00:00.000Z",
+        completedAt: "2026-04-20T10:01:00.000Z",
+      },
+    ],
   };
 }

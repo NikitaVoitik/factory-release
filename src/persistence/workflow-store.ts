@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import {
   initializeTask,
@@ -12,8 +12,16 @@ import {
 } from "../task.ts";
 import type { NotionTaskStatus } from "../notion/notion-task-source.ts";
 import type { TaskInput } from "../tasks/task-input.ts";
+import type { QaReport } from "../worker/qa-report.ts";
 import type { FactoryDatabase } from "./database.ts";
-import { attempts, notionStatusUpdates, queueEntries, tasks, transitions } from "./schema.ts";
+import {
+  attempts,
+  notionStatusUpdates,
+  qaReports,
+  queueEntries,
+  tasks,
+  transitions,
+} from "./schema.ts";
 import type { AttemptStatus, QueueEntryStatus } from "./types.ts";
 
 export type { AttemptStatus, QueueEntryStatus } from "./types.ts";
@@ -72,6 +80,13 @@ export interface NotionStatusUpdateRecord {
   readonly deliveredAt: string | null;
 }
 
+export interface QaReportRecord {
+  readonly attemptId: string;
+  readonly taskId: string;
+  readonly report: QaReport;
+  readonly createdAt: string;
+}
+
 export type StoreRejection =
   TransitionRejection | "queue_claim_mismatch" | "task_not_found" | "version_mismatch";
 
@@ -100,9 +115,7 @@ export type SoftwareAttemptResult =
       readonly outcome: "failed";
     };
 
-export type QaAttemptResult = {
-  readonly outcome: "passed" | "failed" | "blocked";
-};
+export type QaAttemptResult = QaReport;
 
 type StartEvent = Extract<TaskEvent, { readonly type: "software.started" | "qa.started" }>;
 
@@ -253,6 +266,18 @@ export class TaskStore {
             : { type: "qa.blocked", attemptId };
 
       const transition = this.applyEvent(taskId, task.version, event);
+
+      if (transition.accepted) {
+        this.database
+          .insert(qaReports)
+          .values({
+            attemptId,
+            taskId,
+            report: result,
+            createdAt: this.readClock(),
+          })
+          .run();
+      }
 
       if (transition.accepted && result.outcome !== "blocked") {
         this.enqueueNotionStatus(
@@ -461,6 +486,18 @@ export class TaskStore {
       .where(eq(attempts.taskId, taskId))
       .orderBy(asc(attempts.startedAt), asc(attempts.id))
       .all();
+  }
+
+  getLatestQaReport(taskId: string): QaReportRecord | null {
+    return (
+      this.database
+        .select()
+        .from(qaReports)
+        .where(eq(qaReports.taskId, taskId))
+        .orderBy(desc(qaReports.createdAt), desc(qaReports.attemptId))
+        .limit(1)
+        .get() ?? null
+    );
   }
 
   getPendingNotionStatusUpdates(): readonly NotionStatusUpdateRecord[] {

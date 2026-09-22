@@ -6,6 +6,7 @@ export type {
   QueueClaim,
   QueueEntryRecord,
   QaAttemptResult,
+  QaReportRecord,
   SoftwareAttemptResult,
   StoreEvent,
   StoreRejection,

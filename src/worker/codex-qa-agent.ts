@@ -1,4 +1,5 @@
-import * as v from "valibot";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launcher.ts";
 import {
   appendCodexMcpArguments,
@@ -7,13 +8,17 @@ import {
 } from "./codex-mcp.ts";
 import type { QaWorkspaceResolver } from "./product-workspace-resolver.ts";
 import { SpawnCommandRunner, type OutputCommandRunner } from "./command-runner.ts";
-import type { QaAgent, QaOutcome } from "./qa-worker.ts";
+import type { QaAgent } from "./qa-worker.ts";
 import { qaModeForTask } from "./qa-mode.ts";
+import {
+  assembleQaReport,
+  parseQaFinalVerdict,
+  QA_CHECK_JOURNAL_FILENAME,
+  type QaReport,
+} from "./qa-report.ts";
 import type { ResolvedRuntime, RuntimeSupervisor } from "./runtime-supervisor.ts";
 
-const QA_RESULT_SCHEMA = v.object({
-  outcome: v.picklist(["passed", "failed", "blocked"]),
-});
+type ReadTextFile = (path: string) => Promise<string>;
 
 export class CodexQaAgent implements QaAgent {
   private readonly workspaceResolver: QaWorkspaceResolver;
@@ -22,6 +27,7 @@ export class CodexQaAgent implements QaAgent {
   private readonly model: string | undefined;
   private readonly mcpConfiguration: CodexMcpConfiguration;
   private readonly commandRunner: OutputCommandRunner;
+  private readonly readTextFile: ReadTextFile;
 
   constructor(
     workspaceResolver: QaWorkspaceResolver,
@@ -30,6 +36,7 @@ export class CodexQaAgent implements QaAgent {
     model?: string,
     mcpConfiguration: CodexMcpConfiguration = NO_MCP_OVERRIDES,
     commandRunner: OutputCommandRunner = new SpawnCommandRunner(),
+    readTextFile: ReadTextFile = (path) => readFile(path, "utf8"),
   ) {
     this.workspaceResolver = workspaceResolver;
     this.runtimeSupervisor = runtimeSupervisor;
@@ -37,9 +44,10 @@ export class CodexQaAgent implements QaAgent {
     this.model = model;
     this.mcpConfiguration = mcpConfiguration;
     this.commandRunner = commandRunner;
+    this.readTextFile = readTextFile;
   }
 
-  async run(input: QaWorkerProcessInput): Promise<QaOutcome> {
+  async run(input: QaWorkerProcessInput): Promise<QaReport> {
     const prepared = await this.workspaceResolver.prepare(input);
 
     const args = [
@@ -70,24 +78,24 @@ export class CodexQaAgent implements QaAgent {
         createQaPrompt(input, runtime),
       );
 
-      return parseQaOutcome(output);
+      const journal = await this.readJournal(input.artifactDirectory);
+
+      return assembleQaReport(parseQaFinalVerdict(output), journal);
     } finally {
       await runtime.stop();
     }
   }
-}
 
-export function parseQaOutcome(output: string | null): QaOutcome {
-  if (output === null) {
-    return "blocked";
-  }
+  private async readJournal(artifactDirectory: string): Promise<string | null> {
+    try {
+      return await this.readTextFile(join(artifactDirectory, QA_CHECK_JOURNAL_FILENAME));
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+        return null;
+      }
 
-  try {
-    const decoded = v.safeParse(QA_RESULT_SCHEMA, JSON.parse(output));
-
-    return decoded.success ? decoded.output.outcome : "blocked";
-  } catch {
-    return "blocked";
+      throw error;
+    }
   }
 }
 
@@ -124,6 +132,7 @@ export function createQaPrompt(input: QaWorkerProcessInput, runtime: ResolvedRun
       ? [`API URL: ${runtime.apiUrl}`]
       : ["API URL: unavailable to browser-only QA"]),
     `Local artifact directory: ${input.artifactDirectory}`,
+    `QA check journal: ${join(input.artifactDirectory, QA_CHECK_JOURNAL_FILENAME)}`,
     `Pull request: ${task.pullRequestUrl ?? "Missing"}`,
     `Branch: ${task.pullRequestBranch ?? "Missing"}`,
     "",
@@ -153,6 +162,13 @@ export function createQaPrompt(input: QaWorkerProcessInput, runtime: ResolvedRun
         ]
       : []),
     "",
+    "Check reporting:",
+    `- Append exactly one JSON object per line to ${join(input.artifactDirectory, QA_CHECK_JOURNAL_FILENAME)} as each check happens.`,
+    '- Before a check, append: {"event":"check_started","checkId":"stable-id","recordedAt":"ISO-8601 timestamp","name":"concise name","expected":"expected behavior"}',
+    '- Immediately after it, append: {"event":"check_completed","checkId":"same-id","recordedAt":"ISO-8601 timestamp","status":"passed|failed|blocked","observed":"what happened","evidence":["relative/path"]}',
+    "- Evidence entries must be paths relative to the attempt artifact directory. Use an empty array when no file supports the check.",
+    "- Do not rewrite or delete earlier journal lines. Do not export, move, or recreate Playwright recorder evidence.",
+    "",
     "Task description:",
     "<task-description>",
     task.description,
@@ -170,7 +186,7 @@ export function createQaPrompt(input: QaWorkerProcessInput, runtime: ResolvedRun
     "- Do not save or export evidence files — the configured Playwright MCP session recorder captures everything automatically.",
     "",
     "Your final response must be exactly one JSON object with no Markdown or extra text:",
-    '{"outcome":"passed"}',
-    'Replace "passed" with "failed" or "blocked" when required by the rules above.',
+    '{"outcome":"passed","summary":"Concise result summary.","blockingReason":null}',
+    'Use outcome "failed" for a demonstrated defect. Use outcome "blocked" and replace null with a concise blocking reason when no verdict is possible.',
   ].join("\n");
 }

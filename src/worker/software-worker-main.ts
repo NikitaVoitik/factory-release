@@ -5,17 +5,17 @@ import {
 } from "./software-worker.ts";
 import { parseCodexMcpConfiguration } from "./codex-mcp.ts";
 import { CodexSoftwareAgent } from "./codex-software-agent.ts";
-import { DedicatedGitRepository } from "./git-repository.ts";
 import { GitHubSoftwarePublisher } from "./software-publisher.ts";
 import * as v from "valibot";
+import { ProductSoftwareRepository } from "./product-software-repository.ts";
 
 const agentExecutable = process.env.FACTORY_SOFTWARE_AGENT_EXECUTABLE;
 
-const repositoryPath = process.env.FACTORY_SOFTWARE_REPOSITORY_PATH;
+const workspaceRoot = process.env.FACTORY_SOFTWARE_WORKSPACE_ROOT;
 
-if (!repositoryPath && !agentExecutable) {
+if (!workspaceRoot && !agentExecutable) {
   throw new Error(
-    "FACTORY_SOFTWARE_REPOSITORY_PATH or FACTORY_SOFTWARE_AGENT_EXECUTABLE is required",
+    "FACTORY_SOFTWARE_WORKSPACE_ROOT or FACTORY_SOFTWARE_AGENT_EXECUTABLE is required",
   );
 }
 
@@ -28,12 +28,11 @@ const mcpConfiguration = parseCodexMcpConfiguration(
   process.env.FACTORY_SOFTWARE_CODEX_DISABLED_MCPS,
 );
 
-const agent = repositoryPath
+const input = await readSoftwareWorkerInput();
+
+const agent = workspaceRoot
   ? new CodexSoftwareAgent(
-      new DedicatedGitRepository(
-        repositoryPath,
-        process.env.FACTORY_SOFTWARE_BASE_REF ?? "origin/main",
-      ),
+      new ProductSoftwareRepository(workspaceRoot, input.request.task.pullRequestUrl),
       new GitHubSoftwarePublisher(process.env.FACTORY_PULL_REQUEST_BASE ?? "staging"),
       process.env.FACTORY_CODEX_EXECUTABLE ?? "codex",
       process.env.FACTORY_CODEX_MODEL,
@@ -41,7 +40,7 @@ const agent = repositoryPath
     )
   : new CommandSoftwareAgent(agentExecutable ?? "", agentArgs);
 
-await runSoftwareWorker(await readSoftwareWorkerInput(), {
+await runSoftwareWorker(input, {
   agent,
   fetch,
 });

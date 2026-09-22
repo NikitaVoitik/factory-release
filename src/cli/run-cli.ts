@@ -61,6 +61,22 @@ export async function runCli(
     return;
   }
 
+  if (action === "qa-report" && commandArgs.length === 1) {
+    const [identifier] = commandArgs;
+
+    if (!identifier) {
+      throw new Error(usage());
+    }
+
+    await requestAndWrite(
+      `${dependencies.apiUrl}/tasks/${encodeURIComponent(identifier)}/qa-report`,
+      undefined,
+      dependencies,
+    );
+
+    return;
+  }
+
   throw new Error(usage());
 }
 
@@ -118,5 +134,6 @@ function usage(): string {
     "  factory task add --title <title> --description-file <path> --complexity <size>",
     "  factory task add-notion <page-url>",
     "  factory task show <task-id>",
+    "  factory task qa-report <task-id>",
   ].join("\n");
 }

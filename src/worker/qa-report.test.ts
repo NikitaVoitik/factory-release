@@ -1,0 +1,159 @@
+import { describe, expect, it } from "vitest";
+import {
+  assembleQaReport,
+  parseQaFinalVerdict,
+  parseQaReport,
+  type QaFinalVerdict,
+} from "./qa-report.ts";
+
+const PASSED_VERDICT: QaFinalVerdict = {
+  outcome: "passed",
+  summary: "The requested behavior works.",
+  blockingReason: null,
+};
+
+describe("QA reports", () => {
+  it("assembles ordered checks from progress events", () => {
+    expect(
+      assembleQaReport(
+        PASSED_VERDICT,
+        journal(
+          {
+            event: "check_started",
+            checkId: "create-group",
+            recordedAt: "2026-04-20T10:00:00.000Z",
+            name: "Create group",
+            expected: "The description is preserved.",
+          },
+          {
+            event: "check_completed",
+            checkId: "create-group",
+            recordedAt: "2026-04-20T10:01:00.000Z",
+            status: "passed",
+            observed: "The description remained visible.",
+            evidence: ["screenshots/group.png", "videos/session.webm"],
+          },
+        ),
+      ),
+    ).toEqual({
+      ...PASSED_VERDICT,
+      checks: [
+        {
+          checkId: "create-group",
+          name: "Create group",
+          status: "passed",
+          expected: "The description is preserved.",
+          observed: "The description remained visible.",
+          evidence: ["screenshots/group.png", "videos/session.webm"],
+          startedAt: "2026-04-20T10:00:00.000Z",
+          completedAt: "2026-04-20T10:01:00.000Z",
+        },
+      ],
+    });
+  });
+
+  it("preserves an incomplete check in a blocked report", () => {
+    const report = assembleQaReport(
+      PASSED_VERDICT,
+      journal({
+        event: "check_started",
+        checkId: "open-board",
+        recordedAt: "2026-04-20T10:00:00.000Z",
+        name: "Open board",
+        expected: "The board opens.",
+      }),
+    );
+
+    expect(report).toMatchObject({
+      outcome: "blocked",
+      blockingReason: "The QA agent did not complete every started check.",
+      checks: [
+        {
+          checkId: "open-board",
+          status: "blocked",
+          completedAt: null,
+        },
+      ],
+    });
+  });
+
+  it("blocks missing, conflicting, or unsupported verdicts", () => {
+    const passedCheck = journal(
+      {
+        event: "check_started",
+        checkId: "check",
+        recordedAt: "2026-04-20T10:00:00.000Z",
+        name: "Check",
+        expected: "It works.",
+      },
+      {
+        event: "check_completed",
+        checkId: "check",
+        recordedAt: "2026-04-20T10:01:00.000Z",
+        status: "passed",
+        observed: "It worked.",
+        evidence: [],
+      },
+    );
+
+    expect(assembleQaReport(null, passedCheck).outcome).toBe("blocked");
+    expect(assembleQaReport(PASSED_VERDICT, null).outcome).toBe("blocked");
+    expect(
+      assembleQaReport(
+        {
+          outcome: "failed",
+          summary: "It failed.",
+          blockingReason: null,
+        },
+        passedCheck,
+      ).outcome,
+    ).toBe("blocked");
+  });
+
+  it("rejects invalid journal ordering and unsafe evidence paths", () => {
+    expect(() =>
+      assembleQaReport(
+        PASSED_VERDICT,
+        journal({
+          event: "check_completed",
+          checkId: "missing",
+          recordedAt: "2026-04-20T10:01:00.000Z",
+          status: "passed",
+          observed: "It worked.",
+          evidence: [],
+        }),
+      ),
+    ).toThrow("completed before it started");
+
+    expect(() =>
+      parseQaReport(
+        JSON.stringify({
+          ...PASSED_VERDICT,
+          checks: [
+            {
+              checkId: "unsafe",
+              name: "Unsafe evidence",
+              status: "passed",
+              expected: "Evidence stays local.",
+              observed: "Evidence escaped.",
+              evidence: ["../secret"],
+              startedAt: "2026-04-20T10:00:00.000Z",
+              completedAt: "2026-04-20T10:01:00.000Z",
+            },
+          ],
+        }),
+      ),
+    ).toThrow("Evidence paths must stay within");
+  });
+
+  it("parses only complete final verdicts", () => {
+    expect(parseQaFinalVerdict(JSON.stringify(PASSED_VERDICT))).toEqual(PASSED_VERDICT);
+    expect(parseQaFinalVerdict('{"outcome":"passed"}')).toBeNull();
+    expect(parseQaFinalVerdict("not JSON")).toBeNull();
+    expect(parseQaFinalVerdict(null)).toBeNull();
+  });
+});
+
+function journal(...events: readonly object[]): string {
+  return events.map((event) => JSON.stringify(event)).join("\n");
+}

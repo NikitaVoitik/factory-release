@@ -1,14 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launcher.ts";
 import type { QaWorkspaceResolver } from "./product-workspace-resolver.ts";
-import { CodexQaAgent, createQaPrompt, parseQaOutcome } from "./codex-qa-agent.ts";
+import { CodexQaAgent, createQaPrompt } from "./codex-qa-agent.ts";
 import type { OutputCommandRunner } from "./command-runner.ts";
 import type { RunningRuntime, RuntimeSupervisor } from "./runtime-supervisor.ts";
 
 describe("CodexQaAgent", () => {
   it("checks out the PR branch and invokes Codex with QA MCP overrides", async () => {
     const workspaceResolver = new RecordingWorkspaceResolver();
-    const commandRunner = new RecordingOutputCommandRunner('{"outcome":"passed"}');
+    const commandRunner = new RecordingOutputCommandRunner(passedVerdict());
     const runtimeSupervisor = new StaticRuntimeSupervisor();
 
     const agent = new CodexQaAgent(
@@ -21,9 +21,14 @@ describe("CodexQaAgent", () => {
         disabled: ["context7"],
       },
       commandRunner,
+      async () => PASSED_JOURNAL,
     );
 
-    await expect(agent.run(qaInput())).resolves.toBe("passed");
+    await expect(agent.run(qaInput())).resolves.toMatchObject({
+      outcome: "passed",
+      summary: "The board loaded.",
+      checks: [{ checkId: "open-board", status: "passed" }],
+    });
     expect(workspaceResolver.requests).toEqual([qaInput()]);
     expect(commandRunner.calls).toEqual([
       {
@@ -58,7 +63,7 @@ describe("CodexQaAgent", () => {
   it("allows a local run without PR context to use base workspaces", async () => {
     const input = qaInput();
     const workspaceResolver = new RecordingWorkspaceResolver();
-    const commandRunner = new RecordingOutputCommandRunner('{"outcome":"passed"}');
+    const commandRunner = new RecordingOutputCommandRunner(passedVerdict());
     const runtimeSupervisor = new StaticRuntimeSupervisor();
 
     const agent = new CodexQaAgent(
@@ -68,6 +73,7 @@ describe("CodexQaAgent", () => {
       undefined,
       undefined,
       commandRunner,
+      async () => PASSED_JOURNAL,
     );
 
     await expect(
@@ -82,7 +88,7 @@ describe("CodexQaAgent", () => {
           },
         },
       }),
-    ).resolves.toBe("passed");
+    ).resolves.toMatchObject({ outcome: "passed" });
     expect(workspaceResolver.requests).toHaveLength(1);
     expect(commandRunner.calls).toHaveLength(1);
     expect(runtimeSupervisor.selections).toEqual([{ client: "local", backend: "staging" }]);
@@ -91,7 +97,7 @@ describe("CodexQaAgent", () => {
   it("allows an all-staging run without PR context", async () => {
     const input = qaInput();
     const workspaceResolver = new RecordingWorkspaceResolver();
-    const commandRunner = new RecordingOutputCommandRunner('{"outcome":"passed"}');
+    const commandRunner = new RecordingOutputCommandRunner(passedVerdict());
     const runtimeSupervisor = new StaticRuntimeSupervisor();
 
     const agent = new CodexQaAgent(
@@ -101,6 +107,7 @@ describe("CodexQaAgent", () => {
       undefined,
       undefined,
       commandRunner,
+      async () => PASSED_JOURNAL,
     );
 
     await expect(
@@ -116,20 +123,9 @@ describe("CodexQaAgent", () => {
           },
         },
       }),
-    ).resolves.toBe("passed");
+    ).resolves.toMatchObject({ outcome: "passed" });
     expect(workspaceResolver.requests).toHaveLength(1);
     expect(commandRunner.calls).toHaveLength(1);
-  });
-
-  it.each([
-    { output: '{"outcome":"passed"}', expected: "passed" },
-    { output: '{"outcome":"failed"}', expected: "failed" },
-    { output: '{"outcome":"blocked"}', expected: "blocked" },
-    { output: '{"outcome":"unknown"}', expected: "blocked" },
-    { output: "not-json", expected: "blocked" },
-    { output: null, expected: "blocked" },
-  ] as const)("maps $output to $expected", ({ output, expected }) => {
-    expect(parseQaOutcome(output)).toBe(expected);
   });
 
   it("builds a bounded QA prompt from the task and PR snapshot", () => {
@@ -165,6 +161,10 @@ describe("CodexQaAgent", () => {
     );
     expect(prompt).not.toContain("Run the relevant existing tests");
     expect(prompt).toContain("FACTORY_QA_ARTIFACT_DIR");
+    expect(prompt).toContain("qa-checks.jsonl");
+    expect(prompt).toContain('"event":"check_started"');
+    expect(prompt).toContain('"event":"check_completed"');
+    expect(prompt).toContain("Do not rewrite or delete earlier journal lines");
     expect(prompt).not.toContain("Parser URL:");
     expect(prompt).toContain("Pull request: https://github.com/product/client/pull/42");
     expect(prompt).toContain("Branch: factory/task-1");
@@ -174,7 +174,9 @@ describe("CodexQaAgent", () => {
     expect(prompt).toContain("reading the diff alone cannot justify QA Passed");
     expect(prompt).toContain("origin/<branch> remote reference");
     expect(prompt).toContain("Do not update Notion, merge, commit, push");
-    expect(prompt).toContain('{"outcome":"passed"}');
+    expect(prompt).toContain(
+      '{"outcome":"passed","summary":"Concise result summary.","blockingReason":null}',
+    );
   });
 
   it("uses direct API testing for backend QA without browser instructions", () => {
@@ -200,6 +202,32 @@ describe("CodexQaAgent", () => {
     expect(prompt).not.toContain("Use Playwright to exercise the web application");
   });
 });
+
+const PASSED_JOURNAL = [
+  JSON.stringify({
+    event: "check_started",
+    checkId: "open-board",
+    recordedAt: "2026-04-20T10:00:00.000Z",
+    name: "Open board",
+    expected: "The board loads.",
+  }),
+  JSON.stringify({
+    event: "check_completed",
+    checkId: "open-board",
+    recordedAt: "2026-04-20T10:01:00.000Z",
+    status: "passed",
+    observed: "The board loaded.",
+    evidence: ["screenshots/board.png"],
+  }),
+].join("\n");
+
+function passedVerdict(): string {
+  return JSON.stringify({
+    outcome: "passed",
+    summary: "The board loaded.",
+    blockingReason: null,
+  });
+}
 
 class RecordingWorkspaceResolver implements QaWorkspaceResolver {
   readonly requests: QaWorkerProcessInput[] = [];

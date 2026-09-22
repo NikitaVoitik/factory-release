@@ -11,6 +11,7 @@ import {
 import type { NotionTaskStatus, NotionTaskStatusSink } from "../notion/notion-task-source.ts";
 import { openFactoryDatabase } from "../persistence/database.ts";
 import { TaskStore } from "../persistence/task-store.ts";
+import type { QaReport } from "../worker/qa-report.ts";
 import { CoordinatorRunner } from "./coordinator-runner.ts";
 
 describe("CoordinatorRunner", () => {
@@ -75,7 +76,7 @@ describe("CoordinatorRunner", () => {
       await runner.runOnce();
       expect(qa.requests.map((request) => request.attemptId)).toEqual(["qa-attempt-1"]);
 
-      expect(store.finishQaAttempt("task-1", "qa-attempt-1", { outcome: "failed" }).accepted).toBe(
+      expect(store.finishQaAttempt("task-1", "qa-attempt-1", qaReport("failed")).accepted).toBe(
         true,
       );
       await runner.runOnce();
@@ -97,7 +98,7 @@ describe("CoordinatorRunner", () => {
         "qa-attempt-2",
       ]);
 
-      expect(store.finishQaAttempt("task-1", "qa-attempt-2", { outcome: "passed" }).accepted).toBe(
+      expect(store.finishQaAttempt("task-1", "qa-attempt-2", qaReport("passed")).accepted).toBe(
         true,
       );
       await runner.runOnce();
@@ -178,7 +179,7 @@ describe("CoordinatorRunner", () => {
       });
 
       await runner.runOnce();
-      store.finishQaAttempt("task-1", "qa-attempt-1", { outcome: "failed" });
+      store.finishQaAttempt("task-1", "qa-attempt-1", qaReport("failed"));
 
       await runner.runOnce();
       expect(store.getPendingNotionStatusUpdates()).toHaveLength(1);
@@ -227,5 +228,25 @@ function createIdSequence(ids: readonly string[]): () => string {
     index += 1;
 
     return id;
+  };
+}
+
+function qaReport(outcome: "passed" | "failed"): QaReport {
+  return {
+    outcome,
+    summary: `QA ${outcome}.`,
+    blockingReason: null,
+    checks: [
+      {
+        checkId: "task-check",
+        name: "Task check",
+        status: outcome,
+        expected: "The task works.",
+        observed: `The task ${outcome}.`,
+        evidence: [],
+        startedAt: "2026-04-20T10:00:00.000Z",
+        completedAt: "2026-04-20T10:01:00.000Z",
+      },
+    ],
   };
 }

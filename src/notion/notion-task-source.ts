@@ -1,4 +1,8 @@
 import * as v from "valibot";
+import {
+  GhPullRequestBranchSource,
+  type PullRequestBranchSource,
+} from "../github/pull-request-branch-source.ts";
 import { TASK_INPUT_SCHEMA, type TaskInput } from "../tasks/task-input.ts";
 
 const NOTION_VERSION = "2025-09-03";
@@ -8,12 +12,16 @@ const RICH_TEXT_SCHEMA = v.object({
 });
 
 const PAGE_PROPERTY_SCHEMA = v.object({
+  id: v.optional(v.string()),
   type: v.string(),
   title: v.optional(v.array(RICH_TEXT_SCHEMA)),
   rich_text: v.optional(v.array(RICH_TEXT_SCHEMA)),
   select: v.optional(v.nullable(v.object({ name: v.string() }))),
   multi_select: v.optional(v.array(v.object({ name: v.string() }))),
   relation: v.optional(v.array(v.object({ id: v.string() }))),
+  date: v.optional(v.nullable(v.object({ start: v.string() }))),
+  url: v.optional(v.nullable(v.string())),
+  has_more: v.optional(v.boolean()),
 });
 
 const PAGE_SCHEMA = v.object({
@@ -46,6 +54,17 @@ const BLOCK_PAGE_SCHEMA = v.object({
   next_cursor: v.nullable(v.string()),
 });
 
+const RELATION_PROPERTY_PAGE_SCHEMA = v.object({
+  results: v.array(
+    v.object({
+      type: v.literal("relation"),
+      relation: v.object({ id: v.string() }),
+    }),
+  ),
+  has_more: v.boolean(),
+  next_cursor: v.nullable(v.string()),
+});
+
 type NotionPage = v.InferOutput<typeof PAGE_SCHEMA>;
 
 type NotionBlock = v.InferOutput<typeof BLOCK_SCHEMA>;
@@ -65,10 +84,16 @@ export interface NotionTaskStatusSink {
 export class NotionApiTaskSource implements NotionTaskSource {
   private readonly token: string;
   private readonly fetch: typeof fetch;
+  private readonly pullRequestBranchSource: PullRequestBranchSource;
 
-  constructor(token: string, fetchImplementation: typeof fetch = fetch) {
+  constructor(
+    token: string,
+    fetchImplementation: typeof fetch = fetch,
+    pullRequestBranchSource: PullRequestBranchSource = new GhPullRequestBranchSource(),
+  ) {
     this.token = token;
     this.fetch = fetchImplementation;
+    this.pullRequestBranchSource = pullRequestBranchSource;
   }
 
   async fetchTask(pageUrl: string): Promise<TaskInput> {
@@ -79,17 +104,11 @@ export class NotionApiTaskSource implements NotionTaskSource {
       await this.request(`/v1/pages/${pageId}`),
     );
 
-    const relatedPullRequests = relation(page, "GitHub Pull Requests");
-
-    if (relatedPullRequests.length > 0) {
-      throw new Error(
-        "Notion tasks with connected pull requests are not supported until their schema is mapped",
-      );
-    }
+    const pullRequest = await this.latestPullRequest(page);
 
     const description = await this.readPageMarkdown(page.id);
 
-    return v.parse(TASK_INPUT_SCHEMA, {
+    const input = {
       source: "notion",
       sourceId: page.id,
       title: title(page, "Task"),
@@ -98,6 +117,16 @@ export class NotionApiTaskSource implements NotionTaskSource {
       complexity: selected(page, "Complexity"),
       side: optionalSelected(page, "Side"),
       taskTypes: multiSelected(page, "Type of task "),
+    };
+
+    if (!pullRequest) {
+      return v.parse(TASK_INPUT_SCHEMA, input);
+    }
+
+    return v.parse(TASK_INPUT_SCHEMA, {
+      ...input,
+      pullRequestBranch: pullRequest.branch,
+      pullRequestUrl: pullRequest.url,
     });
   }
 
@@ -116,24 +145,122 @@ export class NotionApiTaskSource implements NotionTaskSource {
   }
 
   private async readPageMarkdown(pageId: string): Promise<string> {
-    const blocks = await this.readChildren(pageId);
-
-    const rendered = await Promise.all(
-      blocks.map(async (block) => {
-        const ownText = renderBlock(block);
-        const children = block.has_children ? await this.readPageMarkdown(block.id) : "";
-
-        return [ownText, children].filter(Boolean).join("\n");
-      }),
-    );
-
-    const markdown = rendered.filter(Boolean).join("\n\n").trim();
+    const markdown = await this.renderPageMarkdown(pageId);
 
     if (!markdown) {
       throw new Error("Notion task description is empty");
     }
 
     return markdown;
+  }
+
+  private async renderPageMarkdown(pageId: string): Promise<string> {
+    const blocks = await this.readChildren(pageId);
+
+    const rendered = await Promise.all(
+      blocks.map(async (block) => {
+        const ownText = renderBlock(block);
+        const children = block.has_children ? await this.renderPageMarkdown(block.id) : "";
+
+        return [ownText, children].filter(Boolean).join("\n");
+      }),
+    );
+
+    return rendered.filter(Boolean).join("\n\n").trim();
+  }
+
+  private async latestPullRequest(
+    taskPage: NotionPage,
+  ): Promise<{ readonly branch: string; readonly url: string } | undefined> {
+    const pageIds = await this.relatedPageIds(taskPage, "GitHub Pull Requests");
+
+    if (pageIds.length === 0) {
+      return undefined;
+    }
+
+    const pages = await Promise.all(
+      pageIds.map(async (pageId) =>
+        v.parse(
+          v.pipe(v.string(), v.parseJson(), PAGE_SCHEMA),
+          await this.request(`/v1/pages/${encodeURIComponent(pageId)}`),
+        ),
+      ),
+    );
+
+    let latest:
+      | {
+          readonly page: NotionPage;
+          readonly createdAt: number;
+        }
+      | undefined;
+
+    for (const page of pages) {
+      const createdAt = dateTimestamp(page, "Created At");
+
+      if (
+        !latest ||
+        createdAt > latest.createdAt ||
+        (createdAt === latest.createdAt && page.id > latest.page.id)
+      ) {
+        latest = { page, createdAt };
+      }
+    }
+
+    if (!latest) {
+      return undefined;
+    }
+
+    const url = requiredUrl(latest.page, "_external_object_url");
+    const branch = await this.pullRequestBranchSource.branchFor(url);
+
+    return { branch, url };
+  }
+
+  private async relatedPageIds(page: NotionPage, name: string): Promise<readonly string[]> {
+    const value = property(page, name);
+
+    if (value.type !== "relation" || !value.relation) {
+      throw new Error(`Notion ${name} property must be a relation`);
+    }
+
+    const ids = value.relation.map((item) => item.id);
+
+    if (!value.has_more) {
+      return ids;
+    }
+
+    if (!value.id) {
+      throw new Error(`Notion ${name} relation is paginated without a property ID`);
+    }
+
+    return [...ids, ...(await this.readRelatedPageIds(page.id, value.id))];
+  }
+
+  private async readRelatedPageIds(
+    pageId: string,
+    propertyId: string,
+    cursor: string | null = null,
+  ): Promise<readonly string[]> {
+    const query = cursor ? `?start_cursor=${encodeURIComponent(cursor)}` : "";
+
+    const page = v.parse(
+      v.pipe(v.string(), v.parseJson(), RELATION_PROPERTY_PAGE_SCHEMA),
+      await this.request(
+        `/v1/pages/${encodeURIComponent(pageId)}/properties/${encodeURIComponent(propertyId)}${query}`,
+      ),
+    );
+
+    const ids = page.results.map((item) => item.relation.id);
+
+    if (!page.has_more) {
+      return ids;
+    }
+
+    if (!page.next_cursor) {
+      throw new Error("Notion returned a paginated relation response without a cursor");
+    }
+
+    return [...ids, ...(await this.readRelatedPageIds(pageId, propertyId, page.next_cursor))];
   }
 
   private async readChildren(
@@ -248,14 +375,30 @@ function multiSelected(page: NotionPage, name: string): readonly string[] {
   return value.multi_select.map((option) => option.name);
 }
 
-function relation(page: NotionPage, name: string): readonly { readonly id: string }[] {
+function dateTimestamp(page: NotionPage, name: string): number {
   const value = property(page, name);
 
-  if (value.type !== "relation" || !value.relation) {
-    throw new Error(`Notion ${name} property must be a relation`);
+  if (value.type !== "date" || !value.date) {
+    throw new Error(`Notion ${name} property must be a date`);
   }
 
-  return value.relation;
+  const timestamp = Date.parse(value.date.start);
+
+  if (!Number.isFinite(timestamp)) {
+    throw new Error(`Notion ${name} property must contain a valid date`);
+  }
+
+  return timestamp;
+}
+
+function requiredUrl(page: NotionPage, name: string): string {
+  const value = property(page, name);
+
+  if (value.type !== "url" || !value.url) {
+    throw new Error(`Notion ${name} property must be a URL`);
+  }
+
+  return v.parse(v.pipe(v.string(), v.url()), value.url);
 }
 
 function requiredText(richText: readonly { readonly plain_text: string }[], name: string): string {

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { PullRequestBranchSource } from "../github/pull-request-branch-source.ts";
 import { NotionApiTaskSource, notionPageId } from "./notion-task-source.ts";
 
 const PAGE_ID = "12345678-1234-1234-1234-123456789abc";
@@ -104,14 +105,127 @@ describe("NotionApiTaskSource", () => {
     });
   });
 
-  it("rejects a task with a connected pull request until its schema is mapped", async () => {
-    const source = new NotionApiTaskSource("secret-token", async () =>
-      jsonResponse(taskPage([{ id: "pull-request-page" }])),
+  it("continues from the latest linked pull request branch without inspecting its state", async () => {
+    const branchSource = new RecordingPullRequestBranchSource("fix/latest");
+
+    const source = new NotionApiTaskSource(
+      "secret-token",
+      async (input) => {
+        const url = new Request(input).url;
+
+        if (url.endsWith(`/v1/pages/${PAGE_ID}`)) {
+          return jsonResponse(
+            taskPage([{ id: "newer-pull-request" }, { id: "older-pull-request" }]),
+          );
+        }
+
+        if (url.endsWith("/v1/pages/newer-pull-request")) {
+          return jsonResponse(
+            pullRequestPage(
+              "newer-pull-request",
+              "2026-02-03T04:05:06.000Z",
+              "https://github.com/example-org/client/pull/42",
+            ),
+          );
+        }
+
+        if (url.endsWith("/v1/pages/older-pull-request")) {
+          return jsonResponse(
+            pullRequestPage(
+              "older-pull-request",
+              "2026-01-02T03:04:05.000Z",
+              "https://github.com/example-org/client/pull/41",
+            ),
+          );
+        }
+
+        return jsonResponse({
+          results: [block("paragraph", "paragraph", "Description")],
+          has_more: false,
+          next_cursor: null,
+        });
+      },
+      branchSource,
     );
 
-    await expect(source.fetchTask(PAGE_URL)).rejects.toThrow(
-      "Notion tasks with connected pull requests are not supported",
+    await expect(source.fetchTask(PAGE_URL)).resolves.toMatchObject({
+      pullRequestBranch: "fix/latest",
+      pullRequestUrl: "https://github.com/example-org/client/pull/42",
+    });
+    expect(branchSource.urls).toEqual(["https://github.com/example-org/client/pull/42"]);
+  });
+
+  it("loads every page of a paginated pull request relation", async () => {
+    const branchSource = new RecordingPullRequestBranchSource("fix/paginated");
+
+    const source = new NotionApiTaskSource(
+      "secret-token",
+      async (input) => {
+        const url = new Request(input).url;
+
+        if (url.endsWith(`/v1/pages/${PAGE_ID}`)) {
+          return jsonResponse(
+            taskPageWithProperty("GitHub Pull Requests", {
+              id: "pull requests",
+              type: "relation",
+              relation: [{ id: "oldest-pull-request" }],
+              has_more: true,
+            }),
+          );
+        }
+
+        if (url.endsWith(`/v1/pages/${PAGE_ID}/properties/pull%20requests`)) {
+          return jsonResponse({
+            results: [{ type: "relation", relation: { id: "middle-pull-request" } }],
+            has_more: true,
+            next_cursor: "next page",
+          });
+        }
+
+        if (
+          url.endsWith(`/v1/pages/${PAGE_ID}/properties/pull%20requests?start_cursor=next%20page`)
+        ) {
+          return jsonResponse({
+            results: [{ type: "relation", relation: { id: "latest-pull-request" } }],
+            has_more: false,
+            next_cursor: null,
+          });
+        }
+
+        if (url.includes("/v1/pages/") && !url.includes("/properties/")) {
+          const id = url.split("/").at(-1) ?? "";
+
+          const dates = new Map([
+            ["oldest-pull-request", "2026-01-01T00:00:00.000Z"],
+            ["middle-pull-request", "2026-02-01T00:00:00.000Z"],
+            ["latest-pull-request", "2026-03-01T00:00:00.000Z"],
+          ]);
+
+          return jsonResponse(
+            pullRequestPage(
+              id,
+              dates.get(id) ?? "",
+              `https://github.com/example-org/client/pull/${id}`,
+            ),
+          );
+        }
+
+        return jsonResponse({
+          results: [block("paragraph", "paragraph", "Description")],
+          has_more: false,
+          next_cursor: null,
+        });
+      },
+      branchSource,
     );
+
+    await expect(source.fetchTask(PAGE_URL)).resolves.toMatchObject({
+      pullRequestBranch: "fix/paginated",
+      pullRequestUrl: "https://github.com/example-org/client/pull/latest-pull-request",
+    });
+    expect(branchSource.urls).toEqual([
+      "https://github.com/example-org/client/pull/latest-pull-request",
+    ]);
   });
 
   it("rejects an empty task description", async () => {
@@ -124,6 +238,34 @@ describe("NotionApiTaskSource", () => {
     });
 
     await expect(source.fetchTask(PAGE_URL)).rejects.toThrow("Notion task description is empty");
+  });
+
+  it("ignores empty nested content when the task has a description", async () => {
+    const source = new NotionApiTaskSource("secret-token", async (input) => {
+      const url = new Request(input).url;
+
+      if (url.includes("/v1/pages/")) {
+        return jsonResponse(taskPage([]));
+      }
+
+      if (url.endsWith(`/v1/blocks/${PAGE_ID}/children`)) {
+        return jsonResponse({
+          results: [block("paragraph", "paragraph", "Description", true)],
+          has_more: false,
+          next_cursor: null,
+        });
+      }
+
+      return jsonResponse({
+        results: [block("unsupported-child", "divider", "")],
+        has_more: false,
+        next_cursor: null,
+      });
+    });
+
+    await expect(source.fetchTask(PAGE_URL)).resolves.toMatchObject({
+      description: "Description",
+    });
   });
 
   it("rejects pagination without a continuation cursor", async () => {
@@ -231,6 +373,22 @@ function taskPage(pullRequests: readonly { readonly id: string }[]) {
   };
 }
 
+function pullRequestPage(id: string, createdAt: string, url: string) {
+  return {
+    id,
+    properties: {
+      "Created At": {
+        type: "date",
+        date: { start: createdAt },
+      },
+      _external_object_url: {
+        type: "url",
+        url,
+      },
+    },
+  };
+}
+
 function taskPageWithProperty(name: string, replacement: JsonFixture): JsonFixture {
   const page = taskPage([]);
 
@@ -293,4 +451,20 @@ type JsonFixture =
 
 function jsonResponse(body: JsonFixture): Response {
   return Response.json(body);
+}
+
+class RecordingPullRequestBranchSource implements PullRequestBranchSource {
+  readonly urls: string[] = [];
+
+  private readonly branch: string;
+
+  constructor(branch: string) {
+    this.branch = branch;
+  }
+
+  async branchFor(pullRequestUrl: string): Promise<string> {
+    this.urls.push(pullRequestUrl);
+
+    return this.branch;
+  }
 }

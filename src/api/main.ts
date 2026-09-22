@@ -46,7 +46,7 @@ const coordinatorUrl = process.env.FACTORY_COORDINATOR_URL ?? `http://127.0.0.1:
 
 const softwareAgentExecutable = process.env.FACTORY_SOFTWARE_AGENT_EXECUTABLE;
 
-const softwareRepositoryPath = process.env.FACTORY_SOFTWARE_REPOSITORY_PATH;
+const softwareWorkspaceRoot = process.env.FACTORY_SOFTWARE_WORKSPACE_ROOT;
 
 const qaAgentExecutable = process.env.FACTORY_QA_AGENT_EXECUTABLE;
 
@@ -62,10 +62,10 @@ const notionAccessToken = process.env.NOTION_ACCESS_TOKEN;
 const notion = notionAccessToken ? new NotionApiTaskSource(notionAccessToken) : undefined;
 
 const dispatcher =
-  softwareRepositoryPath || softwareAgentExecutable || qaWorkspaceRoot || qaAgentExecutable
+  softwareWorkspaceRoot || softwareAgentExecutable || qaWorkspaceRoot || qaAgentExecutable
     ? new LocalDispatcher(
         store,
-        softwareRepositoryPath || softwareAgentExecutable
+        softwareWorkspaceRoot || softwareAgentExecutable
           ? new LocalSoftwareProcessLauncher(
               process.execPath,
               [fileURLToPath(new URL("../worker/software-worker-main.ts", import.meta.url))],

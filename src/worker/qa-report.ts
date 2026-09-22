@@ -1,0 +1,254 @@
+import { isAbsolute as isPosixAbsolute } from "node:path/posix";
+import { isAbsolute as isWindowsAbsolute } from "node:path/win32";
+import * as v from "valibot";
+
+export const QA_CHECK_JOURNAL_FILENAME = "qa-checks.jsonl";
+
+const REQUIRED_TEXT = v.pipe(v.string(), v.regex(/\S/u, "Must contain non-whitespace text"));
+
+const ISO_TIMESTAMP = v.pipe(
+  REQUIRED_TEXT,
+  v.check((value) => Number.isFinite(Date.parse(value)), "Must be a valid timestamp"),
+);
+
+const EVIDENCE_PATH = v.pipe(
+  REQUIRED_TEXT,
+  v.check(
+    (value) =>
+      !isPosixAbsolute(value) && !isWindowsAbsolute(value) && !value.split(/[\\/]/u).includes(".."),
+    "Evidence paths must stay within the attempt artifact directory",
+  ),
+);
+
+const CHECK_STARTED_SCHEMA = v.strictObject({
+  event: v.literal("check_started"),
+  checkId: REQUIRED_TEXT,
+  recordedAt: ISO_TIMESTAMP,
+  name: REQUIRED_TEXT,
+  expected: REQUIRED_TEXT,
+});
+
+const CHECK_COMPLETED_SCHEMA = v.strictObject({
+  event: v.literal("check_completed"),
+  checkId: REQUIRED_TEXT,
+  recordedAt: ISO_TIMESTAMP,
+  status: v.picklist(["passed", "failed", "blocked"]),
+  observed: REQUIRED_TEXT,
+  evidence: v.array(EVIDENCE_PATH),
+});
+
+const QA_CHECK_EVENT_SCHEMA = v.variant("event", [CHECK_STARTED_SCHEMA, CHECK_COMPLETED_SCHEMA]);
+
+export const QA_FINAL_VERDICT_SCHEMA = v.strictObject({
+  outcome: v.picklist(["passed", "failed", "blocked"]),
+  summary: REQUIRED_TEXT,
+  blockingReason: v.nullable(REQUIRED_TEXT),
+});
+
+export const QA_CHECK_SCHEMA = v.strictObject({
+  checkId: REQUIRED_TEXT,
+  name: REQUIRED_TEXT,
+  status: v.picklist(["passed", "failed", "blocked"]),
+  expected: REQUIRED_TEXT,
+  observed: REQUIRED_TEXT,
+  evidence: v.array(EVIDENCE_PATH),
+  startedAt: ISO_TIMESTAMP,
+  completedAt: v.nullable(ISO_TIMESTAMP),
+});
+
+export const QA_REPORT_SCHEMA = v.pipe(
+  v.strictObject({
+    outcome: v.picklist(["passed", "failed", "blocked"]),
+    summary: REQUIRED_TEXT,
+    blockingReason: v.nullable(REQUIRED_TEXT),
+    checks: v.array(QA_CHECK_SCHEMA),
+  }),
+  v.check(
+    (report) =>
+      report.outcome === "blocked"
+        ? report.blockingReason !== null
+        : report.blockingReason === null &&
+          report.checks.length > 0 &&
+          (report.outcome === "passed"
+            ? report.checks.every((check) => check.status === "passed")
+            : report.checks.some((check) => check.status === "failed")),
+    "QA report outcome must agree with its checks and blocking reason",
+  ),
+);
+
+export type QaFinalVerdict = v.InferOutput<typeof QA_FINAL_VERDICT_SCHEMA>;
+
+export type QaCheck = v.InferOutput<typeof QA_CHECK_SCHEMA>;
+
+export type QaReport = v.InferOutput<typeof QA_REPORT_SCHEMA>;
+
+type QaCheckEvent = v.InferOutput<typeof QA_CHECK_EVENT_SCHEMA>;
+
+export function parseQaFinalVerdict(output: string | null): QaFinalVerdict | null {
+  if (output === null) {
+    return null;
+  }
+
+  try {
+    const decoded = v.safeParse(QA_FINAL_VERDICT_SCHEMA, JSON.parse(output));
+
+    return decoded.success ? decoded.output : null;
+  } catch {
+    return null;
+  }
+}
+
+export function assembleQaReport(
+  verdict: QaFinalVerdict | null,
+  serializedJournal: string | null,
+): QaReport {
+  const checks = parseQaCheckJournal(serializedJournal);
+
+  if (!verdict) {
+    return blockedReport(
+      "QA agent did not return a valid final verdict.",
+      "The QA agent did not return a valid final verdict.",
+      checks,
+    );
+  }
+
+  if (checks.length === 0) {
+    return blockedReport(verdict.summary, "The QA agent did not report any checks.", checks);
+  }
+
+  if (checks.some((check) => check.completedAt === null)) {
+    return blockedReport(
+      verdict.summary,
+      "The QA agent did not complete every started check.",
+      checks,
+    );
+  }
+
+  if (verdict.outcome === "passed" && checks.some((check) => check.status !== "passed")) {
+    return blockedReport(
+      verdict.summary,
+      "The final verdict conflicts with the reported check results.",
+      checks,
+    );
+  }
+
+  if (verdict.outcome === "failed" && !checks.some((check) => check.status === "failed")) {
+    return blockedReport(verdict.summary, "The failed verdict has no failed check.", checks);
+  }
+
+  if (verdict.outcome === "blocked" && !verdict.blockingReason) {
+    return blockedReport(verdict.summary, "The blocked verdict has no blocking reason.", checks);
+  }
+
+  if (verdict.outcome !== "blocked" && verdict.blockingReason) {
+    return blockedReport(
+      verdict.summary,
+      "A non-blocked verdict included a blocking reason.",
+      checks,
+    );
+  }
+
+  return v.parse(QA_REPORT_SCHEMA, { ...verdict, checks });
+}
+
+export function parseQaReport(serialized: string): QaReport {
+  return v.parse(QA_REPORT_SCHEMA, JSON.parse(serialized));
+}
+
+export function createBlockedQaReport(reason: string): QaReport {
+  return blockedReport(reason, reason, []);
+}
+
+function parseQaCheckJournal(serializedJournal: string | null): readonly QaCheck[] {
+  if (!serializedJournal?.trim()) {
+    return [];
+  }
+
+  const events = serializedJournal
+    .split("\n")
+    .flatMap((line) => (line.trim() ? [v.parse(QA_CHECK_EVENT_SCHEMA, JSON.parse(line))] : []));
+
+  return checksFromEvents(events);
+}
+
+function checksFromEvents(events: readonly QaCheckEvent[]): readonly QaCheck[] {
+  const checks = new Map<
+    string,
+    {
+      readonly checkId: string;
+      readonly name: string;
+      readonly expected: string;
+      readonly startedAt: string;
+      completed?: Extract<QaCheckEvent, { readonly event: "check_completed" }>;
+    }
+  >();
+
+  for (const event of events) {
+    if (event.event === "check_started") {
+      if (checks.has(event.checkId)) {
+        throw new Error(`QA check ${event.checkId} was started more than once`);
+      }
+
+      checks.set(event.checkId, {
+        checkId: event.checkId,
+        name: event.name,
+        expected: event.expected,
+        startedAt: event.recordedAt,
+      });
+      continue;
+    }
+
+    const started = checks.get(event.checkId);
+
+    if (!started) {
+      throw new Error(`QA check ${event.checkId} completed before it started`);
+    }
+
+    if (started.completed) {
+      throw new Error(`QA check ${event.checkId} was completed more than once`);
+    }
+
+    if (Date.parse(event.recordedAt) < Date.parse(started.startedAt)) {
+      throw new Error(`QA check ${event.checkId} completed before its start time`);
+    }
+
+    started.completed = event;
+  }
+
+  return [...checks.values()].map((check) =>
+    check.completed
+      ? {
+          checkId: check.checkId,
+          name: check.name,
+          status: check.completed.status,
+          expected: check.expected,
+          observed: check.completed.observed,
+          evidence: check.completed.evidence,
+          startedAt: check.startedAt,
+          completedAt: check.completed.recordedAt,
+        }
+      : {
+          checkId: check.checkId,
+          name: check.name,
+          status: "blocked",
+          expected: check.expected,
+          observed: "The check started but did not complete.",
+          evidence: [],
+          startedAt: check.startedAt,
+          completedAt: null,
+        },
+  );
+}
+
+function blockedReport(
+  summary: string,
+  blockingReason: string,
+  checks: readonly QaCheck[],
+): QaReport {
+  return v.parse(QA_REPORT_SCHEMA, {
+    outcome: "blocked",
+    summary,
+    blockingReason,
+    checks,
+  });
+}

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { TaskInput } from "../tasks/task-input.ts";
 import type { Complexity } from "../task.ts";
+import type { QaReport } from "../worker/qa-report.ts";
 import { openFactoryDatabase, type FactoryDatabase } from "./database.ts";
 import { TaskStore } from "./task-store.ts";
 
@@ -127,7 +128,7 @@ describe("TaskStore", () => {
         startNext(store, 5, "qa-attempt-1");
 
         const repairQueued = expectStored(
-          store.finishQaAttempt(TASK_ID, "qa-attempt-1", { outcome: "failed" }),
+          store.finishQaAttempt(TASK_ID, "qa-attempt-1", qaReport("failed")),
         );
 
         expect(repairQueued).toMatchObject({
@@ -161,6 +162,12 @@ describe("TaskStore", () => {
           { id: "software-queue-1", status: "consumed" },
           { id: "software-queue-2", status: "queued" },
         ]);
+        expect(store.getLatestQaReport(TASK_ID)).toEqual({
+          attemptId: "qa-attempt-1",
+          taskId: TASK_ID,
+          report: qaReport("failed"),
+          createdAt: NOW,
+        });
         expect(store.getTaskHistory(TASK_ID)).toMatchObject([
           { eventType: "task.created", queueEntryId: null, attemptId: null },
           {
@@ -269,7 +276,10 @@ describe("TaskStore", () => {
         startNext(store, 5, "qa-attempt-1");
 
         const outcome = eventType === "qa.passed" ? "passed" : "blocked";
-        const finished = expectStored(store.finishQaAttempt(TASK_ID, "qa-attempt-1", { outcome }));
+
+        const finished = expectStored(
+          store.finishQaAttempt(TASK_ID, "qa-attempt-1", qaReport(outcome)),
+        );
 
         expect(finished).toMatchObject({
           version: 7,
@@ -440,6 +450,7 @@ describe("TaskStore", () => {
           { version: 4, filename: "004_pull_request_branch.sql" },
           { version: 5, filename: "005_pull_request_url.sql" },
           { version: 6, filename: "006_notion_status_outbox.sql" },
+          { version: 7, filename: "007_qa_reports.sql" },
         ]);
       } finally {
         reopened.$client.close();
@@ -613,6 +624,26 @@ function taskInput(complexity: Complexity): TaskInput {
     description: "Test task description",
     complexity,
     taskTypes: [],
+  };
+}
+
+function qaReport(outcome: "passed" | "failed" | "blocked"): QaReport {
+  return {
+    outcome,
+    summary: `QA ${outcome}.`,
+    blockingReason: outcome === "blocked" ? "QA was blocked." : null,
+    checks: [
+      {
+        checkId: "task-check",
+        name: "Task check",
+        status: outcome,
+        expected: "The task works.",
+        observed: `The task ${outcome}.`,
+        evidence: [],
+        startedAt: NOW,
+        completedAt: NOW,
+      },
+    ],
   };
 }
 

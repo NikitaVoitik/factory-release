@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { runCli } from "../cli/run-cli.ts";
 import {
   LocalDispatcher,
   type LaunchRequest,
@@ -97,7 +98,23 @@ describe("local software and QA flow", () => {
         FACTORY_QA_AGENT_ARGS: JSON.stringify([
           "-e",
           `process.stdin.resume(); process.stdin.on("end", () => console.log(${JSON.stringify(
-            JSON.stringify({ outcome: "passed" }),
+            JSON.stringify({
+              outcome: "passed",
+              summary: "The process boundary worked.",
+              blockingReason: null,
+              checks: [
+                {
+                  checkId: "process-boundary",
+                  name: "Process boundary",
+                  status: "passed",
+                  expected: "The QA subprocess reports its result.",
+                  observed: "The result reached the coordinator.",
+                  evidence: [],
+                  startedAt: "2026-04-20T10:00:00.000Z",
+                  completedAt: "2026-04-20T10:01:00.000Z",
+                },
+              ],
+            }),
           )}))`,
         ]),
       },
@@ -130,6 +147,30 @@ describe("local software and QA flow", () => {
           activeAttempt: null,
         },
       });
+
+      const reportResponse = await fetch(`${apiUrl}/tasks/task-1/qa-report`);
+
+      expect(reportResponse.status).toBe(200);
+      await expect(reportResponse.json()).resolves.toMatchObject({
+        attemptId: "qa-attempt-1",
+        taskId: "task-1",
+        report: {
+          outcome: "passed",
+          summary: "The process boundary worked.",
+          checks: [{ checkId: "process-boundary", status: "passed" }],
+        },
+      });
+
+      const cliOutput: string[] = [];
+
+      await runCli(["task", "qa-report", "task-1"], {
+        apiUrl,
+        fetch,
+        readFile: () => "",
+        write: (value) => cliOutput.push(value),
+      });
+      expect(cliOutput).toHaveLength(1);
+      expect(cliOutput[0]).toContain('"summary":"The process boundary worked."');
       expect(runnerErrors).toEqual([]);
     } finally {
       await new Promise<void>((resolve, reject) => {

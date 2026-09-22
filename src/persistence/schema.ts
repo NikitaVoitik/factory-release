@@ -3,6 +3,7 @@ import { check, index, integer, sqliteTable, text, uniqueIndex } from "drizzle-o
 import type { Complexity, TaskState, WorkType } from "../task.ts";
 import { TASK_COMPLEXITIES, TASK_SIDES, TASK_SOURCES, type TaskType } from "../tasks/task-input.ts";
 import type { AttemptStatus, QueueEntryStatus } from "./types.ts";
+import type { QaReport } from "../worker/qa-report.ts";
 
 const COMPLEXITIES = TASK_COMPLEXITIES satisfies readonly Complexity[];
 
@@ -134,6 +135,21 @@ export const notionStatusUpdates = sqliteTable(
       .on(table.id)
       .where(sql`${table.deliveredAt} IS NULL`),
   ],
+);
+
+export const qaReports = sqliteTable(
+  "qa_reports",
+  {
+    attemptId: text("attempt_id")
+      .primaryKey()
+      .references(() => attempts.id),
+    taskId: text("task_id")
+      .notNull()
+      .references(() => tasks.id),
+    report: text("report_json", { mode: "json" }).$type<QaReport>().notNull(),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [index("qa_reports_by_task").on(table.taskId, table.createdAt)],
 );
 
 export const transitions = sqliteTable(
