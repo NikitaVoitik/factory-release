@@ -125,13 +125,16 @@ export const pullRequests = sqliteTable(
       .notNull()
       .references(() => tasks.id),
     attemptId: text("attempt_id").references(() => attempts.id),
+    kind: text({ enum: ["reference", "publication"] }).notNull(),
     repository: text({ enum: SOFTWARE_REPOSITORIES }).$type<SoftwareRepositoryName>().notNull(),
     branch: text().notNull(),
     url: text().notNull(),
     createdAt: text("created_at").notNull(),
   },
   (table) => [
-    uniqueIndex("one_pull_request_per_task_repository").on(table.taskId, table.repository),
+    uniqueIndex("one_publication_per_task_repository")
+      .on(table.taskId, table.repository)
+      .where(sql`${table.kind} = 'publication'`),
     index("pull_requests_by_attempt").on(table.attemptId),
   ],
 );

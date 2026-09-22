@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import {
   initializeTask,
@@ -192,6 +192,7 @@ export class TaskStore {
             .values({
               taskId,
               attemptId: null,
+              kind: "reference",
               repository: pullRequest.repository,
               branch: pullRequest.branch,
               url: pullRequest.url,
@@ -478,10 +479,11 @@ export class TaskStore {
         repository: pullRequests.repository,
         branch: pullRequests.branch,
         url: pullRequests.url,
+        published: sql<boolean>`${pullRequests.kind} = 'publication'`,
       })
       .from(pullRequests)
       .where(eq(pullRequests.taskId, taskId))
-      .orderBy(asc(pullRequests.repository))
+      .orderBy(asc(pullRequests.repository), desc(pullRequests.kind))
       .all();
 
     return {
@@ -520,24 +522,44 @@ export class TaskStore {
     },
   ): void {
     const now = this.readClock();
+
+    const existing = this.database
+      .select({ id: pullRequests.id })
+      .from(pullRequests)
+      .where(
+        and(
+          eq(pullRequests.taskId, taskId),
+          eq(pullRequests.repository, publication.repository),
+          eq(pullRequests.kind, "publication"),
+        ),
+      )
+      .get();
+
+    if (existing) {
+      this.database
+        .update(pullRequests)
+        .set({
+          attemptId,
+          branch: publication.branch,
+          url: publication.url,
+          createdAt: now,
+        })
+        .where(eq(pullRequests.id, existing.id))
+        .run();
+
+      return;
+    }
+
     this.database
       .insert(pullRequests)
       .values({
         taskId,
         attemptId,
+        kind: "publication",
         repository: publication.repository,
         branch: publication.branch,
         url: publication.url,
         createdAt: now,
-      })
-      .onConflictDoUpdate({
-        target: [pullRequests.taskId, pullRequests.repository],
-        set: {
-          attemptId,
-          branch: publication.branch,
-          url: publication.url,
-          createdAt: now,
-        },
       })
       .run();
   }

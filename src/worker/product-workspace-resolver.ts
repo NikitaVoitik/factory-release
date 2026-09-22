@@ -40,7 +40,9 @@ export class ProductWorkspaceResolver implements QaWorkspaceResolver {
     const selected = new Set<ProductRepository>();
 
     const publishedBranches = new Map(
-      task.pullRequests.map((pullRequest) => [pullRequest.repository, pullRequest.branch]),
+      task.pullRequests
+        .filter((pullRequest) => pullRequest.published)
+        .map((pullRequest) => [pullRequest.repository, pullRequest.branch]),
     );
 
     if (input.runtimeSelection.client === "local") {

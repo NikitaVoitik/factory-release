@@ -34,7 +34,10 @@ export function initializeTask(
       complexity: input.complexity,
       side: input.side ?? null,
       taskTypes: input.taskTypes,
-      pullRequests: input.pullRequests ?? [],
+      pullRequests: (input.pullRequests ?? []).map((pullRequest) => ({
+        ...pullRequest,
+        published: false,
+      })),
       state: "received",
       version: 1,
       queueEntry: null,

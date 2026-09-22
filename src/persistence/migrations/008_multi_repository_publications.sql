@@ -2,21 +2,24 @@ CREATE TABLE pull_requests (
   id INTEGER PRIMARY KEY,
   task_id TEXT NOT NULL REFERENCES tasks(id),
   attempt_id TEXT REFERENCES attempts(id),
+  kind TEXT NOT NULL CHECK (kind IN ('reference', 'publication')),
   repository TEXT NOT NULL,
   branch TEXT NOT NULL,
   url TEXT NOT NULL,
   created_at TEXT NOT NULL
 ) STRICT;
 
-CREATE UNIQUE INDEX one_pull_request_per_task_repository
-ON pull_requests(task_id, repository);
+CREATE UNIQUE INDEX one_publication_per_task_repository
+ON pull_requests(task_id, repository)
+WHERE kind = 'publication';
 
 CREATE INDEX pull_requests_by_attempt
 ON pull_requests(attempt_id);
 
-INSERT INTO pull_requests (task_id, repository, branch, url, created_at)
+INSERT INTO pull_requests (task_id, kind, repository, branch, url, created_at)
 SELECT
   id,
+  'reference',
   substr(
     pull_request_url,
     length('https://github.com/example-org/') + 1,

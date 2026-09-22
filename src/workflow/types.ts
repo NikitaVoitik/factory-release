@@ -36,7 +36,7 @@ export interface Task {
   readonly complexity: Complexity;
   readonly side: TaskSide | null;
   readonly taskTypes: readonly TaskType[];
-  readonly pullRequests: readonly PullRequestReference[];
+  readonly pullRequests: readonly (PullRequestReference & { readonly published?: boolean })[];
   readonly state: TaskState;
   readonly version: number;
   readonly queueEntry: QueueEntry | null;
