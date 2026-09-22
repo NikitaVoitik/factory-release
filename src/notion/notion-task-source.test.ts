@@ -214,11 +214,17 @@ describe("NotionApiTaskSource", () => {
             ["latest-pull-request", "2026-03-01T00:00:00.000Z"],
           ]);
 
+          const numbers = new Map([
+            ["oldest-pull-request", "1"],
+            ["middle-pull-request", "2"],
+            ["latest-pull-request", "3"],
+          ]);
+
           return jsonResponse(
             pullRequestPage(
               id,
               dates.get(id) ?? "",
-              `https://github.com/example-org/client/pull/${id}`,
+              `https://github.com/example-org/client/pull/${numbers.get(id) ?? "0"}`,
             ),
           );
         }
@@ -237,24 +243,24 @@ describe("NotionApiTaskSource", () => {
         {
           repository: "client",
           branch: "fix/paginated",
-          url: "https://github.com/example-org/client/pull/oldest-pull-request",
+          url: "https://github.com/example-org/client/pull/1",
         },
         {
           repository: "client",
           branch: "fix/paginated",
-          url: "https://github.com/example-org/client/pull/middle-pull-request",
+          url: "https://github.com/example-org/client/pull/2",
         },
         {
           repository: "client",
           branch: "fix/paginated",
-          url: "https://github.com/example-org/client/pull/latest-pull-request",
+          url: "https://github.com/example-org/client/pull/3",
         },
       ],
     });
     expect(branchSource.urls).toEqual([
-      "https://github.com/example-org/client/pull/oldest-pull-request",
-      "https://github.com/example-org/client/pull/middle-pull-request",
-      "https://github.com/example-org/client/pull/latest-pull-request",
+      "https://github.com/example-org/client/pull/1",
+      "https://github.com/example-org/client/pull/2",
+      "https://github.com/example-org/client/pull/3",
     ]);
   });
 

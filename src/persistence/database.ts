@@ -27,7 +27,12 @@ export function openFactoryDatabase(path: string): FactoryDatabase {
   database.pragma("busy_timeout = 5000");
   database.pragma("journal_mode = WAL");
 
-  migrate(database);
+  try {
+    migrate(database);
+  } catch (error) {
+    database.close();
+    throw error;
+  }
 
   return drizzle(database, { schema });
 }

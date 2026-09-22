@@ -479,7 +479,7 @@ export class TaskStore {
         repository: pullRequests.repository,
         branch: pullRequests.branch,
         url: pullRequests.url,
-        published: sql<boolean>`${pullRequests.kind} = 'publication'`,
+        published: sql<boolean>`${pullRequests.kind} = 'publication'`.mapWith(Boolean),
       })
       .from(pullRequests)
       .where(eq(pullRequests.taskId, taskId))

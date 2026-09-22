@@ -210,7 +210,7 @@ export class NotionApiTaskSource implements NotionTaskSource {
         const url = requiredUrl(page, "_external_object_url");
 
         const match =
-          /^https:\/\/github\.com\/example-org\/(client|server|parser|social-data-package|admin_pannel|extension|signaling|lambdas|viral_scraper)\/pull\/[^/]+\/?$/u.exec(
+          /^https:\/\/github\.com\/example-org\/(client|server|parser|social-data-package|admin_pannel|extension|signaling|lambdas|viral_scraper)\/pull\/[1-9]\d*\/?$/u.exec(
             url,
           );
 

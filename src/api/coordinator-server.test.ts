@@ -462,6 +462,24 @@ describe("coordinator task API", () => {
           jsonRequest({ repository: "unknown", branch: "factory/task-1", url: "not a URL" }),
         );
 
+        const mismatchedProgress = await fetch(
+          `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/publications`,
+          jsonRequest({
+            repository: "client",
+            branch: "factory/task-1",
+            url: "https://github.com/example-org/server/pull/42",
+          }),
+        );
+
+        const wrongBranchProgress = await fetch(
+          `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/publications`,
+          jsonRequest({
+            repository: "client",
+            branch: "factory/another-task",
+            url: "https://github.com/example-org/client/pull/42",
+          }),
+        );
+
         const publicationProgress = await fetch(
           `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/publications`,
           jsonRequest({
@@ -481,6 +499,8 @@ describe("coordinator task API", () => {
         );
 
         expect(invalidProgress.status).toBe(400);
+        expect(mismatchedProgress.status).toBe(400);
+        expect(wrongBranchProgress.status).toBe(400);
         expect(publicationProgress.status).toBe(200);
         expect(wrongProgressAttempt.status).toBe(409);
 

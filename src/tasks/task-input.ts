@@ -1,5 +1,5 @@
 import * as v from "valibot";
-import { SOFTWARE_REPOSITORIES } from "./repositories.ts";
+import { SOFTWARE_REPOSITORIES, pullRequestUrlMatchesRepository } from "./repositories.ts";
 
 export const TASK_SOURCES = ["notion", "cli"] as const;
 
@@ -16,6 +16,18 @@ export const TASK_COMPLEXITIES = ["XS", "S", "S+", "M", "L", "XL"] as const;
 
 const REQUIRED_TEXT = v.pipe(v.string(), v.regex(/\S/u, "Must contain non-whitespace text"));
 
+export const PULL_REQUEST_REFERENCE_SCHEMA = v.pipe(
+  v.object({
+    repository: v.picklist(SOFTWARE_REPOSITORIES),
+    branch: REQUIRED_TEXT,
+    url: v.pipe(REQUIRED_TEXT, v.url()),
+  }),
+  v.check(
+    (pullRequest) => pullRequestUrlMatchesRepository(pullRequest.repository, pullRequest.url),
+    "Pull request URL must match its product repository",
+  ),
+);
+
 export const TASK_INPUT_SCHEMA = v.pipe(
   v.strictObject({
     source: v.optional(v.picklist(TASK_SOURCES), "cli"),
@@ -25,16 +37,7 @@ export const TASK_INPUT_SCHEMA = v.pipe(
     description: REQUIRED_TEXT,
     complexity: v.picklist(TASK_COMPLEXITIES),
     taskTypes: v.optional(v.array(v.picklist(TASK_TYPES)), []),
-    pullRequests: v.optional(
-      v.array(
-        v.object({
-          repository: v.picklist(SOFTWARE_REPOSITORIES),
-          branch: REQUIRED_TEXT,
-          url: v.pipe(REQUIRED_TEXT, v.url()),
-        }),
-      ),
-      [],
-    ),
+    pullRequests: v.optional(v.array(PULL_REQUEST_REFERENCE_SCHEMA), []),
   }),
   v.check(
     (input) => input.source !== "notion" || input.sourceId !== undefined,

@@ -467,6 +467,57 @@ describe("TaskStore", () => {
     });
   });
 
+  it("migrates a supported legacy pull request and removes legacy task columns", () => {
+    const directory = mkdtempSync(join(tmpdir(), "product-factory-pr-migration-test-"));
+    const databasePath = join(directory, "factory.sqlite");
+
+    createVersionSevenDatabase(
+      databasePath,
+      "factory/task-1",
+      "https://github.com/example-org/client/pull/42",
+    );
+
+    const migrated = openFactoryDatabase(databasePath);
+
+    try {
+      expect(new TaskStore(migrated).getTask(TASK_ID)?.pullRequests).toEqual([
+        {
+          repository: "client",
+          branch: "factory/task-1",
+          url: "https://github.com/example-org/client/pull/42",
+          published: false,
+        },
+      ]);
+      expect(
+        migrated.$client
+          .prepare<[], { name: string }>("PRAGMA table_info(tasks)")
+          .all()
+          .map((column) => column.name),
+      ).not.toEqual(expect.arrayContaining(["side", "pull_request_branch", "pull_request_url"]));
+    } finally {
+      migrated.$client.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["factory/task-1", "https://github.com/another-org/client/pull/42"],
+    ["factory/task-1", "https://example.com/not-a-pull-request"],
+    ["factory/task-1", null],
+    [null, "https://github.com/example-org/client/pull/42"],
+  ])("rejects unsupported or incomplete legacy pull request data", (branch, url) => {
+    const directory = mkdtempSync(join(tmpdir(), "product-factory-pr-migration-test-"));
+    const databasePath = join(directory, "factory.sqlite");
+
+    createVersionSevenDatabase(databasePath, branch, url);
+
+    try {
+      expect(() => openFactoryDatabase(databasePath)).toThrow(/constraint failed/u);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("migrates existing consumed queue entries without breaking their references", () => {
     const directory = mkdtempSync(join(tmpdir(), "product-factory-migration-test-"));
     const databasePath = join(directory, "factory.sqlite");
@@ -607,6 +658,64 @@ function withDatabase(run: (fixture: DatabaseFixture) => void): void {
     }
 
     rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+function createVersionSevenDatabase(
+  databasePath: string,
+  branch: string | null,
+  url: string | null,
+): void {
+  const database = new BetterSqlite3(databasePath);
+
+  const migrations = [
+    "001_initial.sql",
+    "002_queue_claims.sql",
+    "003_task_snapshots.sql",
+    "004_pull_request_branch.sql",
+    "005_pull_request_url.sql",
+    "006_notion_status_outbox.sql",
+    "007_qa_reports.sql",
+  ];
+
+  try {
+    database.pragma("foreign_keys = OFF");
+    database.exec(`
+      CREATE TABLE schema_migrations (
+        version INTEGER PRIMARY KEY,
+        filename TEXT NOT NULL UNIQUE,
+        applied_at TEXT NOT NULL
+      ) STRICT;
+    `);
+
+    for (const [index, filename] of migrations.entries()) {
+      database.exec(readFileSync(new URL(`./migrations/${filename}`, import.meta.url), "utf8"));
+      database
+        .prepare("INSERT INTO schema_migrations (version, filename, applied_at) VALUES (?, ?, ?)")
+        .run(index + 1, filename, NOW);
+    }
+
+    database
+      .prepare(
+        `INSERT INTO tasks (
+           id,
+           complexity,
+           state,
+           version,
+           created_at,
+           updated_at,
+           source,
+           title,
+           description,
+           task_types,
+           side,
+           pull_request_branch,
+           pull_request_url
+         ) VALUES (?, 'M', 'received', 1, ?, ?, 'cli', 'Task', 'Description', '[]', 'Front', ?, ?)`,
+      )
+      .run(TASK_ID, NOW, NOW, branch, url);
+  } finally {
+    database.close();
   }
 }
 

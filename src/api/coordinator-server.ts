@@ -6,8 +6,8 @@ import type { DispatchResult, LocalDispatcher } from "../dispatcher/local-dispat
 import type { NotionTaskSource } from "../notion/notion-task-source.ts";
 import type { CreateTaskResult, QaReportRecord, TaskStore } from "../persistence/task-store.ts";
 import type { Task } from "../task.ts";
-import { SOFTWARE_REPOSITORIES } from "../tasks/repositories.ts";
-import { TASK_INPUT_SCHEMA } from "../tasks/task-input.ts";
+import { PULL_REQUEST_REFERENCE_SCHEMA, TASK_INPUT_SCHEMA } from "../tasks/task-input.ts";
+import { taskBranch } from "../worker/git-repository.ts";
 import { parseQaReport } from "../worker/qa-report.ts";
 
 type CreateId = () => string;
@@ -76,7 +76,7 @@ async function handleRequest(
     if (request.method === "POST" && softwareResult) {
       const attemptResult =
         softwareResult.outcome === "prepped"
-          ? await decodeSoftwarePublication(request)
+          ? await decodeSoftwarePublication(request, softwareResult.taskId)
           : { success: true as const, output: { outcome: "failed" as const } };
 
       if (!attemptResult.success) {
@@ -107,7 +107,7 @@ async function handleRequest(
     const publicationResult = softwarePublicationFromPath(url.pathname);
 
     if (request.method === "POST" && publicationResult) {
-      const publication = await decodePublication(request);
+      const publication = await decodePublication(request, publicationResult.taskId);
 
       if (!publication) {
         sendJson(response, 400, { error: "invalid_software_publication" });
@@ -383,7 +383,7 @@ function decodeNotionImportBody(body: string) {
   );
 }
 
-async function decodeSoftwarePublication(request: IncomingMessage) {
+async function decodeSoftwarePublication(request: IncomingMessage, taskId: string) {
   if (!request.headers["content-type"]?.startsWith("application/json")) {
     return { success: false as const };
   }
@@ -393,11 +393,13 @@ async function decodeSoftwarePublication(request: IncomingMessage) {
       v.object({
         publications: v.pipe(
           v.array(
-            v.object({
-              repository: v.picklist(SOFTWARE_REPOSITORIES),
-              branch: v.pipe(v.string(), v.nonEmpty()),
-              url: v.pipe(v.string(), v.url()),
-            }),
+            v.pipe(
+              PULL_REQUEST_REFERENCE_SCHEMA,
+              v.check(
+                (publication) => publication.branch === taskBranch(taskId),
+                "Publication branch must match the task",
+              ),
+            ),
           ),
           v.nonEmpty(),
         ),
@@ -419,18 +421,20 @@ async function decodeSoftwarePublication(request: IncomingMessage) {
   }
 }
 
-async function decodePublication(request: IncomingMessage) {
+async function decodePublication(request: IncomingMessage, taskId: string) {
   if (!request.headers["content-type"]?.startsWith("application/json")) {
     return null;
   }
 
   try {
     const decoded = v.safeParse(
-      v.object({
-        repository: v.picklist(SOFTWARE_REPOSITORIES),
-        branch: v.pipe(v.string(), v.nonEmpty()),
-        url: v.pipe(v.string(), v.url()),
-      }),
+      v.pipe(
+        PULL_REQUEST_REFERENCE_SCHEMA,
+        v.check(
+          (publication) => publication.branch === taskBranch(taskId),
+          "Publication branch must match the task",
+        ),
+      ),
       JSON.parse(await text(request)),
     );
 
