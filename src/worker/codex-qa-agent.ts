@@ -136,6 +136,7 @@ export function createQaPrompt(input: QaWorkerProcessInput, runtime: ResolvedRun
           "- Do not use Playwright APIRequestContext, request.newContext, fetch, axios, curl, or direct API URLs as a substitute for UI interaction.",
           "- Authenticate and create or modify test data through visible UI controls. You may observe browser network requests for diagnostics, but must not issue them yourself.",
           "- For authenticated browser flows, use PRODUCT_STAGING_QA_EMAIL and PRODUCT_STAGING_QA_PASSWORD from the process environment. Never print, commit, or save their values in artifacts.",
+          "- Use the configured Playwright MCP tools for all browser interaction and evidence. Do not write or run ad hoc browser automation scripts.",
           "- In full QA mode, keep direct API checks separate from browser checks; never use them to set up or prove browser behavior.",
           "- Capture browser console errors and failed network requests relevant to the task.",
           "- Record video for every browser run, including successful runs.",
