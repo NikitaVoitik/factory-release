@@ -139,6 +139,7 @@ export function createQaPrompt(input: QaWorkerProcessInput, runtime: ResolvedRun
           "- Use the configured Playwright MCP tools for all browser interaction and evidence. Do not write or run ad hoc browser automation scripts.",
           "- In full QA mode, keep direct API checks separate from browser checks; never use them to set up or prove browser behavior.",
           "- Capture browser console errors and failed network requests relevant to the task.",
+          "- The configured Playwright MCP session recorder collects console, network, snapshot, screenshot, and video evidence automatically; do not recreate those collectors in scripts.",
           `- Save MCP screenshots, page snapshots, console logs, and network logs under ${input.artifactDirectory}.`,
           "- Do not claim video evidence unless the configured MCP surface actually provides a recording.",
           "- FACTORY_QA_ARTIFACT_DIR points to that same attempt-specific directory.",

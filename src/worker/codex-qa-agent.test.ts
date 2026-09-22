@@ -158,6 +158,9 @@ describe("CodexQaAgent", () => {
     );
     expect(prompt).toContain("Do not run tests, test commands, or add regression tests");
     expect(prompt).toContain(
+      "Playwright MCP session recorder collects console, network, snapshot, screenshot, and video evidence",
+    );
+    expect(prompt).toContain(
       "Save MCP screenshots, page snapshots, console logs, and network logs",
     );
     expect(prompt).not.toContain("Run the relevant existing tests");
