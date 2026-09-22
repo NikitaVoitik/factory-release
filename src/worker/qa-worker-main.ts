@@ -5,11 +5,7 @@ import { CodexQaAgent } from "./codex-qa-agent.ts";
 import { parseCodexMcpConfiguration, parseCodexReasoningEffort } from "./codex-mcp.ts";
 import { finalizeQaArtifacts } from "./qa-artifacts.ts";
 import { CommandQaAgent, readQaWorkerInput, runQaWorker } from "./qa-worker.ts";
-import {
-  createProductRuntimeConfiguration,
-  LocalRuntimeSupervisor,
-  parseRuntimeConfiguration,
-} from "./runtime-supervisor.ts";
+import { ProductRuntimePolicy, createProductRuntimeConfiguration } from "./runtime-supervisor.ts";
 
 const executable = process.env.FACTORY_QA_AGENT_EXECUTABLE;
 
@@ -23,16 +19,10 @@ const args: readonly string[] = process.env.FACTORY_QA_AGENT_ARGS
   ? v.parse(v.array(v.string()), JSON.parse(process.env.FACTORY_QA_AGENT_ARGS))
   : [];
 
-const runtimeConfiguration = process.env.FACTORY_QA_RUNTIME_CONFIG;
-
 const agent = workspaceRoot
   ? new CodexQaAgent(
       createProductWorkspaceResolver(workspaceRoot),
-      new LocalRuntimeSupervisor(
-        runtimeConfiguration
-          ? parseRuntimeConfiguration(runtimeConfiguration)
-          : createProductRuntimeConfiguration(workspaceRoot),
-      ),
+      new ProductRuntimePolicy(createProductRuntimeConfiguration()),
       process.env.FACTORY_QA_CODEX_EXECUTABLE ?? "codex",
       process.env.FACTORY_QA_CODEX_MODEL,
       parseCodexReasoningEffort(process.env.FACTORY_QA_CODEX_REASONING_EFFORT),

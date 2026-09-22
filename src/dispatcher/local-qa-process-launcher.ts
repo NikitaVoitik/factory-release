@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessByStdio } from "node:child_process";
+import { spawn, type ChildProcess, type ChildProcessByStdio } from "node:child_process";
 import { resolve as resolvePath } from "node:path";
 import type { Writable } from "node:stream";
 import * as v from "valibot";
@@ -71,12 +71,17 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
 
     try {
       child = spawn(this.executable, this.args, {
+        detached: process.platform !== "win32",
         env: this.environment,
         stdio: ["pipe", "inherit", "inherit"],
       });
       child.once("exit", (code, signal) => {
-        this.active = false;
-        this.onExit({ code, signal });
+        void terminateAttemptProcesses(child).then(() => {
+          this.active = false;
+          this.onExit({ code, signal });
+
+          return undefined;
+        });
       });
       await waitForSpawn(child);
     } catch (error) {
@@ -137,8 +142,45 @@ class SpawnedQaWorker implements WorkerHandle {
   }
 
   abort(): void {
-    this.child.kill();
+    void terminateAttemptProcesses(this.child);
   }
+}
+
+export async function terminateAttemptProcesses(
+  child: Pick<ChildProcess, "pid" | "exitCode" | "kill">,
+  platform: NodeJS.Platform = process.platform,
+  killProcess: (pid: number, signal: NodeJS.Signals) => void = (pid, signal) =>
+    process.kill(pid, signal),
+  wait: (milliseconds: number) => Promise<void> = (milliseconds) =>
+    new Promise((resolve) => setTimeout(resolve, milliseconds)),
+): Promise<void> {
+  const pid = child.pid;
+
+  if (!pid) {
+    return;
+  }
+
+  if (platform === "win32") {
+    if (child.exitCode === null) {
+      child.kill("SIGTERM");
+    }
+
+    return;
+  }
+
+  const signalGroup = (signal: NodeJS.Signals) => {
+    try {
+      killProcess(-pid, signal);
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) {
+        throw error;
+      }
+    }
+  };
+
+  signalGroup("SIGTERM");
+  await wait(100);
+  signalGroup("SIGKILL");
 }
 
 async function waitForSpawn(child: WorkerChild): Promise<void> {

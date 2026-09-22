@@ -4,7 +4,7 @@ import { SpawnCommandRunner, type OutputCommandRunner } from "./command-runner.t
 import {
   ProvisionedGitRepository,
   type PreparedRepository,
-  type SourceRepository,
+  type QaSourceRepository,
 } from "./git-repository.ts";
 import { SOFTWARE_REPOSITORIES, type SoftwareRepositoryName } from "../tasks/repositories.ts";
 
@@ -18,124 +18,36 @@ export interface PreparedQaWorkspaces {
 }
 
 export interface QaWorkspaceResolver {
-  prepare(input: QaWorkerProcessInput): Promise<PreparedQaWorkspaces>;
+  prepare(input?: QaWorkerProcessInput): Promise<PreparedQaWorkspaces>;
 }
 
-type RepositorySet = Readonly<Record<ProductRepository, SourceRepository>>;
+type RepositorySet = Readonly<Record<ProductRepository, QaSourceRepository>>;
 
 export class ProductWorkspaceResolver implements QaWorkspaceResolver {
   private readonly repositories: RepositorySet;
-  private readonly commandRunner: OutputCommandRunner;
 
-  constructor(
-    repositories: RepositorySet,
-    commandRunner: OutputCommandRunner = new SpawnCommandRunner(),
-  ) {
+  constructor(repositories: RepositorySet) {
     this.repositories = repositories;
-    this.commandRunner = commandRunner;
   }
 
-  async prepare(input: QaWorkerProcessInput): Promise<PreparedQaWorkspaces> {
-    const { task } = input.request;
-    const selected = new Set<ProductRepository>();
-
-    const publishedBranches = new Map(
-      task.pullRequests
-        .filter((pullRequest) => pullRequest.published)
-        .map((pullRequest) => [pullRequest.repository, pullRequest.branch]),
-    );
-
-    if (input.runtimeSelection.client === "local") {
-      selected.add("client");
-    }
-
-    if (input.runtimeSelection.backend === "local") {
-      selected.add("server");
-      selected.add("parser");
-      selected.add("social-data-package");
-    }
-
-    for (const repository of publishedBranches.keys()) {
-      selected.add(repository);
-    }
-
-    if (selected.size === 0) {
-      selected.add("client");
-    }
-
+  async prepare(): Promise<PreparedQaWorkspaces> {
     const prepared: Partial<Record<ProductRepository, PreparedRepository>> = {};
 
     const preparedEntries = await Promise.all(
-      PRODUCT_REPOSITORIES.flatMap((repositoryName) =>
-        selected.has(repositoryName)
-          ? [
-              (publishedBranches.has(repositoryName)
-                ? this.repositories[repositoryName].prepare(
-                    task.id,
-                    publishedBranches.get(repositoryName) ?? null,
-                  )
-                : this.repositories[repositoryName].prepareBase(task.id)
-              ).then((repository) => [repositoryName, repository] as const),
-            ]
-          : [],
-      ),
+      PRODUCT_REPOSITORIES.map(async (repositoryName) => {
+        const repository = await this.repositories[repositoryName].prepareCleanMain();
+
+        return [repositoryName, repository] as const;
+      }),
     );
 
     for (const [repositoryName, repository] of preparedEntries) {
       prepared[repositoryName] = repository;
     }
 
-    if (input.runtimeSelection.client === "local") {
-      await this.runSetup(
-        "pnpm",
-        ["install", "--frozen-lockfile"],
-        requiredPath(prepared, "client"),
-      );
-    }
-
-    if (input.runtimeSelection.backend === "local") {
-      await this.prepareLocalBackend(prepared);
-    }
-
-    const firstRepository = Object.values(prepared)[0];
-    const agentPath = firstRepository ? dirname(firstRepository.path) : undefined;
-
-    if (!agentPath) {
-      throw new Error("QA workspace resolver did not prepare an agent workspace");
-    }
+    const agentPath = dirname(requiredPath(prepared, PRODUCT_REPOSITORIES[0]));
 
     return { agentPath, repositories: prepared };
-  }
-
-  private async prepareLocalBackend(
-    prepared: Partial<Record<ProductRepository, PreparedRepository>>,
-  ): Promise<void> {
-    const socialPath = requiredPath(prepared, "social-data-package");
-    const serverPath = requiredPath(prepared, "server");
-    const parserPath = requiredPath(prepared, "parser");
-
-    await this.runSetup("npm", ["ci"], socialPath);
-    await this.runSetup("npm", ["run", "build"], socialPath);
-    await this.runSetup("npm", ["ci"], serverPath);
-    await this.runSetup(
-      "npm",
-      ["install", "--no-save", "--package-lock=false", socialPath],
-      serverPath,
-    );
-    await this.runSetup("npm", ["ci"], parserPath);
-    await this.runSetup(
-      "npm",
-      ["install", "--no-save", "--package-lock=false", socialPath],
-      parserPath,
-    );
-  }
-
-  private async runSetup(executable: string, args: readonly string[], cwd: string): Promise<void> {
-    const cwdArgs = executable === "pnpm" ? ["--dir", cwd] : ["--prefix", cwd];
-
-    if (!(await this.commandRunner.run(executable, [...cwdArgs, ...args], ""))) {
-      throw new Error(`QA workspace setup failed: ${executable} ${args.join(" ")} in ${cwd}`);
-    }
   }
 }
 
@@ -163,7 +75,7 @@ export function createProductWorkspaceResolver(
     viral_scraper: repository("viral_scraper"),
   };
 
-  return new ProductWorkspaceResolver(repositories, commandRunner);
+  return new ProductWorkspaceResolver(repositories);
 }
 
 function requiredPath(

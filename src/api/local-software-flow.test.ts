@@ -118,6 +118,7 @@ describe("local software and QA flow", () => {
                 outcome: "passed",
                 summary: "The process boundary worked.",
                 blockingReason: null,
+                repositories: [],
                 checks: [
                   {
                     checkId: "process-boundary",

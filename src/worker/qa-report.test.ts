@@ -38,6 +38,7 @@ describe("QA reports", () => {
       ),
     ).toEqual({
       ...PASSED_VERDICT,
+      repositories: [],
       checks: [
         {
           checkId: "create-group",

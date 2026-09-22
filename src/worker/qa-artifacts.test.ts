@@ -249,6 +249,7 @@ describe("QA artifacts", () => {
         outcome: "passed",
         summary: "Both states were observed.",
         blockingReason: null,
+        repositories: [],
         checks: [
           qaCheck("first", "2026-04-20T10:00:00.000Z", "2026-04-20T10:01:00.000Z"),
           qaCheck("second", "2026-04-20T10:02:00.000Z", "2026-04-20T10:03:00.000Z"),
@@ -422,6 +423,7 @@ function qaReport(outcome: "passed" | "failed" | "blocked"): QaAgentReport {
     outcome,
     summary: `QA ${outcome}.`,
     blockingReason: outcome === "blocked" ? "QA was blocked." : null,
+    repositories: [],
     checks: [
       {
         checkId: "task-check",

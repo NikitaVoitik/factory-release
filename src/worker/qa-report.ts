@@ -39,6 +39,12 @@ const CHECK_COMPLETED_SCHEMA = v.strictObject({
 
 const QA_CHECK_EVENT_SCHEMA = v.variant("event", [CHECK_STARTED_SCHEMA, CHECK_COMPLETED_SCHEMA]);
 
+export const QA_REPOSITORY_REVISION_SCHEMA = v.strictObject({
+  repository: REQUIRED_TEXT,
+  branch: v.nullable(REQUIRED_TEXT),
+  commit: v.pipe(v.string(), v.regex(/^[0-9a-f]{40}$/u)),
+});
+
 export const QA_FINAL_VERDICT_SCHEMA = v.strictObject({
   outcome: v.picklist(["passed", "failed", "blocked"]),
   summary: REQUIRED_TEXT,
@@ -70,6 +76,7 @@ export const QA_AGENT_REPORT_SCHEMA = v.pipe(
     summary: REQUIRED_TEXT,
     blockingReason: v.nullable(REQUIRED_TEXT),
     checks: v.array(QA_CHECK_SCHEMA),
+    repositories: v.array(QA_REPOSITORY_REVISION_SCHEMA),
   }),
   v.check(
     (report) => reportOutcomeAgrees(report),
@@ -83,6 +90,7 @@ export const QA_REPORT_SCHEMA = v.pipe(
     summary: REQUIRED_TEXT,
     blockingReason: v.nullable(REQUIRED_TEXT),
     checks: v.array(QA_CHECK_SCHEMA),
+    repositories: v.array(QA_REPOSITORY_REVISION_SCHEMA),
     evidencePackage: QA_EVIDENCE_PACKAGE_SCHEMA,
   }),
   v.check(
@@ -96,6 +104,8 @@ export type QaFinalVerdict = v.InferOutput<typeof QA_FINAL_VERDICT_SCHEMA>;
 export type QaCheck = v.InferOutput<typeof QA_CHECK_SCHEMA>;
 
 export type QaEvidencePackage = v.InferOutput<typeof QA_EVIDENCE_PACKAGE_SCHEMA>;
+
+export type QaRepositoryRevision = v.InferOutput<typeof QA_REPOSITORY_REVISION_SCHEMA>;
 
 export type QaAgentReport = v.InferOutput<typeof QA_AGENT_REPORT_SCHEMA>;
 
@@ -120,6 +130,7 @@ export function parseQaFinalVerdict(output: string | null): QaFinalVerdict | nul
 export function assembleQaReport(
   verdict: QaFinalVerdict | null,
   serializedJournal: string | null,
+  repositories: readonly QaRepositoryRevision[] = [],
 ): QaAgentReport {
   const checks = parseQaCheckJournal(serializedJournal);
 
@@ -128,11 +139,17 @@ export function assembleQaReport(
       "QA agent did not return a valid final verdict.",
       "The QA agent did not return a valid final verdict.",
       checks,
+      repositories,
     );
   }
 
   if (checks.length === 0) {
-    return blockedReport(verdict.summary, "The QA agent did not report any checks.", checks);
+    return blockedReport(
+      verdict.summary,
+      "The QA agent did not report any checks.",
+      checks,
+      repositories,
+    );
   }
 
   if (checks.some((check) => check.completedAt === null)) {
@@ -140,6 +157,7 @@ export function assembleQaReport(
       verdict.summary,
       "The QA agent did not complete every started check.",
       checks,
+      repositories,
     );
   }
 
@@ -148,15 +166,26 @@ export function assembleQaReport(
       verdict.summary,
       "The final verdict conflicts with the reported check results.",
       checks,
+      repositories,
     );
   }
 
   if (verdict.outcome === "failed" && !checks.some((check) => check.status === "failed")) {
-    return blockedReport(verdict.summary, "The failed verdict has no failed check.", checks);
+    return blockedReport(
+      verdict.summary,
+      "The failed verdict has no failed check.",
+      checks,
+      repositories,
+    );
   }
 
   if (verdict.outcome === "blocked" && !verdict.blockingReason) {
-    return blockedReport(verdict.summary, "The blocked verdict has no blocking reason.", checks);
+    return blockedReport(
+      verdict.summary,
+      "The blocked verdict has no blocking reason.",
+      checks,
+      repositories,
+    );
   }
 
   if (verdict.outcome !== "blocked" && verdict.blockingReason) {
@@ -164,10 +193,11 @@ export function assembleQaReport(
       verdict.summary,
       "A non-blocked verdict included a blocking reason.",
       checks,
+      repositories,
     );
   }
 
-  return v.parse(QA_AGENT_REPORT_SCHEMA, { ...verdict, checks });
+  return v.parse(QA_AGENT_REPORT_SCHEMA, { ...verdict, checks, repositories });
 }
 
 export function parseQaAgentReport(serialized: string): QaAgentReport {
@@ -178,8 +208,11 @@ export function parseQaReport(serialized: string): QaReport {
   return v.parse(QA_REPORT_SCHEMA, JSON.parse(serialized));
 }
 
-export function createBlockedQaReport(reason: string): QaAgentReport {
-  return blockedReport(reason, reason, []);
+export function createBlockedQaReport(
+  reason: string,
+  repositories: readonly QaRepositoryRevision[] = [],
+): QaAgentReport {
+  return blockedReport(reason, reason, [], repositories);
 }
 
 function parseQaCheckJournal(serializedJournal: string | null): readonly QaCheck[] {
@@ -267,12 +300,14 @@ function blockedReport(
   summary: string,
   blockingReason: string,
   checks: readonly QaCheck[],
+  repositories: readonly QaRepositoryRevision[] = [],
 ): QaAgentReport {
   return v.parse(QA_AGENT_REPORT_SCHEMA, {
     outcome: "blocked",
     summary,
     blockingReason,
     checks,
+    repositories,
   });
 }
 

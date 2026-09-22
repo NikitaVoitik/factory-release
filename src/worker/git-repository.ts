@@ -17,6 +17,10 @@ export interface SourceRepository extends SoftwareRepository {
   prepareBase(taskId: string): Promise<PreparedRepository>;
 }
 
+export interface QaSourceRepository extends SourceRepository {
+  prepareCleanMain(): Promise<PreparedRepository>;
+}
+
 export class DedicatedGitRepository implements SourceRepository {
   private readonly path: string;
   private readonly baseRef: string;
@@ -38,6 +42,17 @@ export class DedicatedGitRepository implements SourceRepository {
 
   async prepareBase(taskId: string): Promise<PreparedRepository> {
     return this.prepareBranch(taskId, null, false);
+  }
+
+  async prepareCleanMain(): Promise<PreparedRepository> {
+    await requireFactoryMarker(this.path);
+    await this.requireGithubHttpsOrigin();
+    await this.runGit(["-C", this.path, "reset", "--hard", "HEAD"]);
+    await this.runGit(["-C", this.path, "clean", "-ffdx"]);
+    await this.runGit(["-C", this.path, "fetch", "origin", "--prune"]);
+    await this.runGit(["-C", this.path, "checkout", "-B", "main", this.baseRef]);
+
+    return { branch: "main", path: this.path };
   }
 
   private async prepareBranch(
@@ -137,6 +152,12 @@ export class ProvisionedGitRepository implements SourceRepository {
     await this.provision();
 
     return this.repository.prepareBase(taskId);
+  }
+
+  async prepareCleanMain(): Promise<PreparedRepository> {
+    await this.provision();
+
+    return this.repository.prepareCleanMain();
   }
 
   private async provision(): Promise<void> {

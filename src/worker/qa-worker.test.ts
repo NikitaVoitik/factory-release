@@ -43,6 +43,7 @@ describe("QA worker", () => {
         summary: "The QA agent failed before producing a valid report.",
         blockingReason: "The QA agent failed before producing a valid report.",
         checks: [],
+        repositories: [],
         evidencePackage: evidencePackage("complete"),
       }),
     });
@@ -162,6 +163,7 @@ async function passthroughFinalizer(
         runtime: { client: "local", backend: "staging" },
       },
       verdict,
+      repositories: verdict.repositories,
       checks: [],
       evidence: { status: "complete", warnings: [] },
     },
@@ -265,6 +267,7 @@ function qaAgentReport(outcome: "passed" | "failed" | "blocked"): QaAgentReport 
     outcome,
     summary: `QA ${outcome}.`,
     blockingReason: outcome === "blocked" ? "QA was blocked." : null,
+    repositories: [],
     checks: [
       {
         checkId: "task-check",

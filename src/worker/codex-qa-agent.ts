@@ -10,7 +10,11 @@ import {
   type CodexReasoningEffort,
   type CodexMcpConfiguration,
 } from "./codex-mcp.ts";
-import type { QaWorkspaceResolver } from "./product-workspace-resolver.ts";
+import {
+  PRODUCT_REPOSITORIES,
+  type PreparedQaWorkspaces,
+  type QaWorkspaceResolver,
+} from "./product-workspace-resolver.ts";
 import { SpawnCommandRunner, type OutputCommandRunner } from "./command-runner.ts";
 import type { QaAgent } from "./qa-worker.ts";
 import { prepareQaArtifactDirectory } from "./qa-artifacts.ts";
@@ -20,8 +24,9 @@ import {
   parseQaFinalVerdict,
   QA_CHECK_JOURNAL_FILENAME,
   type QaAgentReport,
+  type QaRepositoryRevision,
 } from "./qa-report.ts";
-import type { ResolvedRuntime, RuntimeSupervisor } from "./runtime-supervisor.ts";
+import type { ResolvedRuntime, RuntimePolicy } from "./runtime-supervisor.ts";
 
 type ReadTextFile = (path: string) => Promise<string>;
 
@@ -37,7 +42,7 @@ const PLAYWRIGHT_MCP_CLI_PATH = fileURLToPath(
 
 export class CodexQaAgent implements QaAgent {
   private readonly workspaceResolver: QaWorkspaceResolver;
-  private readonly runtimeSupervisor: RuntimeSupervisor;
+  private readonly runtimePolicy: RuntimePolicy;
   private readonly executable: string;
   private readonly model: string | undefined;
   private readonly reasoningEffort: CodexReasoningEffort | undefined;
@@ -48,7 +53,7 @@ export class CodexQaAgent implements QaAgent {
 
   constructor(
     workspaceResolver: QaWorkspaceResolver,
-    runtimeSupervisor: RuntimeSupervisor,
+    runtimePolicy: RuntimePolicy,
     executable = "codex",
     model?: string,
     reasoningEffort?: CodexReasoningEffort,
@@ -58,7 +63,7 @@ export class CodexQaAgent implements QaAgent {
     prepareArtifacts: PrepareArtifacts = prepareQaArtifactDirectory,
   ) {
     this.workspaceResolver = workspaceResolver;
-    this.runtimeSupervisor = runtimeSupervisor;
+    this.runtimePolicy = runtimePolicy;
     this.executable = executable;
     this.model = model;
     this.reasoningEffort = reasoningEffort;
@@ -70,6 +75,7 @@ export class CodexQaAgent implements QaAgent {
 
   async run(input: QaWorkerProcessInput): Promise<QaAgentReport> {
     const prepared = await this.workspaceResolver.prepare(input);
+    const runtime = this.runtimePolicy.resolve(input.runtimeSelection);
 
     const args = [
       "exec",
@@ -97,21 +103,58 @@ export class CodexQaAgent implements QaAgent {
     appendFactoryPlaywrightMcpArguments(args, playwrightConfigPath);
     args.push("-");
 
-    const runtime = await this.runtimeSupervisor.start(input.runtimeSelection);
+    const output = await this.commandRunner.read(
+      this.executable,
+      args,
+      createQaPrompt(input, runtime, prepared),
+    );
+
+    const journal = await this.readJournal(input.artifactDirectory);
+    const repositories = await this.readRepositoryRevisions(prepared);
+    const report = assembleQaReport(parseQaFinalVerdict(output), journal, repositories);
 
     try {
-      const output = await this.commandRunner.read(
-        this.executable,
-        args,
-        createQaPrompt(input, runtime),
-      );
-
-      const journal = await this.readJournal(input.artifactDirectory);
-
-      return assembleQaReport(parseQaFinalVerdict(output), journal);
-    } finally {
-      await runtime.stop();
+      await this.runtimePolicy.verify(runtime);
+    } catch {
+      if (report.outcome === "passed") {
+        return {
+          ...report,
+          outcome: "blocked",
+          summary: "QA checks passed, but the factory could not verify the required runtime.",
+          blockingReason: "The required runtime endpoints were not ready after the QA turn.",
+        };
+      }
     }
+
+    return report;
+  }
+
+  private async readRepositoryRevisions(
+    prepared: PreparedQaWorkspaces,
+  ): Promise<readonly QaRepositoryRevision[]> {
+    return Promise.all(
+      PRODUCT_REPOSITORIES.map(async (repository) => {
+        const path = prepared.repositories[repository]?.path;
+
+        if (!path) {
+          throw new Error(`QA repository was not prepared: ${repository}`);
+        }
+
+        const branch = await this.commandRunner.read(
+          "git",
+          ["-C", path, "branch", "--show-current"],
+          "",
+        );
+
+        const commit = await this.commandRunner.read("git", ["-C", path, "rev-parse", "HEAD"], "");
+
+        if (!commit) {
+          throw new Error(`Could not record QA repository revision: ${repository}`);
+        }
+
+        return { repository, branch: branch || null, commit };
+      }),
+    );
   }
 
   private async readJournal(artifactDirectory: string): Promise<string | null> {
@@ -151,7 +194,11 @@ function appendFactoryPlaywrightMcpArguments(
   );
 }
 
-export function createQaPrompt(input: QaWorkerProcessInput, runtime: ResolvedRuntime): string {
+export function createQaPrompt(
+  input: QaWorkerProcessInput,
+  runtime: ResolvedRuntime,
+  prepared?: PreparedQaWorkspaces,
+): string {
   const { task } = input.request;
   const summary = task.summary ?? "Not provided";
   const taskTypes = task.taskTypes.length > 0 ? task.taskTypes.join(", ") : "Not specified";
@@ -161,13 +208,11 @@ export function createQaPrompt(input: QaWorkerProcessInput, runtime: ResolvedRun
     "You are the independent QA worker for the factory.",
     "",
     "Evaluate the selected runtime combination against the task specification.",
-    "Read and follow the repository instructions. For local targets, inspect the checked-out",
-    "pull-request diff and run the task-specific runtime checks only.",
-    "Do not run tests, test commands, or add regression tests in the QA worker.",
-    "When a connected PR branch is available, use its diff as fallback context to identify the",
-    "intended behavior and relevant checks even when testing staging. The selected runtime is the",
-    "source of behavioral evidence; reading the diff alone cannot justify QA Passed.",
-    "When that branch is not checked out, inspect its fetched origin/<branch> remote reference.",
+    "Read and follow the repository instructions. Every repository starts clean at origin/main.",
+    "Choose which branches or commits to inspect or check out. Pull requests are context only.",
+    "Install dependencies, run setup commands, and start only the allowed local services you need.",
+    "Perform task-specific checks and evidence collection in this same turn.",
+    "The selected runtime is the source of behavioral evidence; reading a diff alone cannot justify QA Passed.",
     "",
     `Task ID: ${task.id}`,
     `Title: ${task.title}`,
@@ -177,12 +222,21 @@ export function createQaPrompt(input: QaWorkerProcessInput, runtime: ResolvedRun
     `QA mode: ${qaMode}`,
     `Client runtime: ${input.runtimeSelection.client}`,
     `Backend runtime: ${input.runtimeSelection.backend} (server and parser together)`,
-    `Web URL: ${runtime.webUrl}`,
+    `Web URL: ${runtime.web.url}`,
     ...(qaMode === "backend" || qaMode === "full"
-      ? [`API URL: ${runtime.apiUrl}`]
+      ? [`API URL: ${runtime.api.url}`]
       : ["API URL: unavailable to browser-only QA"]),
     `Local artifact directory: ${input.artifactDirectory}`,
+    `Runtime log directory: ${join(input.artifactDirectory, "runtime-logs")}`,
     `QA check journal: ${join(input.artifactDirectory, QA_CHECK_JOURNAL_FILENAME)}`,
+    `Repository inventory: ${
+      prepared
+        ? PRODUCT_REPOSITORIES.map(
+            (repository) =>
+              `${repository}: ${prepared.repositories[repository]?.path ?? "missing"}`,
+          ).join(", ")
+        : PRODUCT_REPOSITORIES.join(", ")
+    }`,
     `Pull requests: ${
       task.pullRequests.length > 0
         ? task.pullRequests
@@ -195,9 +249,25 @@ export function createQaPrompt(input: QaWorkerProcessInput, runtime: ResolvedRun
     }`,
     "",
     "Testing interface:",
+    "- Redirect stdout and stderr from every background service into the runtime log directory.",
+    "- Leave required local services running until this QA turn ends.",
+    ...(input.runtimeSelection.client === "local"
+      ? [
+          `- Start the client locally at ${runtime.web.url}; the factory will verify ${runtime.web.readinessUrl}.`,
+        ]
+      : [
+          `- Use the supplied staging web URL ${runtime.web.url}; do not start a local replacement.`,
+        ]),
+    ...(input.runtimeSelection.backend === "local"
+      ? [
+          `- Start the server and parser needed for the API at ${runtime.api.url}; the factory will verify ${runtime.api.readinessUrl}.`,
+        ]
+      : [
+          `- Use the supplied staging API URL ${runtime.api.url}; do not start a local replacement.`,
+        ]),
     ...(qaMode === "frontend" || qaMode === "full"
       ? [
-          `- Use Playwright to exercise the web application at ${runtime.webUrl}.`,
+          `- Use Playwright to exercise the web application at ${runtime.web.url}.`,
           "- Prefer user-visible roles, labels, and accessible names over CSS selectors.",
           "- Browser QA is UI-only: do not issue backend API requests for setup, authentication, actions, or assertions.",
           "- Do not use Playwright APIRequestContext, request.newContext, fetch, axios, curl, or direct API URLs as a substitute for UI interaction.",
@@ -214,7 +284,7 @@ export function createQaPrompt(input: QaWorkerProcessInput, runtime: ResolvedRun
       : []),
     ...(qaMode === "backend" || qaMode === "full"
       ? [
-          `- Exercise the backend directly through API requests at ${runtime.apiUrl}.`,
+          `- Exercise the backend directly through API requests at ${runtime.api.url}.`,
           "- Validate response status, schema, and task-specific behavior without a browser.",
           "- The parser is internal; test parser-backed behavior only through the backend API.",
         ]

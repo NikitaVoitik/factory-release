@@ -5,7 +5,7 @@ import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launch
 import type { QaWorkspaceResolver } from "./product-workspace-resolver.ts";
 import { CodexQaAgent, createQaPrompt } from "./codex-qa-agent.ts";
 import type { OutputCommandRunner } from "./command-runner.ts";
-import type { RunningRuntime, RuntimeSupervisor } from "./runtime-supervisor.ts";
+import type { ResolvedRuntime, RuntimePolicy } from "./runtime-supervisor.ts";
 
 describe("CodexQaAgent", () => {
   it("checks out the PR branch and invokes Codex with QA MCP overrides", async () => {
@@ -33,7 +33,7 @@ describe("CodexQaAgent", () => {
       checks: [{ checkId: "open-board", status: "passed" }],
     });
     expect(workspaceResolver.requests).toEqual([qaInput()]);
-    expect(commandRunner.calls).toEqual([
+    expect(commandRunner.calls.filter((call) => call.executable !== "git")).toEqual([
       {
         executable: "/usr/local/bin/codex",
         args: [
@@ -59,11 +59,62 @@ describe("CodexQaAgent", () => {
           "mcp_servers.context7.enabled=false",
           "-",
         ],
-        input: createQaPrompt(qaInput(), resolvedRuntime()),
+        input: createQaPrompt(
+          qaInput(),
+          resolvedRuntime(),
+          await new RecordingWorkspaceResolver().prepare(qaInput()),
+        ),
       },
     ]);
     expect(runtimeSupervisor.selections).toEqual([{ client: "local", backend: "staging" }]);
-    expect(runtimeSupervisor.stopCount).toBe(1);
+    expect(runtimeSupervisor.verifyCount).toBe(1);
+    expect((await agent.run(qaInput())).repositories).toHaveLength(9);
+  });
+
+  it("downgrades only a passing verdict when endpoint verification fails", async () => {
+    const agent = new CodexQaAgent(
+      new RecordingWorkspaceResolver(),
+      new StaticRuntimeSupervisor(true),
+      "codex",
+      undefined,
+      undefined,
+      undefined,
+      new RecordingOutputCommandRunner(passedVerdict()),
+      async () => PASSED_JOURNAL,
+    );
+
+    await expect(agent.run(qaInput())).resolves.toMatchObject({
+      outcome: "blocked",
+      blockingReason: "The required runtime endpoints were not ready after the QA turn.",
+    });
+  });
+
+  it("preserves a failed verdict when endpoint verification fails", async () => {
+    const agent = new CodexQaAgent(
+      new RecordingWorkspaceResolver(),
+      new StaticRuntimeSupervisor(true),
+      "codex",
+      undefined,
+      undefined,
+      undefined,
+      new RecordingOutputCommandRunner(
+        JSON.stringify({
+          outcome: "failed",
+          summary: "The board did not load.",
+          blockingReason: null,
+        }),
+      ),
+      async () =>
+        PASSED_JOURNAL.replace('"status":"passed"', '"status":"failed"').replace(
+          "The board loaded.",
+          "The board did not load.",
+        ),
+    );
+
+    await expect(agent.run(qaInput())).resolves.toMatchObject({
+      outcome: "failed",
+      blockingReason: null,
+    });
   });
 
   it("launches the official Playwright MCP with attempt-scoped output", async () => {
@@ -141,7 +192,7 @@ describe("CodexQaAgent", () => {
       }),
     ).resolves.toMatchObject({ outcome: "passed" });
     expect(workspaceResolver.requests).toHaveLength(1);
-    expect(commandRunner.calls).toHaveLength(1);
+    expect(commandRunner.calls.filter((call) => call.executable !== "git")).toHaveLength(1);
     expect(runtimeSupervisor.selections).toEqual([{ client: "local", backend: "staging" }]);
   });
 
@@ -176,7 +227,7 @@ describe("CodexQaAgent", () => {
       }),
     ).resolves.toMatchObject({ outcome: "passed" });
     expect(workspaceResolver.requests).toHaveLength(1);
-    expect(commandRunner.calls).toHaveLength(1);
+    expect(commandRunner.calls.filter((call) => call.executable !== "git")).toHaveLength(1);
   });
 
   it("builds a bounded QA prompt from the task and PR snapshot", () => {
@@ -202,7 +253,7 @@ describe("CodexQaAgent", () => {
     expect(prompt).toContain(
       "Local artifact directory: /artifacts/task-task-1/attempt-qa-attempt-1",
     );
-    expect(prompt).toContain("Do not run tests, test commands, or add regression tests");
+    expect(prompt).toContain("Install dependencies, run setup commands");
     expect(prompt).toContain("Browser video is recorded automatically");
     expect(prompt).toContain("call browser_take_screenshot without a filename");
     expect(prompt).toContain("factory organizes MCP output");
@@ -219,9 +270,9 @@ describe("CodexQaAgent", () => {
     );
     expect(prompt).toContain("Cards must load.");
     expect(prompt).toContain("deterministic checks");
-    expect(prompt).toContain("use its diff as fallback context");
-    expect(prompt).toContain("reading the diff alone cannot justify QA Passed");
-    expect(prompt).toContain("origin/<branch> remote reference");
+    expect(prompt).toContain("Pull requests are context only");
+    expect(prompt).toContain("reading a diff alone cannot justify QA Passed");
+    expect(prompt).toContain("Every repository starts clean at origin/main");
     expect(prompt).toContain("Do not update Notion, merge, commit, push");
     expect(prompt).toContain(
       '{"outcome":"passed","summary":"Concise result summary.","blockingReason":null}',
@@ -263,7 +314,19 @@ class RecordingWorkspaceResolver implements QaWorkspaceResolver {
 
     return {
       agentPath: "/workspaces/qa-client",
-      repositories: {},
+      repositories: Object.fromEntries(
+        [
+          "client",
+          "server",
+          "parser",
+          "social-data-package",
+          "admin_pannel",
+          "extension",
+          "signaling",
+          "lambdas",
+          "viral_scraper",
+        ].map((repository) => [repository, { branch: "main", path: `/workspaces/${repository}` }]),
+      ),
     };
   }
 }
@@ -289,33 +352,45 @@ class RecordingOutputCommandRunner implements OutputCommandRunner {
   async read(executable: string, args: readonly string[], input: string): Promise<string | null> {
     this.calls.push({ executable, args, input });
 
+    if (executable === "git") {
+      return args.includes("--show-current") ? "main" : "a".repeat(40);
+    }
+
     return this.output;
   }
 }
 
-class StaticRuntimeSupervisor implements RuntimeSupervisor {
+class StaticRuntimeSupervisor implements RuntimePolicy {
   readonly selections: Array<{ readonly client: string; readonly backend: string }> = [];
-  stopCount = 0;
+  verifyCount = 0;
+  private readonly failVerification: boolean;
 
-  async start(selection: {
+  constructor(failVerification = false) {
+    this.failVerification = failVerification;
+  }
+
+  resolve(selection: {
     readonly client: "local" | "staging";
     readonly backend: "local" | "staging";
-  }): Promise<RunningRuntime> {
+  }): ResolvedRuntime {
     this.selections.push(selection);
 
-    return {
-      ...resolvedRuntime(),
-      stop: async () => {
-        this.stopCount += 1;
-      },
-    };
+    return resolvedRuntime();
+  }
+
+  async verify(): Promise<void> {
+    this.verifyCount += 1;
+
+    if (this.failVerification) {
+      throw new Error("not ready");
+    }
   }
 }
 
 function resolvedRuntime() {
   return {
-    webUrl: "http://client.test",
-    apiUrl: "http://api.test",
+    web: { url: "http://client.test", readinessUrl: "http://client.test/ready" },
+    api: { url: "http://api.test", readinessUrl: "http://api.test/ready" },
   };
 }
 

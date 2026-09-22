@@ -115,6 +115,7 @@ export interface QaPackagedReport {
     readonly runtime: QaWorkerProcessInput["runtimeSelection"];
   };
   readonly verdict: Pick<QaAgentReport, "outcome" | "summary" | "blockingReason">;
+  readonly repositories: QaAgentReport["repositories"];
   readonly checks: readonly QaPackagedCheck[];
   readonly evidence: QaEvidenceAssessment;
 }
@@ -191,6 +192,7 @@ export async function finalizeQaArtifacts(
           `QA produced a passing verdict, but its required evidence package is incomplete: ${evidence.warnings.join(
             " ",
           )}`,
+          verdict.repositories,
         )
       : verdict;
 
@@ -531,6 +533,7 @@ function createPackagedReport(
       summary: verdict.summary,
       blockingReason: verdict.blockingReason,
     },
+    repositories: verdict.repositories,
     checks: verdict.checks.map((check) => ({
       checkId: check.checkId,
       name: check.name,

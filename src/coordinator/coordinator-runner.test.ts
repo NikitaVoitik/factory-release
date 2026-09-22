@@ -251,6 +251,7 @@ function qaReport(outcome: "passed" | "failed"): QaReport {
     outcome,
     summary: `QA ${outcome}.`,
     blockingReason: null,
+    repositories: [],
     evidencePackage: {
       status: "complete",
       warnings: [],

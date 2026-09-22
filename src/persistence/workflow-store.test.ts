@@ -750,6 +750,7 @@ function qaReport(outcome: "passed" | "failed" | "blocked"): QaReport {
     outcome,
     summary: `QA ${outcome}.`,
     blockingReason: outcome === "blocked" ? "QA was blocked." : null,
+    repositories: [],
     evidencePackage: {
       status: "complete",
       warnings: [],
