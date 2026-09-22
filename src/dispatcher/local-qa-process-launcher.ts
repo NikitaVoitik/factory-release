@@ -31,6 +31,8 @@ export interface QaWorkerProcessInput {
   };
 }
 
+export const QA_PROCESS_GROUP_LEADER_ENV = "FACTORY_QA_PROCESS_GROUP_LEADER";
+
 type WorkerChild = ChildProcessByStdio<Writable, null, null>;
 
 export class LocalQaProcessLauncher implements WorkerLauncher {
@@ -61,6 +63,10 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
   }
 
   async launch(request: LaunchRequest): Promise<WorkerHandle> {
+    if (process.platform === "win32") {
+      throw new Error("Local QA workers require a POSIX operating system");
+    }
+
     if (this.active) {
       throw new Error("The local QA worker is already running");
     }
@@ -71,17 +77,21 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
 
     try {
       child = spawn(this.executable, this.args, {
-        detached: process.platform !== "win32",
-        env: this.environment,
+        detached: true,
+        env: { ...this.environment, [QA_PROCESS_GROUP_LEADER_ENV]: "1" },
         stdio: ["pipe", "inherit", "inherit"],
       });
       child.once("exit", (code, signal) => {
-        void terminateAttemptProcesses(child).then(() => {
-          this.active = false;
-          this.onExit({ code, signal });
-
-          return undefined;
-        });
+        void (async () => {
+          try {
+            await terminateAttemptProcesses(child);
+          } catch (error) {
+            console.error("Failed to clean up the QA worker process group", error);
+          } finally {
+            this.active = false;
+            this.onExit({ code, signal });
+          }
+        })();
       });
       await waitForSpawn(child);
     } catch (error) {
@@ -142,13 +152,14 @@ class SpawnedQaWorker implements WorkerHandle {
   }
 
   abort(): void {
-    void terminateAttemptProcesses(this.child);
+    void terminateAttemptProcesses(this.child).catch(() => {
+      console.error("Failed to abort the QA worker process group");
+    });
   }
 }
 
 export async function terminateAttemptProcesses(
   child: Pick<ChildProcess, "pid" | "exitCode" | "kill">,
-  platform: NodeJS.Platform = process.platform,
   killProcess: (pid: number, signal: NodeJS.Signals) => void = (pid, signal) =>
     process.kill(pid, signal),
   wait: (milliseconds: number) => Promise<void> = (milliseconds) =>
@@ -157,14 +168,6 @@ export async function terminateAttemptProcesses(
   const pid = child.pid;
 
   if (!pid) {
-    return;
-  }
-
-  if (platform === "win32") {
-    if (child.exitCode === null) {
-      child.kill("SIGTERM");
-    }
-
     return;
   }
 

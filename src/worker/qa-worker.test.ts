@@ -102,6 +102,29 @@ describe("QA worker", () => {
     });
   });
 
+  it("quiesces descendants before artifact finalization and delivery", async () => {
+    const order: string[] = [];
+
+    await runQaWorker(qaInput(), {
+      agent: new StaticQaAgent("passed"),
+      quiesce: async () => {
+        order.push("quiesce");
+      },
+      finalizeArtifacts: async (input, verdict) => {
+        order.push("finalize");
+
+        return passthroughFinalizer(input, verdict);
+      },
+      fetch: vi.fn<typeof fetch>().mockImplementation(async () => {
+        order.push("deliver");
+
+        return new Response(null, { status: 200 });
+      }),
+    });
+
+    expect(order).toEqual(["quiesce", "finalize", "deliver"]);
+  });
+
   it.each(["failed", "blocked"] as const)(
     "preserves a %s verdict when evidence finalization crashes",
     async (outcome) => {

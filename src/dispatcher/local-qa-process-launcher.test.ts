@@ -17,7 +17,6 @@ describe("QA attempt process cleanup", () => {
 
     await terminateAttemptProcesses(
       { pid: 42, exitCode: null, kill: () => true },
-      "linux",
       (pid, signal) => signals.push([pid, signal]),
       async (milliseconds) => {
         waits.push(milliseconds);
@@ -29,24 +28,5 @@ describe("QA attempt process cleanup", () => {
       [-42, "SIGKILL"],
     ]);
     expect(waits).toEqual([100]);
-  });
-
-  it("uses only the direct child fallback on Windows", async () => {
-    const signals: Array<number | NodeJS.Signals | undefined> = [];
-
-    await terminateAttemptProcesses(
-      {
-        pid: 42,
-        exitCode: null,
-        kill: (signal) => {
-          signals.push(signal);
-
-          return true;
-        },
-      },
-      "win32",
-    );
-
-    expect(signals).toEqual(["SIGTERM"]);
   });
 });

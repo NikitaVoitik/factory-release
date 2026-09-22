@@ -349,6 +349,39 @@ describe("QA artifacts", () => {
       await rm(outsideFile, { force: true });
     });
   });
+
+  it("redacts reports and text artifacts and removes binary credential leakage", async () => {
+    await withTemporaryAttempt(async (artifactDirectory) => {
+      const secret = "sensitive-value-123";
+      const logPath = join(artifactDirectory, "runtime-logs", "server.log");
+      const binaryPath = join(artifactDirectory, "video", "capture.webm");
+      await mkdir(join(artifactDirectory, "runtime-logs"), { recursive: true });
+      await mkdir(join(artifactDirectory, "video"), { recursive: true });
+      await writeFile(logPath, `token=${secret}\n`);
+      await writeFile(binaryPath, Buffer.concat([Buffer.from([0]), Buffer.from(secret)]));
+      const report = qaReport("passed");
+
+      const finalized = await finalizeQaArtifacts(
+        qaInput(artifactDirectory),
+        {
+          ...report,
+          summary: `Observed ${secret}`,
+          checks: report.checks.map((check) => ({ ...check, observed: secret })),
+        },
+        new Date("2026-04-20T10:02:00.000Z"),
+        { SERVICE_API_KEY: secret },
+      );
+
+      expect(finalized.report.verdict.summary).toBe("Observed [REDACTED]");
+      expect(finalized.report.checks[0]?.observed).toBe("[REDACTED]");
+      expect(await readFile(logPath, "utf8")).toBe("token=[REDACTED]\n");
+      expect(finalized.manifest.artifacts).not.toContainEqual(
+        expect.objectContaining({ path: "video/capture.webm" }),
+      );
+      expect(finalized.deliveryReport.outcome).toBe("blocked");
+      await expect(readFile(binaryPath)).rejects.toMatchObject({ code: "ENOENT" });
+    });
+  });
 });
 
 async function withTemporaryAttempt(

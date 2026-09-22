@@ -177,24 +177,37 @@ export async function finalizeQaArtifacts(
   input: QaWorkerProcessInput,
   verdict: QaAgentReport,
   generatedAt = new Date(),
+  environment: NodeJS.ProcessEnv = process.env,
 ): Promise<FinalizedQaArtifacts> {
+  const secrets = knownSensitiveValues(environment);
+  const sanitizedVerdict = redactReport(verdict, secrets);
   await ensureArtifactDirectories(input.artifactDirectory);
   await normalizePlaywrightOutput(input.artifactDirectory);
   await collectNetworkDiagnostics(input.artifactDirectory);
+  const credentialWarnings = await sanitizeArtifactFiles(input.artifactDirectory, secrets);
 
   const manifest = await createManifest(input.artifactDirectory, generatedAt);
-  const evidence = assessEvidence(input, verdict, manifest);
-  const report = createPackagedReport(input, verdict, manifest, evidence, generatedAt);
+  const assessedEvidence = assessEvidence(input, sanitizedVerdict, manifest);
+
+  const evidence = {
+    status:
+      assessedEvidence.status === "incomplete" || credentialWarnings.length > 0
+        ? ("incomplete" as const)
+        : ("complete" as const),
+    warnings: [...assessedEvidence.warnings, ...credentialWarnings],
+  };
+
+  const report = createPackagedReport(input, sanitizedVerdict, manifest, evidence, generatedAt);
 
   const publishableReport =
-    verdict.outcome === "passed" && evidence.status === "incomplete"
+    sanitizedVerdict.outcome === "passed" && evidence.status === "incomplete"
       ? createBlockedQaReport(
           `QA produced a passing verdict, but its required evidence package is incomplete: ${evidence.warnings.join(
             " ",
           )}`,
-          verdict.repositories,
+          sanitizedVerdict.repositories,
         )
-      : verdict;
+      : sanitizedVerdict;
 
   const evidencePackage: QaEvidencePackage = {
     status: evidence.status,
@@ -223,6 +236,83 @@ export async function finalizeQaArtifacts(
   );
 
   return { deliveryReport, manifest, report };
+}
+
+export function knownSensitiveValues(environment: NodeJS.ProcessEnv): readonly string[] {
+  const sensitiveName = /(?:PASSWORD|PASSWD|TOKEN|SECRET|PRIVATE|ACCESS|API_?KEY|CREDENTIAL)/iu;
+  const commonValues = new Set(["localhost", "undefined", "password", "changeme", "true", "false"]);
+
+  return [
+    ...new Set(
+      Object.entries(environment)
+        .filter(([name]) => sensitiveName.test(name))
+        .map(([, value]) => value ?? "")
+        .filter((value) => value.length >= 8 && !commonValues.has(value.toLowerCase())),
+    ),
+  ].toSorted((left, right) => right.length - left.length);
+}
+
+export function redactReport(value: QaAgentReport, secrets: readonly string[]): QaAgentReport {
+  const redact = (text: string): string =>
+    secrets.reduce((result, secret) => result.split(secret).join("[REDACTED]"), text);
+
+  return {
+    ...value,
+    summary: redact(value.summary),
+    blockingReason: value.blockingReason === null ? null : redact(value.blockingReason),
+    repositories: value.repositories.map((repository) => ({
+      ...repository,
+      branch: repository.branch === null ? null : redact(repository.branch),
+      commit: redact(repository.commit),
+    })),
+    checks: value.checks.map((check) => ({
+      ...check,
+      checkId: redact(check.checkId),
+      name: redact(check.name),
+      expected: redact(check.expected),
+      observed: redact(check.observed),
+      evidence: check.evidence.map(redact),
+    })),
+  };
+}
+
+async function sanitizeArtifactFiles(
+  artifactDirectory: string,
+  secrets: readonly string[],
+): Promise<readonly string[]> {
+  if (secrets.length === 0) {
+    return [];
+  }
+
+  const results = await Promise.all(
+    (await listFiles(artifactDirectory)).map(async (path) => {
+      const contents = await readFile(path);
+      const secretInName = secrets.some((secret) => basename(path).includes(secret));
+      const matchingSecrets = secrets.filter((secret) => contents.includes(Buffer.from(secret)));
+
+      if (secretInName || (matchingSecrets.length > 0 && contents.includes(0))) {
+        await rm(path);
+
+        return true;
+      }
+
+      if (matchingSecrets.length > 0) {
+        let text = contents.toString("utf8");
+
+        for (const secret of matchingSecrets) {
+          text = text.split(secret).join("[REDACTED]");
+        }
+
+        await writeFile(path, text);
+      }
+
+      return false;
+    }),
+  );
+
+  return results.some(Boolean)
+    ? ["One or more artifacts containing protected credentials could not be safely retained."]
+    : [];
 }
 
 async function collectNetworkDiagnostics(artifactDirectory: string): Promise<void> {

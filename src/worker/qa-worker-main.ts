@@ -5,6 +5,7 @@ import { CodexQaAgent } from "./codex-qa-agent.ts";
 import { parseCodexMcpConfiguration, parseCodexReasoningEffort } from "./codex-mcp.ts";
 import { finalizeQaArtifacts } from "./qa-artifacts.ts";
 import { CommandQaAgent, readQaWorkerInput, runQaWorker } from "./qa-worker.ts";
+import { stopQaDescendants } from "./qa-process-cleanup.ts";
 import { ProductRuntimePolicy, createProductRuntimeConfiguration } from "./runtime-supervisor.ts";
 
 const executable = process.env.FACTORY_QA_AGENT_EXECUTABLE;
@@ -42,5 +43,6 @@ process.env.FACTORY_QA_ARTIFACT_DIR = input.artifactDirectory;
 await runQaWorker(input, {
   agent,
   fetch,
+  quiesce: stopQaDescendants,
   finalizeArtifacts: finalizeQaArtifacts,
 });

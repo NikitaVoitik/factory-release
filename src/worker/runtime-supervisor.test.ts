@@ -50,6 +50,29 @@ describe("ProductRuntimePolicy", () => {
       }),
     ).toEqual(configuration());
   });
+
+  it.each([
+    {
+      FACTORY_QA_STAGING_WEB_URL: "file:///tmp/app",
+      FACTORY_QA_STAGING_API_URL: "https://api.test",
+    },
+    {
+      FACTORY_QA_STAGING_WEB_URL: "ftp://web.test",
+      FACTORY_QA_STAGING_API_URL: "https://api.test",
+    },
+    {
+      FACTORY_QA_STAGING_WEB_URL: "https://web.test?token=value",
+      FACTORY_QA_STAGING_API_URL: "https://api.test",
+    },
+    {
+      FACTORY_QA_STAGING_WEB_URL: "https://web.test",
+      FACTORY_QA_STAGING_API_URL: "https://api.test#fragment",
+    },
+    { FACTORY_QA_API_HEALTH_PATH: "/health?full=true" },
+    { FACTORY_QA_API_HEALTH_PATH: "//other.test/health" },
+  ])("rejects unsafe runtime URL configuration", (environment) => {
+    expect(() => createProductRuntimeConfiguration(environment)).toThrow(/URL|HEALTH_PATH/u);
+  });
 });
 
 class RecordingProbe implements ReadinessProbe {

@@ -1,5 +1,4 @@
 import { readFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launcher.ts";
@@ -21,6 +20,7 @@ import { prepareQaArtifactDirectory } from "./qa-artifacts.ts";
 import { qaModeForTask } from "./qa-mode.ts";
 import {
   assembleQaReport,
+  createBlockedQaReport,
   parseQaFinalVerdict,
   QA_CHECK_JOURNAL_FILENAME,
   type QaAgentReport,
@@ -103,15 +103,32 @@ export class CodexQaAgent implements QaAgent {
     appendFactoryPlaywrightMcpArguments(args, playwrightConfigPath);
     args.push("-");
 
-    const output = await this.commandRunner.read(
-      this.executable,
-      args,
-      createQaPrompt(input, runtime, prepared),
-    );
+    let report: QaAgentReport;
 
-    const journal = await this.readJournal(input.artifactDirectory);
-    const repositories = await this.readRepositoryRevisions(prepared);
-    const report = assembleQaReport(parseQaFinalVerdict(output), journal, repositories);
+    try {
+      const output = await this.commandRunner.read(
+        this.executable,
+        args,
+        createQaPrompt(input, runtime, prepared),
+      );
+
+      const journal = await this.readJournal(input.artifactDirectory);
+      report = assembleQaReport(parseQaFinalVerdict(output), journal, []);
+    } catch {
+      report = createBlockedQaReport("The QA agent failed before producing a valid report.");
+    }
+
+    const revisions = await this.readRepositoryRevisions(prepared);
+    report = { ...report, repositories: [...revisions.repositories] };
+
+    if (!revisions.complete) {
+      report = {
+        ...report,
+        outcome: "blocked",
+        summary: "QA could not record every prepared repository revision.",
+        blockingReason: "Repository inspectability is incomplete.",
+      };
+    }
 
     try {
       await this.runtimePolicy.verify(runtime);
@@ -129,10 +146,11 @@ export class CodexQaAgent implements QaAgent {
     return report;
   }
 
-  private async readRepositoryRevisions(
-    prepared: PreparedQaWorkspaces,
-  ): Promise<readonly QaRepositoryRevision[]> {
-    return Promise.all(
+  private async readRepositoryRevisions(prepared: PreparedQaWorkspaces): Promise<{
+    readonly repositories: readonly QaRepositoryRevision[];
+    readonly complete: boolean;
+  }> {
+    const revisions = await Promise.allSettled(
       PRODUCT_REPOSITORIES.map(async (repository) => {
         const path = prepared.repositories[repository]?.path;
 
@@ -155,6 +173,13 @@ export class CodexQaAgent implements QaAgent {
         return { repository, branch: branch || null, commit };
       }),
     );
+
+    return {
+      repositories: revisions.flatMap((revision) =>
+        revision.status === "fulfilled" ? [revision.value] : [],
+      ),
+      complete: revisions.every((revision) => revision.status === "fulfilled"),
+    };
   }
 
   private async readJournal(artifactDirectory: string): Promise<string | null> {
@@ -182,9 +207,7 @@ function appendFactoryPlaywrightMcpArguments(
     "--config",
     `mcp_servers.playwright.command=${JSON.stringify(process.execPath)}`,
     "--config",
-    `mcp_servers.playwright.env.PWTEST_SOCKETS_DIR=${JSON.stringify(
-      process.platform === "win32" ? tmpdir() : "/tmp",
-    )}`,
+    `mcp_servers.playwright.env.PWTEST_SOCKETS_DIR=${JSON.stringify("/tmp")}`,
     "--config",
     `mcp_servers.playwright.args=${JSON.stringify([
       PLAYWRIGHT_MCP_CLI_PATH,

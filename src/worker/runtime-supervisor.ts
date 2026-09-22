@@ -120,8 +120,15 @@ export function createProductRuntimeConfiguration(
   const stagingApiUrl = optionalUrl(environment.FACTORY_QA_STAGING_API_URL);
   const apiHealthPath = environment.FACTORY_QA_API_HEALTH_PATH ?? "/health";
 
-  if (!apiHealthPath.startsWith("/")) {
-    throw new Error("FACTORY_QA_API_HEALTH_PATH must start with /");
+  if (
+    !apiHealthPath.startsWith("/") ||
+    apiHealthPath.startsWith("//") ||
+    apiHealthPath.includes("?") ||
+    apiHealthPath.includes("#")
+  ) {
+    throw new Error(
+      "FACTORY_QA_API_HEALTH_PATH must be an absolute path without a query or fragment",
+    );
   }
 
   if ((stagingWebUrl === null) !== (stagingApiUrl === null)) {
@@ -135,7 +142,7 @@ export function createProductRuntimeConfiguration(
     },
     api: {
       url: "http://127.0.0.1:3000",
-      readinessUrl: `http://127.0.0.1:3000${apiHealthPath}`,
+      readinessUrl: composeHealthUrl("http://127.0.0.1:3000", apiHealthPath),
     },
   };
 
@@ -144,7 +151,7 @@ export function createProductRuntimeConfiguration(
         local,
         staging: {
           web: { url: stagingWebUrl, readinessUrl: stagingWebUrl },
-          api: { url: stagingApiUrl, readinessUrl: `${stagingApiUrl}${apiHealthPath}` },
+          api: { url: stagingApiUrl, readinessUrl: composeHealthUrl(stagingApiUrl, apiHealthPath) },
         },
       }
     : { local };
@@ -155,7 +162,20 @@ function optionalUrl(value: string | undefined): string | null {
     return null;
   }
 
-  return new URL(value).toString().replace(/\/$/u, "");
+  const url = new URL(value);
+
+  if (!["http:", "https:"].includes(url.protocol) || url.search || url.hash) {
+    throw new Error("Staging runtime URLs must use HTTP(S) without a query or fragment");
+  }
+
+  return url.toString().replace(/\/$/u, "");
+}
+
+function composeHealthUrl(base: string, healthPath: string): string {
+  const url = new URL(base);
+  url.pathname = `${url.pathname.replace(/\/$/u, "")}${healthPath}`;
+
+  return url.toString();
 }
 
 async function delay(milliseconds: number): Promise<void> {

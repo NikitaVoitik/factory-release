@@ -1,4 +1,3 @@
-import { tmpdir } from "node:os";
 import { describe, expect, it } from "vitest";
 import * as v from "valibot";
 import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launcher.ts";
@@ -144,9 +143,7 @@ describe("CodexQaAgent", () => {
       `mcp_servers.playwright.command=${JSON.stringify(process.execPath)}`,
     );
     expect(call?.args).toContain(
-      `mcp_servers.playwright.env.PWTEST_SOCKETS_DIR=${JSON.stringify(
-        process.platform === "win32" ? tmpdir() : "/tmp",
-      )}`,
+      `mcp_servers.playwright.env.PWTEST_SOCKETS_DIR=${JSON.stringify("/tmp")}`,
     );
     expect(playwrightArgs).toBeDefined();
 
