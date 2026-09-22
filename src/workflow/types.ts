@@ -1,4 +1,4 @@
-import type { PullRequestReference, TaskSide, TaskSource, TaskType } from "../tasks/task-input.ts";
+import type { PullRequestReference, TaskSource, TaskType } from "../tasks/task-input.ts";
 
 export type Complexity = "XS" | "S" | "S+" | "M" | "L" | "XL";
 
@@ -34,7 +34,6 @@ export interface Task {
   readonly summary: string | null;
   readonly description: string;
   readonly complexity: Complexity;
-  readonly side: TaskSide | null;
   readonly taskTypes: readonly TaskType[];
   readonly pullRequests: readonly (PullRequestReference & { readonly published?: boolean })[];
   readonly state: TaskState;

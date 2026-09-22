@@ -24,7 +24,6 @@ export const WORKER_LAUNCH_REQUEST_SCHEMA = v.object({
     summary: v.nullable(v.string()),
     description: v.string(),
     complexity: v.picklist(["XS", "S", "S+", "M", "L", "XL"]),
-    side: v.nullable(v.picklist(["Parser", "Back", "Front", "Product", "Design"])),
     taskTypes: v.array(
       v.picklist(["Bug", "Research", "Feature", "Improvement", "Idea", "Design System"]),
     ),

@@ -40,6 +40,7 @@ describe("CodexQaAgent", () => {
           "exec",
           "--cd",
           "/workspaces/qa-client",
+          "--skip-git-repo-check",
           "--sandbox",
           "workspace-write",
           "--add-dir",
@@ -184,7 +185,7 @@ describe("CodexQaAgent", () => {
     expect(prompt).toContain("Task ID: task-1");
     expect(prompt).toContain("Client runtime: local");
     expect(prompt).toContain("Backend runtime: staging (server and parser together)");
-    expect(prompt).toContain("QA mode: frontend");
+    expect(prompt).toContain("QA mode: full");
     expect(prompt).toContain("Use Playwright to exercise the web application");
     expect(prompt).toContain("Browser QA is UI-only");
     expect(prompt).toContain("Do not use Playwright APIRequestContext");
@@ -195,10 +196,9 @@ describe("CodexQaAgent", () => {
       "use PRODUCT_STAGING_QA_EMAIL and PRODUCT_STAGING_QA_PASSWORD from the process environment",
     );
     expect(prompt).toContain("Use the configured Playwright MCP tools for all browser interaction");
-    expect(prompt).not.toContain("Exercise the backend directly through API requests");
+    expect(prompt).toContain("Exercise the backend directly through API requests");
     expect(prompt).toContain("Web URL: http://client.test");
-    expect(prompt).toContain("API URL: unavailable to browser-only QA");
-    expect(prompt).not.toContain("API URL: http://api.test");
+    expect(prompt).toContain("API URL: http://api.test");
     expect(prompt).toContain(
       "Local artifact directory: /artifacts/task-task-1/attempt-qa-attempt-1",
     );
@@ -226,29 +226,6 @@ describe("CodexQaAgent", () => {
     expect(prompt).toContain(
       '{"outcome":"passed","summary":"Concise result summary.","blockingReason":null}',
     );
-  });
-
-  it("uses direct API testing for backend QA without browser instructions", () => {
-    const input = qaInput();
-
-    const prompt = createQaPrompt(
-      {
-        ...input,
-        request: {
-          ...input.request,
-          task: {
-            ...input.request.task,
-            side: "Back",
-          },
-        },
-      },
-      resolvedRuntime(),
-    );
-
-    expect(prompt).toContain("QA mode: backend");
-    expect(prompt).toContain("Exercise the backend directly through API requests");
-    expect(prompt).toContain("test parser-backed behavior only through the backend API");
-    expect(prompt).not.toContain("Use Playwright to exercise the web application");
   });
 });
 
@@ -370,7 +347,6 @@ function qaInput(): QaWorkerProcessInput {
         summary: "Board requests fail",
         description: "Cards must load.",
         complexity: "S",
-        side: "Front",
         taskTypes: ["Bug"],
         pullRequests: [
           {

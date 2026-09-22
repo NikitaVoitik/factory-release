@@ -260,7 +260,7 @@ describe("QA artifacts", () => {
           ...input,
           request: {
             ...input.request,
-            task: { ...input.request.task, side: "Back" },
+            task: input.request.task,
           },
         },
         report,
@@ -318,29 +318,6 @@ describe("QA artifacts", () => {
       });
     },
   );
-
-  it("does not require browser media for backend-only QA", async () => {
-    await withTemporaryAttempt(async (artifactDirectory) => {
-      const input = qaInput(artifactDirectory);
-
-      const finalized = await finalizeQaArtifacts(
-        {
-          ...input,
-          request: {
-            ...input.request,
-            task: { ...input.request.task, side: "Back" },
-          },
-        },
-        qaReport("passed"),
-      );
-
-      expect(finalized.deliveryReport.outcome).toBe("passed");
-      expect(finalized.report.evidence).toEqual({
-        status: "complete",
-        warnings: [],
-      });
-    });
-  });
 
   it("reports missing claimed evidence and ignores symlinks", async () => {
     await withTemporaryAttempt(async (artifactDirectory) => {
@@ -416,7 +393,6 @@ function qaInput(artifactDirectory: string): QaWorkerProcessInput {
         summary: "Board requests fail",
         description: "Cards must load.",
         complexity: "S",
-        side: "Front",
         taskTypes: ["Bug"],
         pullRequests: [
           {

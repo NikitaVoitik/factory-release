@@ -32,7 +32,6 @@ export function initializeTask(
       summary: input.summary ?? null,
       description: input.description,
       complexity: input.complexity,
-      side: input.side ?? null,
       taskTypes: input.taskTypes,
       pullRequests: (input.pullRequests ?? []).map((pullRequest) => ({
         ...pullRequest,

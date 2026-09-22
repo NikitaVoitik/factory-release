@@ -3,8 +3,6 @@ import { SOFTWARE_REPOSITORIES } from "./repositories.ts";
 
 export const TASK_SOURCES = ["notion", "cli"] as const;
 
-export const TASK_SIDES = ["Parser", "Back", "Front", "Product", "Design"] as const;
-
 export const TASK_TYPES = [
   "Bug",
   "Research",
@@ -26,7 +24,6 @@ export const TASK_INPUT_SCHEMA = v.pipe(
     summary: v.optional(v.string()),
     description: REQUIRED_TEXT,
     complexity: v.picklist(TASK_COMPLEXITIES),
-    side: v.optional(v.picklist(TASK_SIDES)),
     taskTypes: v.optional(v.array(v.picklist(TASK_TYPES)), []),
     pullRequests: v.optional(
       v.array(
@@ -52,8 +49,6 @@ export type TaskInput = Omit<ParsedTaskInput, "pullRequests"> & {
 };
 
 export type TaskSource = (typeof TASK_SOURCES)[number];
-
-export type TaskSide = (typeof TASK_SIDES)[number];
 
 export type TaskType = (typeof TASK_TYPES)[number];
 

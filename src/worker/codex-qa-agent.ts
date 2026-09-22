@@ -75,6 +75,7 @@ export class CodexQaAgent implements QaAgent {
       "exec",
       "--cd",
       prepared.agentPath,
+      "--skip-git-repo-check",
       "--sandbox",
       "workspace-write",
       "--add-dir",
@@ -153,9 +154,8 @@ function appendFactoryPlaywrightMcpArguments(
 export function createQaPrompt(input: QaWorkerProcessInput, runtime: ResolvedRuntime): string {
   const { task } = input.request;
   const summary = task.summary ?? "Not provided";
-  const side = task.side ?? "Not specified";
   const taskTypes = task.taskTypes.length > 0 ? task.taskTypes.join(", ") : "Not specified";
-  const qaMode = qaModeForTask(task);
+  const qaMode = qaModeForTask();
 
   return [
     "You are the independent QA worker for the factory.",
@@ -173,7 +173,6 @@ export function createQaPrompt(input: QaWorkerProcessInput, runtime: ResolvedRun
     `Title: ${task.title}`,
     `Summary: ${summary}`,
     `Complexity: ${task.complexity}`,
-    `Side: ${side}`,
     `Task types: ${taskTypes}`,
     `QA mode: ${qaMode}`,
     `Client runtime: ${input.runtimeSelection.client}`,

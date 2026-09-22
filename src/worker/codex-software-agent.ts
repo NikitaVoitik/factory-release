@@ -45,6 +45,7 @@ export class CodexSoftwareAgent implements SoftwareAgent {
       "exec",
       "--cd",
       prepared.path,
+      "--skip-git-repo-check",
       "--sandbox",
       "workspace-write",
       "--json",
@@ -94,6 +95,16 @@ export function createSoftwarePrompt(input: SoftwareWorkerProcessInput): string 
     `Summary: ${summary}`,
     `Complexity: ${task.complexity}`,
     `Task types: ${taskTypes}`,
+    `Existing pull requests: ${
+      task.pullRequests.length > 0
+        ? task.pullRequests
+            .map(
+              (pullRequest) =>
+                `${pullRequest.repository}: ${pullRequest.url} (${pullRequest.branch})`,
+            )
+            .join(", ")
+        : "None"
+    }`,
     "",
     "Task description:",
     "<task-description>",

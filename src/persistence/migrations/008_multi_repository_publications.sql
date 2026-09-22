@@ -3,7 +3,10 @@ CREATE TABLE pull_requests (
   task_id TEXT NOT NULL REFERENCES tasks(id),
   attempt_id TEXT REFERENCES attempts(id),
   kind TEXT NOT NULL CHECK (kind IN ('reference', 'publication')),
-  repository TEXT NOT NULL,
+  repository TEXT NOT NULL CHECK (repository IN (
+    'client', 'server', 'parser', 'social-data-package', 'admin_pannel',
+    'extension', 'signaling', 'lambdas', 'viral_scraper'
+  )),
   branch TEXT NOT NULL,
   url TEXT NOT NULL,
   created_at TEXT NOT NULL
@@ -30,8 +33,8 @@ SELECT
   updated_at
 FROM tasks
 WHERE pull_request_branch IS NOT NULL
-  AND pull_request_url IS NOT NULL
-  AND pull_request_url LIKE 'https://github.com/example-org/%/pull/%';
+   OR pull_request_url IS NOT NULL;
 
 ALTER TABLE tasks DROP COLUMN pull_request_branch;
 ALTER TABLE tasks DROP COLUMN pull_request_url;
+ALTER TABLE tasks DROP COLUMN side;

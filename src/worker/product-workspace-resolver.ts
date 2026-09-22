@@ -166,33 +166,6 @@ export function createProductWorkspaceResolver(
   return new ProductWorkspaceResolver(repositories, commandRunner);
 }
 
-export function repositoryFromPullRequestUrl(
-  pullRequestUrl: string | null,
-): ProductRepository | null {
-  if (!pullRequestUrl) {
-    return null;
-  }
-
-  const match =
-    /^https:\/\/github\.com\/example-org\/(client|server|parser|social-data-package)\/pull\/\d+\/?$/u.exec(
-      pullRequestUrl,
-    );
-
-  if (!match?.[1]) {
-    throw new Error(`Unsupported product pull request URL: ${pullRequestUrl}`);
-  }
-
-  switch (match[1]) {
-    case "client":
-    case "server":
-    case "parser":
-    case "social-data-package":
-      return match[1];
-    default:
-      throw new Error(`Unsupported product pull request URL: ${pullRequestUrl}`);
-  }
-}
-
 function requiredPath(
   prepared: Partial<Record<ProductRepository, PreparedRepository>>,
   repository: ProductRepository,

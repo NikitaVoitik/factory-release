@@ -65,7 +65,6 @@ describe("TaskStore", () => {
         summary: "The board remains blank",
         description: "## Expected\n\nThe board loads its cards.",
         complexity: "S+",
-        side: "Front",
         taskTypes: ["Bug", "Improvement"],
         pullRequests: [
           {
@@ -92,7 +91,6 @@ describe("TaskStore", () => {
           title: "Repair board loading",
           summary: "The board remains blank",
           description: "## Expected\n\nThe board loads its cards.",
-          side: "Front",
           taskTypes: ["Bug", "Improvement"],
           pullRequests: [
             {

@@ -124,7 +124,6 @@ function launchRequest(): LaunchRequest {
       summary: null,
       description: "Do the work",
       complexity: "S",
-      side: null,
       taskTypes: [],
       pullRequests: [],
       state: "software_queued",

@@ -1,7 +1,7 @@
 import { sql } from "drizzle-orm";
 import { check, index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 import type { Complexity, TaskState, WorkType } from "../task.ts";
-import { TASK_COMPLEXITIES, TASK_SIDES, TASK_SOURCES, type TaskType } from "../tasks/task-input.ts";
+import { TASK_COMPLEXITIES, TASK_SOURCES, type TaskType } from "../tasks/task-input.ts";
 import type { AttemptStatus, QueueEntryStatus } from "./types.ts";
 import type { QaReport } from "../worker/qa-report.ts";
 import { SOFTWARE_REPOSITORIES, type SoftwareRepositoryName } from "../tasks/repositories.ts";
@@ -45,7 +45,6 @@ export const tasks = sqliteTable(
     summary: text(),
     description: text().notNull(),
     complexity: text({ enum: COMPLEXITIES }).notNull(),
-    side: text({ enum: TASK_SIDES }),
     taskTypes: text("task_types", { mode: "json" }).$type<readonly TaskType[]>().notNull(),
     state: text({ enum: TASK_STATES }).notNull(),
     version: integer().notNull(),
@@ -136,6 +135,13 @@ export const pullRequests = sqliteTable(
       .on(table.taskId, table.repository)
       .where(sql`${table.kind} = 'publication'`),
     index("pull_requests_by_attempt").on(table.attemptId),
+    check(
+      "approved_pull_request_repository",
+      sql`${table.repository} IN (${sql.join(
+        SOFTWARE_REPOSITORIES.map((repository) => sql`${repository}`),
+        sql`, `,
+      )})`,
+    ),
   ],
 );
 

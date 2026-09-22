@@ -479,7 +479,7 @@ function assessEvidence(
   manifest: QaArtifactManifest,
 ): QaEvidenceAssessment {
   const warnings: string[] = [];
-  const mode = qaModeForTask(input.request.task);
+  const mode = qaModeForTask();
   const paths = new Set(manifest.artifacts.map((artifact) => artifact.path));
   const claimedPaths = new Set(verdict.checks.flatMap((check) => check.evidence));
   const missingPaths = [...claimedPaths].filter((path) => !paths.has(path));
@@ -523,7 +523,7 @@ function createPackagedReport(
     },
     attempt: {
       id: input.request.attemptId,
-      mode: qaModeForTask(input.request.task),
+      mode: qaModeForTask(),
       runtime: input.runtimeSelection,
     },
     verdict: {

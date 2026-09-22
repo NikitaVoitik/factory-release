@@ -135,7 +135,6 @@ export class NotionApiTaskSource implements NotionTaskSource {
       summary,
       description,
       complexity: selected(page, "Complexity"),
-      side: optionalSelected(page, "Side"),
       taskTypes: multiSelected(page, "Type of task "),
       pullRequests,
     };

@@ -33,25 +33,21 @@ const input = await readSoftwareWorkerInput();
 const agent = workspaceRoot
   ? new CodexSoftwareAgent(
       createProductSoftwareWorkspace(workspaceRoot),
-      new GitHubSoftwarePublisher(
-        process.env.FACTORY_PULL_REQUEST_BASE ?? "staging",
-        undefined,
-        async (publication) => {
-          if (!input.resultUrls.publication) {
-            throw new Error("Software publication result URL is required");
-          }
+      new GitHubSoftwarePublisher(undefined, async (publication) => {
+        if (!input.resultUrls.publication) {
+          throw new Error("Software publication result URL is required");
+        }
 
-          const response = await fetch(input.resultUrls.publication, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify(publication),
-          });
+        const response = await fetch(input.resultUrls.publication, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(publication),
+        });
 
-          if (!response.ok) {
-            throw new Error(`Coordinator rejected publication with status ${response.status}`);
-          }
-        },
-      ),
+        if (!response.ok) {
+          throw new Error(`Coordinator rejected publication with status ${response.status}`);
+        }
+      }),
       process.env.FACTORY_CODEX_EXECUTABLE ?? "codex",
       process.env.FACTORY_CODEX_MODEL,
       parseCodexReasoningEffort(process.env.FACTORY_CODEX_REASONING_EFFORT),

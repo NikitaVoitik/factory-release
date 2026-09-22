@@ -71,7 +71,6 @@ describe("NotionApiTaskSource", () => {
       description:
         "## Expected behavior\n\nCards load.\n> Preserve board order\n\n# Context\n\n### Checks\n\n- No console errors\n\n1. Open the board\n\n```bash\npnpm test\n```",
       complexity: "S+",
-      side: "Front",
       taskTypes: ["Bug", "Improvement"],
       pullRequests: [],
     });
@@ -345,7 +344,6 @@ describe("NotionApiTaskSource", () => {
     ["Summary", { type: "rich_text" }, "must be rich text"],
     ["Complexity", { type: "select", select: null }, "must be selected"],
     ["Complexity", { type: "title", select: { name: "S" } }, "must be a select"],
-    ["Side", { type: "rich_text", select: null }, "must be a select"],
     ["Type of task ", { type: "title", multi_select: [] }, "must be a multi-select"],
     ["GitHub Pull Requests", { type: "title", relation: [] }, "must be a relation"],
   ])("rejects invalid %s property data", async (name, replacement, expected) => {
@@ -409,10 +407,6 @@ function taskPage(pullRequests: readonly { readonly id: string }[]) {
         type: "select",
         select: { name: "S+" },
       },
-      Side: {
-        type: "select",
-        select: { name: "Front" },
-      },
       "Type of task ": {
         type: "multi_select",
         multi_select: [{ name: "Bug" }, { name: "Improvement" }],
@@ -465,7 +459,6 @@ function taskPageWithoutTask(): JsonFixture {
     properties: {
       Summary: page.properties.Summary,
       Complexity: page.properties.Complexity,
-      Side: page.properties.Side,
       "Type of task ": page.properties["Type of task "],
       "GitHub Pull Requests": page.properties["GitHub Pull Requests"],
     },

@@ -177,7 +177,6 @@ export class TaskStore {
             summary: created.task.summary,
             description: created.task.description,
             complexity: created.task.complexity,
-            side: created.task.side,
             taskTypes: created.task.taskTypes,
             state: created.task.state,
             version: created.task.version,
@@ -285,6 +284,7 @@ export class TaskStore {
             eq(attempts.id, attemptId),
             eq(attempts.taskId, taskId),
             eq(attempts.workType, "software"),
+            eq(attempts.status, "running"),
           ),
         )
         .get();
@@ -494,7 +494,6 @@ export class TaskStore {
       summary: taskRow.summary,
       description: taskRow.description,
       complexity: taskRow.complexity,
-      side: taskRow.side,
       taskTypes: taskRow.taskTypes,
       pullRequests: taskPullRequests,
       state: taskRow.state,

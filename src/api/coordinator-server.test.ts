@@ -29,7 +29,6 @@ describe("coordinator task API", () => {
           summary: "The board remains blank",
           description: "## Expected\n\nThe board loads its cards.",
           complexity: "S+",
-          side: "Front",
           taskTypes: ["Bug", "Improvement"],
           pullRequests: [
             {

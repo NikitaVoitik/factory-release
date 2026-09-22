@@ -229,7 +229,6 @@ function qaInput(): QaWorkerProcessInput {
         summary: "Board requests fail",
         description: "Cards must load.",
         complexity: "S",
-        side: "Front",
         taskTypes: ["Bug"],
         pullRequests: [
           {

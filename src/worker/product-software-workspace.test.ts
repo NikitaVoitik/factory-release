@@ -154,7 +154,6 @@ function input(): SoftwareWorkerProcessInput {
         summary: null,
         description: "Change all necessary products.",
         complexity: "S",
-        side: "Front",
         taskTypes: [],
         pullRequests: [],
         state: "implementing",

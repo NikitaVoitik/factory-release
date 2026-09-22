@@ -26,16 +26,13 @@ export interface SoftwarePublisher {
 }
 
 export class GitHubSoftwarePublisher implements SoftwarePublisher {
-  private readonly pullRequestBase: string;
   private readonly commandRunner: OutputCommandRunner;
   private readonly onPublished: (publication: SoftwarePublication) => Promise<void>;
 
   constructor(
-    pullRequestBase: string,
     commandRunner: OutputCommandRunner = new SpawnCommandRunner(),
     onPublished: (publication: SoftwarePublication) => Promise<void> = () => Promise.resolve(),
   ) {
-    this.pullRequestBase = pullRequestBase;
     this.commandRunner = commandRunner;
     this.onPublished = onPublished;
   }
@@ -44,13 +41,16 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
     repositories: readonly ChangedSoftwareRepository[],
     task: Task,
   ): Promise<PublishedSoftware> {
-    const publications = await Promise.all(
-      repositories.map(async (repository) => {
+    const publications = await repositories.reduce<Promise<SoftwarePublication[]>>(
+      async (pendingPublications, repository) => {
+        const completed = await pendingPublications;
         const publication = await this.publishRepository(repository, task);
+
         await this.onPublished(publication);
 
-        return publication;
-      }),
+        return [...completed, publication];
+      },
+      Promise.resolve([]),
     );
 
     return { publications };
@@ -71,17 +71,6 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
     const repositoryName = await this.repositoryName(repository.path);
     const branch = taskBranch(task.id);
 
-    const existingUrl = await this.commandRunner.read(
-      "gh",
-      ["pr", "view", branch, "--repo", repositoryName, "--json", "url", "--jq", ".url"],
-      "",
-    );
-
-    if (existingUrl) {
-      return { repository: changed.name, branch, url: existingUrl };
-    }
-
-    await this.runGit(repository.path, ["checkout", "-B", branch]);
     await this.runGit(repository.path, ["add", "--all"]);
     const staged = await this.readGit(repository.path, ["diff", "--cached", "--name-only"]);
 
@@ -93,7 +82,38 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
       ]);
     }
 
+    const remoteBranch = await this.readGit(repository.path, [
+      "ls-remote",
+      "--heads",
+      "origin",
+      `refs/heads/${branch}`,
+    ]);
+
+    if (remoteBranch) {
+      await this.runGit(repository.path, [
+        "fetch",
+        "origin",
+        `${branch}:refs/remotes/origin/${branch}`,
+      ]);
+      await this.runGit(repository.path, [
+        "merge",
+        "--strategy=ours",
+        "--no-edit",
+        `origin/${branch}`,
+      ]);
+    }
+
     await this.runGit(repository.path, ["push", "--set-upstream", "origin", branch]);
+
+    const existingUrl = await this.commandRunner.read(
+      "gh",
+      ["pr", "view", branch, "--repo", repositoryName, "--json", "url", "--jq", ".url"],
+      "",
+    );
+
+    if (existingUrl) {
+      return { repository: changed.name, branch, url: existingUrl };
+    }
 
     const pullRequestUrl = await this.commandRunner.read(
       "gh",
@@ -105,7 +125,7 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
         "--head",
         branch,
         "--base",
-        this.pullRequestBase,
+        pullRequestBase(changed.name),
         "--title",
         task.title,
         "--body",
@@ -151,6 +171,22 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
       throw new Error(`Git command failed: git -C ${repositoryPath} ${args.join(" ")}`);
     }
   }
+}
+
+export function pullRequestBase(repository: SoftwareRepositoryName): "main" | "staging" {
+  const bases: Record<SoftwareRepositoryName, "main" | "staging"> = {
+    client: "staging",
+    server: "staging",
+    parser: "staging",
+    lambdas: "staging",
+    viral_scraper: "staging",
+    "social-data-package": "main",
+    admin_pannel: "main",
+    extension: "main",
+    signaling: "main",
+  };
+
+  return bases[repository];
 }
 
 export function githubRepositoryName(remoteUrl: string): string | null {
