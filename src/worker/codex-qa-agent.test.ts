@@ -1,4 +1,6 @@
+import { tmpdir } from "node:os";
 import { describe, expect, it } from "vitest";
+import * as v from "valibot";
 import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launcher.ts";
 import type { QaWorkspaceResolver } from "./product-workspace-resolver.ts";
 import { CodexQaAgent, createQaPrompt } from "./codex-qa-agent.ts";
@@ -16,6 +18,7 @@ describe("CodexQaAgent", () => {
       runtimeSupervisor,
       "/usr/local/bin/codex",
       "gpt-5.6-luna",
+      "xhigh",
       {
         enabled: ["chrome-devtools", "node_repl"],
         disabled: ["context7"],
@@ -46,6 +49,8 @@ describe("CodexQaAgent", () => {
           "--model",
           "gpt-5.6-luna",
           "--config",
+          'model_reasoning_effort="xhigh"',
+          "--config",
           "mcp_servers.chrome-devtools.enabled=true",
           "--config",
           "mcp_servers.node_repl.enabled=true",
@@ -60,6 +65,51 @@ describe("CodexQaAgent", () => {
     expect(runtimeSupervisor.stopCount).toBe(1);
   });
 
+  it("launches the official Playwright MCP with attempt-scoped output", async () => {
+    const commandRunner = new RecordingOutputCommandRunner(passedVerdict());
+
+    const agent = new CodexQaAgent(
+      new RecordingWorkspaceResolver(),
+      new StaticRuntimeSupervisor(),
+      "codex",
+      undefined,
+      undefined,
+      { enabled: ["playwright"], disabled: [] },
+      commandRunner,
+      async () => PASSED_JOURNAL,
+      async () => "/artifacts/task-task-1/attempt-qa-attempt-1/internal/playwright-mcp.json",
+    );
+
+    await agent.run(qaInput());
+
+    const call = commandRunner.calls[0];
+
+    const playwrightArgs = call?.args.find((argument) =>
+      argument.startsWith("mcp_servers.playwright.args="),
+    );
+
+    expect(call?.args).toContain(
+      `mcp_servers.playwright.command=${JSON.stringify(process.execPath)}`,
+    );
+    expect(call?.args).toContain(
+      `mcp_servers.playwright.env.PWTEST_SOCKETS_DIR=${JSON.stringify(
+        process.platform === "win32" ? tmpdir() : "/tmp",
+      )}`,
+    );
+    expect(playwrightArgs).toBeDefined();
+
+    const args = v.parse(
+      v.array(v.string()),
+      JSON.parse(playwrightArgs?.split("=", 2)[1] ?? "null"),
+    );
+
+    expect(args).toEqual([
+      expect.stringMatching(/[/\\]node_modules[/\\]@playwright[/\\]mcp[/\\]cli\.js$/u),
+      "--config",
+      "/artifacts/task-task-1/attempt-qa-attempt-1/internal/playwright-mcp.json",
+    ]);
+  });
+
   it("allows a local run without PR context to use base workspaces", async () => {
     const input = qaInput();
     const workspaceResolver = new RecordingWorkspaceResolver();
@@ -70,6 +120,7 @@ describe("CodexQaAgent", () => {
       workspaceResolver,
       runtimeSupervisor,
       "codex",
+      undefined,
       undefined,
       undefined,
       commandRunner,
@@ -104,6 +155,7 @@ describe("CodexQaAgent", () => {
       workspaceResolver,
       runtimeSupervisor,
       "codex",
+      undefined,
       undefined,
       undefined,
       commandRunner,
@@ -153,17 +205,15 @@ describe("CodexQaAgent", () => {
       "Local artifact directory: /artifacts/task-task-1/attempt-qa-attempt-1",
     );
     expect(prompt).toContain("Do not run tests, test commands, or add regression tests");
-    expect(prompt).toContain(
-      "Playwright MCP session recorder collects console, network, snapshot, screenshot, and video evidence",
-    );
-    expect(prompt).toContain(
-      "Save MCP screenshots, page snapshots, console logs, and network logs",
-    );
+    expect(prompt).toContain("Browser video is recorded automatically");
+    expect(prompt).toContain("call browser_take_screenshot without a filename");
+    expect(prompt).toContain("factory organizes MCP output");
     expect(prompt).not.toContain("Run the relevant existing tests");
     expect(prompt).toContain("FACTORY_QA_ARTIFACT_DIR");
-    expect(prompt).toContain("qa-checks.jsonl");
+    expect(prompt).toContain("internal/qa-checks.jsonl");
     expect(prompt).toContain('"event":"check_started"');
     expect(prompt).toContain('"event":"check_completed"');
+    expect(prompt).toContain("Leave the evidence array empty");
     expect(prompt).toContain("Do not rewrite or delete earlier journal lines");
     expect(prompt).not.toContain("Parser URL:");
     expect(prompt).toContain("Pull request: https://github.com/product/client/pull/42");
@@ -217,7 +267,7 @@ const PASSED_JOURNAL = [
     recordedAt: "2026-04-20T10:01:00.000Z",
     status: "passed",
     observed: "The board loaded.",
-    evidence: ["screenshots/board.png"],
+    evidence: [],
   }),
 ].join("\n");
 

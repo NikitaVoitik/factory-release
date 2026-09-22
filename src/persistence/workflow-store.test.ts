@@ -632,6 +632,13 @@ function qaReport(outcome: "passed" | "failed" | "blocked"): QaReport {
     outcome,
     summary: `QA ${outcome}.`,
     blockingReason: outcome === "blocked" ? "QA was blocked." : null,
+    evidencePackage: {
+      status: "complete",
+      warnings: [],
+      directory: "/artifacts/task/task-attempt",
+      report: "report.json",
+      manifest: "manifest.json",
+    },
     checks: [
       {
         checkId: "task-check",

@@ -101,10 +101,27 @@ describe("coordinator task API", () => {
 
       const missingQaReport = await fetch(`${apiUrl}/tasks/absent/qa-report`);
 
-      const invalidQaReport = await fetch(
-        `${apiUrl}/tasks/absent/qa-attempts/attempt-1/passed`,
-        jsonRequest({ outcome: "passed" }),
-      );
+      const invalidQaReport = await fetch(`${apiUrl}/tasks/absent/qa-attempts/attempt-1/passed`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          outcome: "passed",
+          summary: "Legacy report without evidence metadata.",
+          blockingReason: null,
+          checks: [
+            {
+              checkId: "legacy-check",
+              name: "Legacy check",
+              status: "passed",
+              expected: "The behavior works.",
+              observed: "The behavior worked.",
+              evidence: [],
+              startedAt: "2026-04-20T10:00:00.000Z",
+              completedAt: "2026-04-20T10:01:00.000Z",
+            },
+          ],
+        }),
+      });
 
       const getCollection = await fetch(`${apiUrl}/tasks`);
 

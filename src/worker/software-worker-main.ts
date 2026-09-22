@@ -3,7 +3,7 @@ import {
   readSoftwareWorkerInput,
   runSoftwareWorker,
 } from "./software-worker.ts";
-import { parseCodexMcpConfiguration } from "./codex-mcp.ts";
+import { parseCodexMcpConfiguration, parseCodexReasoningEffort } from "./codex-mcp.ts";
 import { CodexSoftwareAgent } from "./codex-software-agent.ts";
 import { GitHubSoftwarePublisher } from "./software-publisher.ts";
 import * as v from "valibot";
@@ -36,6 +36,7 @@ const agent = workspaceRoot
       new GitHubSoftwarePublisher(process.env.FACTORY_PULL_REQUEST_BASE ?? "staging"),
       process.env.FACTORY_CODEX_EXECUTABLE ?? "codex",
       process.env.FACTORY_CODEX_MODEL,
+      parseCodexReasoningEffort(process.env.FACTORY_CODEX_REASONING_EFFORT),
       mcpConfiguration,
     )
   : new CommandSoftwareAgent(agentExecutable ?? "", agentArgs);

@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launcher.ts";
 import type { OutputCommandRunner } from "./command-runner.ts";
-import type { QaReport } from "./qa-report.ts";
+import type { FinalizedQaArtifacts } from "./qa-artifacts.ts";
+import type { QaAgentReport, QaReport } from "./qa-report.ts";
 import { CommandQaAgent, parseQaWorkerInput, runQaWorker, type QaAgent } from "./qa-worker.ts";
 
 describe("QA worker", () => {
@@ -11,6 +12,7 @@ describe("QA worker", () => {
     await runQaWorker(qaInput(), {
       agent: new StaticQaAgent(outcome),
       fetch: fetchMock,
+      finalizeArtifacts: passthroughFinalizer,
     });
 
     expect(fetchMock).toHaveBeenCalledWith(`http://coordinator.test/${outcome}`, {
@@ -30,6 +32,7 @@ describe("QA worker", () => {
         },
       },
       fetch: fetchMock,
+      finalizeArtifacts: passthroughFinalizer,
     });
 
     expect(fetchMock).toHaveBeenCalledWith("http://coordinator.test/blocked", {
@@ -40,6 +43,7 @@ describe("QA worker", () => {
         summary: "The QA agent failed before producing a valid report.",
         blockingReason: "The QA agent failed before producing a valid report.",
         checks: [],
+        evidencePackage: evidencePackage("complete"),
       }),
     });
   });
@@ -49,19 +53,20 @@ describe("QA worker", () => {
       runQaWorker(qaInput(), {
         agent: new StaticQaAgent("passed"),
         fetch: vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 409 })),
+        finalizeArtifacts: passthroughFinalizer,
       }),
     ).rejects.toThrow("Coordinator rejected QA worker result with status 409");
   });
 
   it("parses command outcomes and treats invalid output as blocked", async () => {
     const runner = new RecordingOutputCommandRunner([
-      JSON.stringify(qaReport("failed")),
+      JSON.stringify(qaAgentReport("failed")),
       "not-json",
     ]);
 
     const agent = new CommandQaAgent("qa-command", ["--json"], runner);
 
-    await expect(agent.run(qaInput())).resolves.toEqual(qaReport("failed"));
+    await expect(agent.run(qaInput())).resolves.toEqual(qaAgentReport("failed"));
     await expect(agent.run(qaInput())).resolves.toMatchObject({
       outcome: "blocked",
       blockingReason: "The QA command did not return a valid report.",
@@ -75,16 +80,97 @@ describe("QA worker", () => {
   it("parses process input", () => {
     expect(parseQaWorkerInput(JSON.stringify(qaInput()))).toEqual(qaInput());
   });
+
+  it("uses the evidence gate result without replacing a failed verdict", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 200 }));
+    const blockedForEvidence = qaReport("blocked");
+
+    await runQaWorker(qaInput(), {
+      agent: new StaticQaAgent("passed"),
+      fetch: fetchMock,
+      finalizeArtifacts: async (_input, verdict) => ({
+        ...(await passthroughFinalizer(_input, verdict)),
+        deliveryReport: blockedForEvidence,
+      }),
+    });
+
+    expect(fetchMock).toHaveBeenCalledWith("http://coordinator.test/blocked", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(blockedForEvidence),
+    });
+  });
+
+  it.each(["failed", "blocked"] as const)(
+    "preserves a %s verdict when evidence finalization crashes",
+    async (outcome) => {
+      const fetchMock = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(new Response(null, { status: 200 }));
+
+      await runQaWorker(qaInput(), {
+        agent: new StaticQaAgent(outcome),
+        fetch: fetchMock,
+        finalizeArtifacts: async () => {
+          throw new Error("disk unavailable");
+        },
+      });
+
+      expect(fetchMock).toHaveBeenCalledWith(`http://coordinator.test/${outcome}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ...qaAgentReport(outcome),
+          evidencePackage: evidencePackage("incomplete"),
+        }),
+      });
+    },
+  );
 });
 
+async function passthroughFinalizer(
+  _input: QaWorkerProcessInput,
+  verdict: QaAgentReport,
+): Promise<FinalizedQaArtifacts> {
+  return {
+    deliveryReport: {
+      ...verdict,
+      evidencePackage: evidencePackage("complete"),
+    },
+    manifest: {
+      schemaVersion: 1,
+      generatedAt: "2026-04-20T10:02:00.000Z",
+      artifacts: [],
+    },
+    report: {
+      schemaVersion: 1,
+      generatedAt: "2026-04-20T10:02:00.000Z",
+      task: {
+        id: "task-1",
+        title: "Repair board loading",
+        pullRequestUrl: "https://github.com/product/client/pull/42",
+        pullRequestBranch: "factory/task-1",
+      },
+      attempt: {
+        id: "qa-attempt-1",
+        mode: "frontend",
+        runtime: { client: "local", backend: "staging" },
+      },
+      verdict,
+      checks: [],
+      evidence: { status: "complete", warnings: [] },
+    },
+  };
+}
+
 class StaticQaAgent implements QaAgent {
-  private readonly report: QaReport;
+  private readonly report: QaAgentReport;
 
   constructor(outcome: "passed" | "failed" | "blocked") {
-    this.report = qaReport(outcome);
+    this.report = qaAgentReport(outcome);
   }
 
-  async run(): Promise<QaReport> {
+  async run(): Promise<QaAgentReport> {
     return this.report;
   }
 }
@@ -160,6 +246,13 @@ function qaInput(): QaWorkerProcessInput {
 
 function qaReport(outcome: "passed" | "failed" | "blocked"): QaReport {
   return {
+    ...qaAgentReport(outcome),
+    evidencePackage: evidencePackage("complete"),
+  };
+}
+
+function qaAgentReport(outcome: "passed" | "failed" | "blocked"): QaAgentReport {
+  return {
     outcome,
     summary: `QA ${outcome}.`,
     blockingReason: outcome === "blocked" ? "QA was blocked." : null,
@@ -175,5 +268,16 @@ function qaReport(outcome: "passed" | "failed" | "blocked"): QaReport {
         completedAt: "2026-04-20T10:01:00.000Z",
       },
     ],
+  };
+}
+
+function evidencePackage(status: "complete" | "incomplete"): QaReport["evidencePackage"] {
+  return {
+    status,
+    warnings:
+      status === "incomplete" ? ["The factory could not finalize the QA evidence package."] : [],
+    directory: "/artifacts/task-task-1/attempt-qa-attempt-1",
+    report: "report.json",
+    manifest: "manifest.json",
   };
 }

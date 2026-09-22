@@ -31,6 +31,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@playwright/mcp": "0.0.82",
     "better-sqlite3": "13.0.3",
     "drizzle-orm": "0.45.2",
     "valibot": "1.5.0"

@@ -95,27 +95,40 @@ describe("local software and QA flow", () => {
       {
         ...process.env,
         FACTORY_QA_AGENT_EXECUTABLE: process.execPath,
+        FACTORY_QA_ARTIFACT_ROOT: join(directory, "artifacts"),
         FACTORY_QA_AGENT_ARGS: JSON.stringify([
           "-e",
-          `process.stdin.resume(); process.stdin.on("end", () => console.log(${JSON.stringify(
-            JSON.stringify({
-              outcome: "passed",
-              summary: "The process boundary worked.",
-              blockingReason: null,
-              checks: [
-                {
-                  checkId: "process-boundary",
-                  name: "Process boundary",
-                  status: "passed",
-                  expected: "The QA subprocess reports its result.",
-                  observed: "The result reached the coordinator.",
-                  evidence: [],
-                  startedAt: "2026-04-20T10:00:00.000Z",
-                  completedAt: "2026-04-20T10:01:00.000Z",
-                },
-              ],
-            }),
-          )}))`,
+          [
+            'const fs = require("node:fs");',
+            'const path = require("node:path");',
+            "process.stdin.resume();",
+            'process.stdin.on("end", () => {',
+            '  for (const directory of ["screenshots", "video"]) {',
+            "    fs.mkdirSync(path.join(process.env.FACTORY_QA_ARTIFACT_DIR, directory), { recursive: true });",
+            "  }",
+            '  fs.writeFileSync(path.join(process.env.FACTORY_QA_ARTIFACT_DIR, "screenshots", "process.png"), "image");',
+            '  fs.writeFileSync(path.join(process.env.FACTORY_QA_ARTIFACT_DIR, "video", "process.webm"), "video");',
+            `  console.log(${JSON.stringify(
+              JSON.stringify({
+                outcome: "passed",
+                summary: "The process boundary worked.",
+                blockingReason: null,
+                checks: [
+                  {
+                    checkId: "process-boundary",
+                    name: "Process boundary",
+                    status: "passed",
+                    expected: "The QA subprocess reports its result.",
+                    observed: "The result reached the coordinator.",
+                    evidence: [],
+                    startedAt: "2026-04-20T10:00:00.000Z",
+                    completedAt: "2026-04-20T10:01:00.000Z",
+                  },
+                ],
+              }),
+            )});`,
+            "});",
+          ].join("\n"),
         ]),
       },
       qaWorkerExit.resolve,
@@ -158,6 +171,13 @@ describe("local software and QA flow", () => {
           outcome: "passed",
           summary: "The process boundary worked.",
           checks: [{ checkId: "process-boundary", status: "passed" }],
+          evidencePackage: {
+            status: "complete",
+            warnings: [],
+            directory: join(directory, "artifacts", "task-task-1", "attempt-qa-attempt-1"),
+            report: "report.json",
+            manifest: "manifest.json",
+          },
         },
       });
 

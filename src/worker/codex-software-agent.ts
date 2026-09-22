@@ -5,8 +5,10 @@ import type { SoftwareRepository } from "./git-repository.ts";
 import type { PublishedSoftware, SoftwarePublisher } from "./software-publisher.ts";
 import {
   appendCodexMcpArguments,
+  appendCodexReasoningEffortArgument,
   NO_MCP_OVERRIDES,
   type CodexMcpConfiguration,
+  type CodexReasoningEffort,
 } from "./codex-mcp.ts";
 
 export class CodexSoftwareAgent implements SoftwareAgent {
@@ -14,6 +16,7 @@ export class CodexSoftwareAgent implements SoftwareAgent {
   private readonly publisher: SoftwarePublisher;
   private readonly executable: string;
   private readonly model: string | undefined;
+  private readonly reasoningEffort: CodexReasoningEffort | undefined;
   private readonly mcpConfiguration: CodexMcpConfiguration;
   private readonly commandRunner: CommandRunner;
 
@@ -22,6 +25,7 @@ export class CodexSoftwareAgent implements SoftwareAgent {
     publisher: SoftwarePublisher,
     executable = "codex",
     model?: string,
+    reasoningEffort?: CodexReasoningEffort,
     mcpConfiguration: CodexMcpConfiguration = NO_MCP_OVERRIDES,
     commandRunner: CommandRunner = new SpawnCommandRunner(),
   ) {
@@ -29,6 +33,7 @@ export class CodexSoftwareAgent implements SoftwareAgent {
     this.publisher = publisher;
     this.executable = executable;
     this.model = model;
+    this.reasoningEffort = reasoningEffort;
     this.mcpConfiguration = mcpConfiguration;
     this.commandRunner = commandRunner;
   }
@@ -54,6 +59,7 @@ export class CodexSoftwareAgent implements SoftwareAgent {
       args.push("--model", this.model);
     }
 
+    appendCodexReasoningEffortArgument(args, this.reasoningEffort);
     appendCodexMcpArguments(args, this.mcpConfiguration);
 
     args.push("-");

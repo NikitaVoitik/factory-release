@@ -3,6 +3,7 @@ import {
   assembleQaReport,
   parseQaFinalVerdict,
   parseQaReport,
+  type QaEvidencePackage,
   type QaFinalVerdict,
 } from "./qa-report.ts";
 
@@ -151,6 +152,50 @@ describe("QA reports", () => {
     expect(parseQaFinalVerdict('{"outcome":"passed"}')).toBeNull();
     expect(parseQaFinalVerdict("not JSON")).toBeNull();
     expect(parseQaFinalVerdict(null)).toBeNull();
+  });
+
+  it("requires evidence-package metadata on delivered reports", () => {
+    const agentReport = assembleQaReport(
+      PASSED_VERDICT,
+      journal(
+        {
+          event: "check_started",
+          checkId: "check",
+          recordedAt: "2026-04-20T10:00:00.000Z",
+          name: "Check",
+          expected: "It works.",
+        },
+        {
+          event: "check_completed",
+          checkId: "check",
+          recordedAt: "2026-04-20T10:01:00.000Z",
+          status: "passed",
+          observed: "It worked.",
+          evidence: [],
+        },
+      ),
+    );
+
+    const evidencePackage: QaEvidencePackage = {
+      status: "complete",
+      warnings: [],
+      directory: "/artifacts/task/attempt",
+      report: "report.json",
+      manifest: "manifest.json",
+    };
+
+    expect(() => parseQaReport(JSON.stringify(agentReport))).toThrow("evidencePackage");
+    expect(
+      parseQaReport(
+        JSON.stringify({
+          ...agentReport,
+          evidencePackage,
+        }),
+      ),
+    ).toEqual({
+      ...agentReport,
+      evidencePackage,
+    });
   });
 });
 

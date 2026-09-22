@@ -1,0 +1,7 @@
+{
+  "capabilities": ["core", "core-navigation", "core-tabs", "core-input", "network", "devtools"],
+  "saveSession": true,
+  "console": {
+    "level": "info"
+  }
+}

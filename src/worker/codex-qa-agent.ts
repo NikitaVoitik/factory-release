@@ -1,53 +1,74 @@
 import { readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launcher.ts";
 import {
   appendCodexMcpArguments,
+  appendCodexReasoningEffortArgument,
   NO_MCP_OVERRIDES,
+  type CodexReasoningEffort,
   type CodexMcpConfiguration,
 } from "./codex-mcp.ts";
 import type { QaWorkspaceResolver } from "./product-workspace-resolver.ts";
 import { SpawnCommandRunner, type OutputCommandRunner } from "./command-runner.ts";
 import type { QaAgent } from "./qa-worker.ts";
+import { prepareQaArtifactDirectory } from "./qa-artifacts.ts";
 import { qaModeForTask } from "./qa-mode.ts";
 import {
   assembleQaReport,
   parseQaFinalVerdict,
   QA_CHECK_JOURNAL_FILENAME,
-  type QaReport,
+  type QaAgentReport,
 } from "./qa-report.ts";
 import type { ResolvedRuntime, RuntimeSupervisor } from "./runtime-supervisor.ts";
 
 type ReadTextFile = (path: string) => Promise<string>;
+
+type PrepareArtifacts = (artifactDirectory: string, baseConfigPath: string) => Promise<string>;
+
+const PLAYWRIGHT_MCP_CONFIG_PATH = fileURLToPath(
+  new URL("../../tools/playwright-mcp.json", import.meta.url),
+);
+
+const PLAYWRIGHT_MCP_CLI_PATH = fileURLToPath(
+  new URL("../../node_modules/@playwright/mcp/cli.js", import.meta.url),
+);
 
 export class CodexQaAgent implements QaAgent {
   private readonly workspaceResolver: QaWorkspaceResolver;
   private readonly runtimeSupervisor: RuntimeSupervisor;
   private readonly executable: string;
   private readonly model: string | undefined;
+  private readonly reasoningEffort: CodexReasoningEffort | undefined;
   private readonly mcpConfiguration: CodexMcpConfiguration;
   private readonly commandRunner: OutputCommandRunner;
   private readonly readTextFile: ReadTextFile;
+  private readonly prepareArtifacts: PrepareArtifacts;
 
   constructor(
     workspaceResolver: QaWorkspaceResolver,
     runtimeSupervisor: RuntimeSupervisor,
     executable = "codex",
     model?: string,
+    reasoningEffort?: CodexReasoningEffort,
     mcpConfiguration: CodexMcpConfiguration = NO_MCP_OVERRIDES,
     commandRunner: OutputCommandRunner = new SpawnCommandRunner(),
     readTextFile: ReadTextFile = (path) => readFile(path, "utf8"),
+    prepareArtifacts: PrepareArtifacts = prepareQaArtifactDirectory,
   ) {
     this.workspaceResolver = workspaceResolver;
     this.runtimeSupervisor = runtimeSupervisor;
     this.executable = executable;
     this.model = model;
+    this.reasoningEffort = reasoningEffort;
     this.mcpConfiguration = mcpConfiguration;
     this.commandRunner = commandRunner;
     this.readTextFile = readTextFile;
+    this.prepareArtifacts = prepareArtifacts;
   }
 
-  async run(input: QaWorkerProcessInput): Promise<QaReport> {
+  async run(input: QaWorkerProcessInput): Promise<QaAgentReport> {
     const prepared = await this.workspaceResolver.prepare(input);
 
     const args = [
@@ -66,7 +87,13 @@ export class CodexQaAgent implements QaAgent {
       args.push("--model", this.model);
     }
 
+    const playwrightConfigPath = this.mcpConfiguration.enabled.includes("playwright")
+      ? await this.prepareArtifacts(input.artifactDirectory, PLAYWRIGHT_MCP_CONFIG_PATH)
+      : undefined;
+
+    appendCodexReasoningEffortArgument(args, this.reasoningEffort);
     appendCodexMcpArguments(args, this.mcpConfiguration);
+    appendFactoryPlaywrightMcpArguments(args, playwrightConfigPath);
     args.push("-");
 
     const runtime = await this.runtimeSupervisor.start(input.runtimeSelection);
@@ -97,6 +124,30 @@ export class CodexQaAgent implements QaAgent {
       throw error;
     }
   }
+}
+
+function appendFactoryPlaywrightMcpArguments(
+  args: string[],
+  playwrightConfigPath: string | undefined,
+): void {
+  if (!playwrightConfigPath) {
+    return;
+  }
+
+  args.push(
+    "--config",
+    `mcp_servers.playwright.command=${JSON.stringify(process.execPath)}`,
+    "--config",
+    `mcp_servers.playwright.env.PWTEST_SOCKETS_DIR=${JSON.stringify(
+      process.platform === "win32" ? tmpdir() : "/tmp",
+    )}`,
+    "--config",
+    `mcp_servers.playwright.args=${JSON.stringify([
+      PLAYWRIGHT_MCP_CLI_PATH,
+      "--config",
+      playwrightConfigPath,
+    ])}`,
+  );
 }
 
 export function createQaPrompt(input: QaWorkerProcessInput, runtime: ResolvedRuntime): string {
@@ -148,9 +199,9 @@ export function createQaPrompt(input: QaWorkerProcessInput, runtime: ResolvedRun
           "- Use the configured Playwright MCP tools for all browser interaction and evidence. Do not write or run ad hoc browser automation scripts.",
           "- In full QA mode, keep direct API checks separate from browser checks; never use them to set up or prove browser behavior.",
           "- Capture browser console errors and failed network requests relevant to the task.",
-          "- The configured Playwright MCP session recorder collects console, network, snapshot, screenshot, and video evidence automatically; do not recreate those collectors in scripts.",
-          `- Save MCP screenshots, page snapshots, console logs, and network logs under ${input.artifactDirectory}.`,
-          "- Do not claim video evidence unless the configured MCP surface actually provides a recording.",
+          "- Browser video is recorded automatically. Before completing each check, call browser_take_screenshot without a filename so MCP saves it in the attempt output directory.",
+          "- Use browser_snapshot when it helps explain the observed state. Do not provide custom output filenames.",
+          "- The factory organizes MCP output and builds the final evidence manifest after the browser closes.",
           "- FACTORY_QA_ARTIFACT_DIR points to that same attempt-specific directory.",
         ]
       : []),
@@ -166,8 +217,8 @@ export function createQaPrompt(input: QaWorkerProcessInput, runtime: ResolvedRun
     `- Append exactly one JSON object per line to ${join(input.artifactDirectory, QA_CHECK_JOURNAL_FILENAME)} as each check happens.`,
     '- Before a check, append: {"event":"check_started","checkId":"stable-id","recordedAt":"ISO-8601 timestamp","name":"concise name","expected":"expected behavior"}',
     '- Immediately after it, append: {"event":"check_completed","checkId":"same-id","recordedAt":"ISO-8601 timestamp","status":"passed|failed|blocked","observed":"what happened","evidence":["relative/path"]}',
-    "- Evidence entries must be paths relative to the attempt artifact directory. Use an empty array when no file supports the check.",
-    "- Do not rewrite or delete earlier journal lines. Do not export, move, or recreate Playwright recorder evidence.",
+    "- Leave the evidence array empty. The factory associates captured files with checks and assigns stable evidence IDs after the run.",
+    "- Do not rewrite or delete earlier journal lines. Do not export, move, rename, or recreate Playwright evidence.",
     "",
     "Task description:",
     "<task-description>",
@@ -183,7 +234,7 @@ export function createQaPrompt(input: QaWorkerProcessInput, runtime: ResolvedRun
     "- Never modify infrastructure code or configuration.",
     "- Do not update Notion, merge, commit, push, or open pull requests.",
     "- Do not delete or clean up boards, profiles, or other test data — the factory handles that.",
-    "- Do not save or export evidence files — the configured Playwright MCP session recorder captures everything automatically.",
+    "- Do not manually save or export evidence files. Use the configured MCP capture tools and let the factory package their output.",
     "",
     "Your final response must be exactly one JSON object with no Markdown or extra text:",
     '{"outcome":"passed","summary":"Concise result summary.","blockingReason":null}',

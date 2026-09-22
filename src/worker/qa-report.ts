@@ -2,7 +2,7 @@ import { isAbsolute as isPosixAbsolute } from "node:path/posix";
 import { isAbsolute as isWindowsAbsolute } from "node:path/win32";
 import * as v from "valibot";
 
-export const QA_CHECK_JOURNAL_FILENAME = "qa-checks.jsonl";
+export const QA_CHECK_JOURNAL_FILENAME = "internal/qa-checks.jsonl";
 
 const REQUIRED_TEXT = v.pipe(v.string(), v.regex(/\S/u, "Must contain non-whitespace text"));
 
@@ -56,7 +56,15 @@ export const QA_CHECK_SCHEMA = v.strictObject({
   completedAt: v.nullable(ISO_TIMESTAMP),
 });
 
-export const QA_REPORT_SCHEMA = v.pipe(
+export const QA_EVIDENCE_PACKAGE_SCHEMA = v.strictObject({
+  status: v.picklist(["complete", "incomplete"]),
+  warnings: v.array(REQUIRED_TEXT),
+  directory: REQUIRED_TEXT,
+  report: v.literal("report.json"),
+  manifest: v.literal("manifest.json"),
+});
+
+export const QA_AGENT_REPORT_SCHEMA = v.pipe(
   v.strictObject({
     outcome: v.picklist(["passed", "failed", "blocked"]),
     summary: REQUIRED_TEXT,
@@ -64,14 +72,21 @@ export const QA_REPORT_SCHEMA = v.pipe(
     checks: v.array(QA_CHECK_SCHEMA),
   }),
   v.check(
-    (report) =>
-      report.outcome === "blocked"
-        ? report.blockingReason !== null
-        : report.blockingReason === null &&
-          report.checks.length > 0 &&
-          (report.outcome === "passed"
-            ? report.checks.every((check) => check.status === "passed")
-            : report.checks.some((check) => check.status === "failed")),
+    (report) => reportOutcomeAgrees(report),
+    "QA report outcome must agree with its checks and blocking reason",
+  ),
+);
+
+export const QA_REPORT_SCHEMA = v.pipe(
+  v.strictObject({
+    outcome: v.picklist(["passed", "failed", "blocked"]),
+    summary: REQUIRED_TEXT,
+    blockingReason: v.nullable(REQUIRED_TEXT),
+    checks: v.array(QA_CHECK_SCHEMA),
+    evidencePackage: QA_EVIDENCE_PACKAGE_SCHEMA,
+  }),
+  v.check(
+    (report) => reportOutcomeAgrees(report),
     "QA report outcome must agree with its checks and blocking reason",
   ),
 );
@@ -79,6 +94,10 @@ export const QA_REPORT_SCHEMA = v.pipe(
 export type QaFinalVerdict = v.InferOutput<typeof QA_FINAL_VERDICT_SCHEMA>;
 
 export type QaCheck = v.InferOutput<typeof QA_CHECK_SCHEMA>;
+
+export type QaEvidencePackage = v.InferOutput<typeof QA_EVIDENCE_PACKAGE_SCHEMA>;
+
+export type QaAgentReport = v.InferOutput<typeof QA_AGENT_REPORT_SCHEMA>;
 
 export type QaReport = v.InferOutput<typeof QA_REPORT_SCHEMA>;
 
@@ -101,7 +120,7 @@ export function parseQaFinalVerdict(output: string | null): QaFinalVerdict | nul
 export function assembleQaReport(
   verdict: QaFinalVerdict | null,
   serializedJournal: string | null,
-): QaReport {
+): QaAgentReport {
   const checks = parseQaCheckJournal(serializedJournal);
 
   if (!verdict) {
@@ -148,14 +167,18 @@ export function assembleQaReport(
     );
   }
 
-  return v.parse(QA_REPORT_SCHEMA, { ...verdict, checks });
+  return v.parse(QA_AGENT_REPORT_SCHEMA, { ...verdict, checks });
+}
+
+export function parseQaAgentReport(serialized: string): QaAgentReport {
+  return v.parse(QA_AGENT_REPORT_SCHEMA, JSON.parse(serialized));
 }
 
 export function parseQaReport(serialized: string): QaReport {
   return v.parse(QA_REPORT_SCHEMA, JSON.parse(serialized));
 }
 
-export function createBlockedQaReport(reason: string): QaReport {
+export function createBlockedQaReport(reason: string): QaAgentReport {
   return blockedReport(reason, reason, []);
 }
 
@@ -244,11 +267,26 @@ function blockedReport(
   summary: string,
   blockingReason: string,
   checks: readonly QaCheck[],
-): QaReport {
-  return v.parse(QA_REPORT_SCHEMA, {
+): QaAgentReport {
+  return v.parse(QA_AGENT_REPORT_SCHEMA, {
     outcome: "blocked",
     summary,
     blockingReason,
     checks,
   });
+}
+
+function reportOutcomeAgrees(report: {
+  readonly outcome: "passed" | "failed" | "blocked";
+  readonly summary: string;
+  readonly blockingReason: string | null;
+  readonly checks: QaCheck[];
+}): boolean {
+  return report.outcome === "blocked"
+    ? report.blockingReason !== null
+    : report.blockingReason === null &&
+        report.checks.length > 0 &&
+        (report.outcome === "passed"
+          ? report.checks.every((check) => check.status === "passed")
+          : report.checks.some((check) => check.status === "failed"));
 }

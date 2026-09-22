@@ -2,7 +2,8 @@ import { mkdir } from "node:fs/promises";
 import * as v from "valibot";
 import { createProductWorkspaceResolver } from "./product-workspace-resolver.ts";
 import { CodexQaAgent } from "./codex-qa-agent.ts";
-import { parseCodexMcpConfiguration } from "./codex-mcp.ts";
+import { parseCodexMcpConfiguration, parseCodexReasoningEffort } from "./codex-mcp.ts";
+import { finalizeQaArtifacts } from "./qa-artifacts.ts";
 import { CommandQaAgent, readQaWorkerInput, runQaWorker } from "./qa-worker.ts";
 import {
   createProductRuntimeConfiguration,
@@ -34,6 +35,7 @@ const agent = workspaceRoot
       ),
       process.env.FACTORY_QA_CODEX_EXECUTABLE ?? "codex",
       process.env.FACTORY_QA_CODEX_MODEL,
+      parseCodexReasoningEffort(process.env.FACTORY_QA_CODEX_REASONING_EFFORT),
       parseCodexMcpConfiguration(
         process.env.FACTORY_QA_CODEX_ENABLED_MCPS,
         process.env.FACTORY_QA_CODEX_DISABLED_MCPS,
@@ -50,4 +52,5 @@ process.env.FACTORY_QA_ARTIFACT_DIR = input.artifactDirectory;
 await runQaWorker(input, {
   agent,
   fetch,
+  finalizeArtifacts: finalizeQaArtifacts,
 });

@@ -5,33 +5,71 @@ import {
   type QaWorkerProcessInput,
 } from "../dispatcher/local-qa-process-launcher.ts";
 import { SpawnCommandRunner, type OutputCommandRunner } from "./command-runner.ts";
-import { createBlockedQaReport, parseQaReport, type QaReport } from "./qa-report.ts";
+import {
+  createBlockedQaReport,
+  parseQaAgentReport,
+  type QaAgentReport,
+  type QaReport,
+} from "./qa-report.ts";
+import type { FinalizedQaArtifacts } from "./qa-artifacts.ts";
 
 export interface QaAgent {
-  run(input: QaWorkerProcessInput): Promise<QaReport>;
+  run(input: QaWorkerProcessInput): Promise<QaAgentReport>;
 }
 
 export interface QaWorkerDependencies {
   readonly agent: QaAgent;
   readonly fetch: typeof fetch;
+  readonly finalizeArtifacts: (
+    input: QaWorkerProcessInput,
+    verdict: QaAgentReport,
+  ) => Promise<FinalizedQaArtifacts>;
 }
 
 export async function runQaWorker(
   input: QaWorkerProcessInput,
   dependencies: QaWorkerDependencies,
 ): Promise<void> {
-  let report: QaReport;
+  let verdict: QaAgentReport;
 
   try {
-    report = await dependencies.agent.run(input);
+    verdict = await dependencies.agent.run(input);
   } catch {
-    report = createBlockedQaReport("The QA agent failed before producing a valid report.");
+    verdict = createBlockedQaReport("The QA agent failed before producing a valid report.");
   }
 
-  const response = await dependencies.fetch(input.resultUrls[report.outcome], {
+  let deliveryReport: QaReport;
+
+  try {
+    const finalized = await dependencies.finalizeArtifacts(input, verdict);
+
+    deliveryReport = finalized.deliveryReport;
+  } catch {
+    const warning = "The factory could not finalize the QA evidence package.";
+
+    const publishableReport =
+      verdict.outcome === "passed"
+        ? createBlockedQaReport(
+            "QA produced a passing verdict, but the factory could not finalize its evidence package.",
+          )
+        : verdict;
+
+    deliveryReport = {
+      ...publishableReport,
+      evidencePackage: {
+        status: "incomplete",
+        warnings: [warning],
+        directory: input.artifactDirectory,
+        report: "report.json",
+        manifest: "manifest.json",
+      },
+    };
+  }
+
+  const response = await dependencies.fetch(input.resultUrls[deliveryReport.outcome], {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(report),
+    body: JSON.stringify(deliveryReport),
   });
 
   if (!response.ok) {
@@ -54,11 +92,11 @@ export class CommandQaAgent implements QaAgent {
     this.commandRunner = commandRunner;
   }
 
-  async run(input: QaWorkerProcessInput): Promise<QaReport> {
+  async run(input: QaWorkerProcessInput): Promise<QaAgentReport> {
     const output = await this.commandRunner.read(this.executable, this.args, JSON.stringify(input));
 
     try {
-      return parseQaReport(output ?? "null");
+      return parseQaAgentReport(output ?? "null");
     } catch {
       return createBlockedQaReport("The QA command did not return a valid report.");
     }

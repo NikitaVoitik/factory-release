@@ -228,7 +228,7 @@ describe("NotionApiTaskSource", () => {
     ]);
   });
 
-  it("rejects an empty task description", async () => {
+  it("uses the task summary when unsupported blocks produce no description", async () => {
     const source = new NotionApiTaskSource("secret-token", async (input) => {
       const url = new Request(input).url;
 
@@ -237,7 +237,32 @@ describe("NotionApiTaskSource", () => {
         : jsonResponse({ results: [], has_more: false, next_cursor: null });
     });
 
-    await expect(source.fetchTask(PAGE_URL)).rejects.toThrow("Notion task description is empty");
+    await expect(source.fetchTask(PAGE_URL)).resolves.toMatchObject({
+      description: "Board requests fail",
+    });
+  });
+
+  it("uses the task title when unsupported blocks and the summary are empty", async () => {
+    const source = new NotionApiTaskSource("secret-token", async (input) => {
+      const url = new Request(input).url;
+
+      return url.includes("/v1/pages/")
+        ? jsonResponse(
+            taskPageWithProperty("Summary", {
+              type: "rich_text",
+              rich_text: [],
+            }),
+          )
+        : jsonResponse({
+            results: [block("unsupported", "unsupported", "")],
+            has_more: false,
+            next_cursor: null,
+          });
+    });
+
+    await expect(source.fetchTask(PAGE_URL)).resolves.toMatchObject({
+      description: "Repair board loading",
+    });
   });
 
   it("ignores empty nested content when the task has a description", async () => {

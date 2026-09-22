@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { SoftwareWorkerProcessInput } from "../dispatcher/local-software-process-launcher.ts";
 import type { CommandRunner } from "./command-runner.ts";
 import { CodexSoftwareAgent, createSoftwarePrompt } from "./codex-software-agent.ts";
-import { parseCodexMcpConfiguration } from "./codex-mcp.ts";
+import { parseCodexMcpConfiguration, parseCodexReasoningEffort } from "./codex-mcp.ts";
 import type { PreparedRepository, SoftwareRepository } from "./git-repository.ts";
 import type { PublishedSoftware, SoftwarePublisher } from "./software-publisher.ts";
 
@@ -16,6 +16,7 @@ describe("CodexSoftwareAgent", () => {
       new StaticSoftwarePublisher(),
       "/usr/local/bin/codex",
       "gpt-5.4",
+      "medium",
       {
         enabled: ["context7"],
         disabled: ["chrome-devtools", "sentry"],
@@ -42,6 +43,8 @@ describe("CodexSoftwareAgent", () => {
           "--model",
           "gpt-5.4",
           "--config",
+          'model_reasoning_effort="medium"',
+          "--config",
           "mcp_servers.context7.enabled=true",
           "--config",
           "mcp_servers.chrome-devtools.enabled=false",
@@ -64,6 +67,7 @@ describe("CodexSoftwareAgent", () => {
       new StaticSoftwareRepository("/workspaces/server"),
       new StaticSoftwarePublisher(),
       "codex",
+      undefined,
       undefined,
       undefined,
       commandRunner,
@@ -89,6 +93,13 @@ describe("CodexSoftwareAgent", () => {
     expect(() => parseCodexMcpConfiguration("context7.enabled=false", undefined)).toThrow(
       "Invalid Codex MCP name",
     );
+  });
+
+  it("parses supported Codex reasoning efforts", () => {
+    expect(parseCodexReasoningEffort("xhigh")).toBe("xhigh");
+    expect(parseCodexReasoningEffort("medium")).toBe("medium");
+    expect(parseCodexReasoningEffort(undefined)).toBeUndefined();
+    expect(() => parseCodexReasoningEffort("extreme")).toThrow("Invalid type");
   });
 
   it("builds the implementation prompt from the task snapshot", () => {

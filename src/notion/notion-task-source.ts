@@ -106,13 +106,15 @@ export class NotionApiTaskSource implements NotionTaskSource {
 
     const pullRequest = await this.latestPullRequest(page);
 
-    const description = await this.readPageMarkdown(page.id);
+    const pageTitle = title(page, "Task");
+    const summary = optionalRichText(page, "Summary");
+    const description = await this.readPageMarkdown(page.id, summary?.trim() || pageTitle);
 
     const input = {
       source: "notion",
       sourceId: page.id,
-      title: title(page, "Task"),
-      summary: optionalRichText(page, "Summary"),
+      title: pageTitle,
+      summary,
       description,
       complexity: selected(page, "Complexity"),
       side: optionalSelected(page, "Side"),
@@ -144,14 +146,10 @@ export class NotionApiTaskSource implements NotionTaskSource {
     });
   }
 
-  private async readPageMarkdown(pageId: string): Promise<string> {
+  private async readPageMarkdown(pageId: string, fallback: string): Promise<string> {
     const markdown = await this.renderPageMarkdown(pageId);
 
-    if (!markdown) {
-      throw new Error("Notion task description is empty");
-    }
-
-    return markdown;
+    return markdown || fallback;
   }
 
   private async renderPageMarkdown(pageId: string): Promise<string> {

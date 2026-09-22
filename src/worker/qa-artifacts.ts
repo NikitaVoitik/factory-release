@@ -1,0 +1,695 @@
+import { createHash } from "node:crypto";
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
+import * as v from "valibot";
+import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launcher.ts";
+import { qaModeForTask } from "./qa-mode.ts";
+import {
+  createBlockedQaReport,
+  type QaAgentReport,
+  type QaCheck,
+  type QaEvidencePackage,
+  type QaReport,
+} from "./qa-report.ts";
+
+export const QA_MANIFEST_FILENAME = "manifest.json";
+
+export const QA_REPORT_JSON_FILENAME = "report.json";
+
+export const QA_REPORT_MARKDOWN_FILENAME = "report.md";
+
+const PLAYWRIGHT_OUTPUT_DIRECTORY = "internal/playwright-output";
+
+const PLAYWRIGHT_CONFIG_FILENAME = "internal/playwright-mcp.json";
+
+const PLAYWRIGHT_NETWORK_HAR_FILENAME = "internal/network.har";
+
+const NETWORK_DIAGNOSTICS_FILENAME = "diagnostics/network.jsonl";
+
+const REPORT_FILES = new Set([
+  QA_MANIFEST_FILENAME,
+  QA_REPORT_JSON_FILENAME,
+  QA_REPORT_MARKDOWN_FILENAME,
+]);
+
+const PLAYWRIGHT_BASE_CONFIG_SCHEMA = v.strictObject({
+  capabilities: v.array(v.string()),
+  saveSession: v.boolean(),
+  console: v.strictObject({
+    level: v.picklist(["error", "warning", "info", "debug"]),
+  }),
+});
+
+const HAR_SCHEMA = v.object({
+  log: v.object({
+    entries: v.array(
+      v.object({
+        startedDateTime: v.string(),
+        time: v.number(),
+        request: v.object({
+          method: v.string(),
+          url: v.string(),
+        }),
+        response: v.object({
+          status: v.number(),
+          statusText: v.string(),
+          content: v.optional(
+            v.object({
+              mimeType: v.optional(v.string()),
+            }),
+          ),
+        }),
+      }),
+    ),
+  }),
+});
+
+export type QaArtifactKind =
+  "console" | "internal" | "network" | "other" | "screenshot" | "session" | "snapshot" | "video";
+
+const DEDUPLICATED_ARTIFACT_KINDS = new Set<QaArtifactKind>([
+  "console",
+  "network",
+  "screenshot",
+  "snapshot",
+  "video",
+]);
+
+export interface QaArtifact {
+  readonly id: string;
+  readonly kind: QaArtifactKind;
+  readonly path: string;
+  readonly bytes: number;
+  readonly sha256: string;
+  readonly createdAt: string;
+  readonly capturedAt: readonly string[];
+}
+
+export interface QaArtifactManifest {
+  readonly schemaVersion: 1;
+  readonly generatedAt: string;
+  readonly artifacts: readonly QaArtifact[];
+}
+
+export interface QaEvidenceAssessment {
+  readonly status: "complete" | "incomplete";
+  readonly warnings: readonly string[];
+}
+
+export interface QaPackagedCheck extends Omit<QaCheck, "evidence"> {
+  readonly evidenceIds: readonly string[];
+}
+
+export interface QaPackagedReport {
+  readonly schemaVersion: 1;
+  readonly generatedAt: string;
+  readonly task: {
+    readonly id: string;
+    readonly title: string;
+    readonly pullRequestUrl: string | null;
+    readonly pullRequestBranch: string | null;
+  };
+  readonly attempt: {
+    readonly id: string;
+    readonly mode: ReturnType<typeof qaModeForTask>;
+    readonly runtime: QaWorkerProcessInput["runtimeSelection"];
+  };
+  readonly verdict: Pick<QaAgentReport, "outcome" | "summary" | "blockingReason">;
+  readonly checks: readonly QaPackagedCheck[];
+  readonly evidence: QaEvidenceAssessment;
+}
+
+export interface FinalizedQaArtifacts {
+  readonly deliveryReport: QaReport;
+  readonly manifest: QaArtifactManifest;
+  readonly report: QaPackagedReport;
+}
+
+export async function prepareQaArtifactDirectory(
+  artifactDirectory: string,
+  basePlaywrightConfigPath: string,
+): Promise<string> {
+  const directories = [
+    "diagnostics",
+    "internal",
+    PLAYWRIGHT_OUTPUT_DIRECTORY,
+    "screenshots",
+    "snapshots",
+    "video",
+  ];
+
+  await Promise.all(
+    directories.map((directory) => mkdir(join(artifactDirectory, directory), { recursive: true })),
+  );
+
+  const baseConfig = v.parse(
+    PLAYWRIGHT_BASE_CONFIG_SCHEMA,
+    JSON.parse(await readFile(basePlaywrightConfigPath, "utf8")),
+  );
+
+  const generatedConfig = {
+    ...baseConfig,
+    outputDir: join(artifactDirectory, PLAYWRIGHT_OUTPUT_DIRECTORY),
+    browser: {
+      contextOptions: {
+        recordVideo: {
+          dir: join(artifactDirectory, "video"),
+          size: { width: 1440, height: 1000 },
+        },
+        recordHar: {
+          path: join(artifactDirectory, PLAYWRIGHT_NETWORK_HAR_FILENAME),
+          content: "omit",
+          mode: "minimal",
+        },
+      },
+    },
+  };
+
+  const generatedConfigPath = join(artifactDirectory, PLAYWRIGHT_CONFIG_FILENAME);
+
+  await writeFile(generatedConfigPath, `${JSON.stringify(generatedConfig, null, 2)}\n`);
+
+  return generatedConfigPath;
+}
+
+export async function finalizeQaArtifacts(
+  input: QaWorkerProcessInput,
+  verdict: QaAgentReport,
+  generatedAt = new Date(),
+): Promise<FinalizedQaArtifacts> {
+  await ensureArtifactDirectories(input.artifactDirectory);
+  await normalizePlaywrightOutput(input.artifactDirectory);
+  await collectNetworkDiagnostics(input.artifactDirectory);
+
+  const manifest = await createManifest(input.artifactDirectory, generatedAt);
+  const evidence = assessEvidence(input, verdict, manifest);
+  const report = createPackagedReport(input, verdict, manifest, evidence, generatedAt);
+
+  const publishableReport =
+    verdict.outcome === "passed" && evidence.status === "incomplete"
+      ? createBlockedQaReport(
+          `QA produced a passing verdict, but its required evidence package is incomplete: ${evidence.warnings.join(
+            " ",
+          )}`,
+        )
+      : verdict;
+
+  const evidencePackage: QaEvidencePackage = {
+    status: evidence.status,
+    warnings: [...evidence.warnings],
+    directory: input.artifactDirectory,
+    report: QA_REPORT_JSON_FILENAME,
+    manifest: QA_MANIFEST_FILENAME,
+  };
+
+  const deliveryReport: QaReport = {
+    ...publishableReport,
+    evidencePackage,
+  };
+
+  await writeFile(
+    join(input.artifactDirectory, QA_MANIFEST_FILENAME),
+    `${JSON.stringify(manifest, null, 2)}\n`,
+  );
+  await writeFile(
+    join(input.artifactDirectory, QA_REPORT_JSON_FILENAME),
+    `${JSON.stringify(report, null, 2)}\n`,
+  );
+  await writeFile(
+    join(input.artifactDirectory, QA_REPORT_MARKDOWN_FILENAME),
+    renderQaReportMarkdown(report, manifest),
+  );
+
+  return { deliveryReport, manifest, report };
+}
+
+async function collectNetworkDiagnostics(artifactDirectory: string): Promise<void> {
+  const harPath = join(artifactDirectory, PLAYWRIGHT_NETWORK_HAR_FILENAME);
+  let serializedHar: string;
+
+  try {
+    serializedHar = await readFile(harPath, "utf8");
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+      return;
+    }
+
+    throw error;
+  }
+
+  const har = v.parse(HAR_SCHEMA, JSON.parse(serializedHar));
+
+  const entries = har.log.entries.map((entry) => ({
+    startedAt: entry.startedDateTime,
+    durationMs: entry.time,
+    method: entry.request.method,
+    url: sanitizeNetworkUrl(entry.request.url),
+    status: entry.response.status,
+    statusText: entry.response.statusText,
+    mimeType: entry.response.content?.mimeType ?? null,
+  }));
+
+  const output = entries.map((entry) => JSON.stringify(entry)).join("\n");
+
+  if (output) {
+    await writeFile(join(artifactDirectory, NETWORK_DIAGNOSTICS_FILENAME), `${output}\n`);
+  }
+
+  await rm(harPath);
+}
+
+function sanitizeNetworkUrl(value: string): string {
+  try {
+    const url = new URL(value);
+
+    return `${url.origin}${url.pathname}`;
+  } catch {
+    return "[invalid URL]";
+  }
+}
+
+async function ensureArtifactDirectories(artifactDirectory: string): Promise<void> {
+  await Promise.all(
+    ["diagnostics", "internal", "screenshots", "snapshots", "video"].map((directory) =>
+      mkdir(join(artifactDirectory, directory), { recursive: true }),
+    ),
+  );
+}
+
+async function normalizePlaywrightOutput(artifactDirectory: string): Promise<void> {
+  const outputDirectory = join(artifactDirectory, PLAYWRIGHT_OUTPUT_DIRECTORY);
+
+  try {
+    const files = await listFiles(outputDirectory);
+
+    await Promise.all(
+      files.map(async (file, index) => {
+        const destinationDirectory = normalizedDirectory(file);
+
+        if (!destinationDirectory) {
+          return;
+        }
+
+        const numberedName = `${String(index + 1).padStart(3, "0")}-${basename(file)}`;
+        const destination = join(artifactDirectory, destinationDirectory, numberedName);
+
+        await mkdir(dirname(destination), { recursive: true });
+        await rename(file, destination);
+      }),
+    );
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+      throw error;
+    }
+  }
+}
+
+function normalizedDirectory(path: string): string | null {
+  const file = basename(path).toLowerCase();
+  const extension = extname(file);
+
+  if ([".jpeg", ".jpg", ".png", ".webp"].includes(extension)) {
+    return "screenshots";
+  }
+
+  if (extension === ".webm") {
+    return "video";
+  }
+
+  if ([".yaml", ".yml"].includes(extension)) {
+    return "snapshots";
+  }
+
+  if (file.startsWith("console-")) {
+    return "diagnostics";
+  }
+
+  if (file.startsWith("network-")) {
+    return "diagnostics";
+  }
+
+  if (file === "session.md" || path.includes(`${sep}session-`)) {
+    return "internal/playwright-session";
+  }
+
+  return null;
+}
+
+async function createManifest(
+  artifactDirectory: string,
+  generatedAt: Date,
+): Promise<QaArtifactManifest> {
+  const files = (await listFiles(artifactDirectory)).filter((path) => {
+    const relativePath = toRelativePath(artifactDirectory, path);
+
+    return !REPORT_FILES.has(relativePath) && relativePath !== PLAYWRIGHT_CONFIG_FILENAME;
+  });
+
+  const artifactRows = await Promise.all(
+    files.map(async (path) => {
+      const fileStat = await stat(path);
+      const contents = await readFile(path);
+
+      return {
+        absolutePath: path,
+        kind: artifactKind(artifactDirectory, path),
+        path: toRelativePath(artifactDirectory, path),
+        bytes: fileStat.size,
+        sha256: createHash("sha256").update(contents).digest("hex"),
+        createdAt: fileStat.mtime.toISOString(),
+      };
+    }),
+  );
+
+  const deduplicatedRows = await deduplicateArtifactRows(artifactRows);
+
+  const counters = new Map<QaArtifactKind, number>();
+
+  const artifacts = deduplicatedRows
+    .toSorted((left, right) => left.path.localeCompare(right.path))
+    .map((artifact): QaArtifact => {
+      const sequence = (counters.get(artifact.kind) ?? 0) + 1;
+
+      counters.set(artifact.kind, sequence);
+
+      return {
+        id: `${artifact.kind}-${String(sequence).padStart(3, "0")}`,
+        ...artifact,
+      };
+    });
+
+  return {
+    schemaVersion: 1,
+    generatedAt: generatedAt.toISOString(),
+    artifacts,
+  };
+}
+
+interface ArtifactRow {
+  readonly absolutePath: string;
+  readonly kind: QaArtifactKind;
+  readonly path: string;
+  readonly bytes: number;
+  readonly sha256: string;
+  readonly createdAt: string;
+}
+
+type DeduplicatedArtifactRow = Omit<ArtifactRow, "absolutePath"> & {
+  readonly capturedAt: readonly string[];
+};
+
+async function deduplicateArtifactRows(
+  artifactRows: readonly ArtifactRow[],
+): Promise<readonly DeduplicatedArtifactRow[]> {
+  const groups = new Map<string, ArtifactRow[]>();
+
+  for (const artifact of artifactRows.toSorted((left, right) =>
+    left.path.localeCompare(right.path),
+  )) {
+    const key = DEDUPLICATED_ARTIFACT_KINDS.has(artifact.kind)
+      ? `${artifact.kind}:${artifact.sha256}`
+      : `${artifact.kind}:${artifact.sha256}:${artifact.path}`;
+
+    const group = groups.get(key) ?? [];
+
+    group.push(artifact);
+    groups.set(key, group);
+  }
+
+  return Promise.all(
+    [...groups.values()].map(async (group) => {
+      const canonical = group[0];
+
+      if (!canonical) {
+        throw new Error("Cannot deduplicate an empty artifact group");
+      }
+
+      await Promise.all(group.slice(1).map((artifact) => rm(artifact.absolutePath)));
+
+      return {
+        kind: canonical.kind,
+        path: canonical.path,
+        bytes: canonical.bytes,
+        sha256: canonical.sha256,
+        createdAt: canonical.createdAt,
+        capturedAt: [...new Set(group.map((artifact) => artifact.createdAt))].toSorted(),
+      };
+    }),
+  );
+}
+
+function artifactKind(artifactDirectory: string, path: string): QaArtifactKind {
+  const relativePath = toRelativePath(artifactDirectory, path);
+  const file = basename(path).toLowerCase();
+
+  if (relativePath.startsWith("screenshots/")) {
+    return "screenshot";
+  }
+
+  if (relativePath.startsWith("video/")) {
+    return "video";
+  }
+
+  if (relativePath.startsWith("snapshots/")) {
+    return "snapshot";
+  }
+
+  if (relativePath.startsWith("diagnostics/") && file.includes("console-")) {
+    return "console";
+  }
+
+  if (relativePath.startsWith("diagnostics/") && file.includes("network")) {
+    return "network";
+  }
+
+  if (relativePath.startsWith("internal/playwright-session/")) {
+    return "session";
+  }
+
+  if (relativePath.startsWith("internal/")) {
+    return "internal";
+  }
+
+  return "other";
+}
+
+function assessEvidence(
+  input: QaWorkerProcessInput,
+  verdict: QaAgentReport,
+  manifest: QaArtifactManifest,
+): QaEvidenceAssessment {
+  const warnings: string[] = [];
+  const mode = qaModeForTask(input.request.task);
+  const paths = new Set(manifest.artifacts.map((artifact) => artifact.path));
+  const claimedPaths = new Set(verdict.checks.flatMap((check) => check.evidence));
+  const missingPaths = [...claimedPaths].filter((path) => !paths.has(path));
+
+  if (missingPaths.length > 0) {
+    warnings.push(`The QA agent referenced files that do not exist: ${missingPaths.join(", ")}.`);
+  }
+
+  if (mode !== "backend") {
+    if (!manifest.artifacts.some((artifact) => artifact.kind === "video" && artifact.bytes > 0)) {
+      warnings.push("No browser video was finalized.");
+    }
+
+    if (
+      !manifest.artifacts.some((artifact) => artifact.kind === "screenshot" && artifact.bytes > 0)
+    ) {
+      warnings.push("No browser screenshot was captured.");
+    }
+  }
+
+  return {
+    status: warnings.length === 0 ? "complete" : "incomplete",
+    warnings,
+  };
+}
+
+function createPackagedReport(
+  input: QaWorkerProcessInput,
+  verdict: QaAgentReport,
+  manifest: QaArtifactManifest,
+  evidence: QaEvidenceAssessment,
+  generatedAt: Date,
+): QaPackagedReport {
+  return {
+    schemaVersion: 1,
+    generatedAt: generatedAt.toISOString(),
+    task: {
+      id: input.request.task.id,
+      title: input.request.task.title,
+      pullRequestUrl: input.request.task.pullRequestUrl,
+      pullRequestBranch: input.request.task.pullRequestBranch,
+    },
+    attempt: {
+      id: input.request.attemptId,
+      mode: qaModeForTask(input.request.task),
+      runtime: input.runtimeSelection,
+    },
+    verdict: {
+      outcome: verdict.outcome,
+      summary: verdict.summary,
+      blockingReason: verdict.blockingReason,
+    },
+    checks: verdict.checks.map((check) => ({
+      checkId: check.checkId,
+      name: check.name,
+      status: check.status,
+      expected: check.expected,
+      observed: check.observed,
+      startedAt: check.startedAt,
+      completedAt: check.completedAt,
+      evidenceIds: evidenceIdsForCheck(check, manifest),
+    })),
+    evidence,
+  };
+}
+
+function evidenceIdsForCheck(check: QaCheck, manifest: QaArtifactManifest): readonly string[] {
+  const claimedPaths = new Set(check.evidence);
+  const startedAt = Date.parse(check.startedAt);
+  const completedAt = check.completedAt ? Date.parse(check.completedAt) : Number.POSITIVE_INFINITY;
+
+  return manifest.artifacts
+    .filter((artifact) => {
+      if (claimedPaths.has(artifact.path)) {
+        return true;
+      }
+
+      if (["console", "network", "video"].includes(artifact.kind)) {
+        return true;
+      }
+
+      return (
+        ["screenshot", "snapshot"].includes(artifact.kind) &&
+        artifact.capturedAt.some((capturedAt) => {
+          const timestamp = Date.parse(capturedAt);
+
+          return timestamp >= startedAt && timestamp <= completedAt;
+        })
+      );
+    })
+    .map((artifact) => artifact.id);
+}
+
+function renderQaReportMarkdown(report: QaPackagedReport, manifest: QaArtifactManifest): string {
+  const artifactById = new Map(manifest.artifacts.map((artifact) => [artifact.id, artifact]));
+
+  const lines = [
+    `# QA report — ${report.task.title}`,
+    "",
+    `**Outcome:** ${titleCase(report.verdict.outcome)}`,
+    `**Evidence:** ${titleCase(report.evidence.status)}`,
+    `**Attempt:** ${report.attempt.id}`,
+    `**QA mode:** ${report.attempt.mode}`,
+    `**Runtime:** ${report.attempt.runtime.client} client / ${report.attempt.runtime.backend} backend`,
+    `**Pull request:** ${report.task.pullRequestUrl ?? "Not provided"}`,
+    `**Branch:** ${report.task.pullRequestBranch ?? "Not provided"}`,
+    "",
+    "## Summary",
+    "",
+    report.verdict.summary,
+  ];
+
+  if (report.verdict.blockingReason) {
+    lines.push("", "## Blocking reason", "", report.verdict.blockingReason);
+  }
+
+  lines.push("", "## Checks");
+
+  if (report.checks.length === 0) {
+    lines.push("", "No checks were completed.");
+  }
+
+  for (const check of report.checks) {
+    lines.push(
+      "",
+      `### ${statusSymbol(check.status)} ${check.name}`,
+      "",
+      `**Expected:** ${check.expected}`,
+      "",
+      `**Observed:** ${check.observed}`,
+      "",
+      "**Evidence:**",
+    );
+
+    if (check.evidenceIds.length === 0) {
+      lines.push("- No evidence was associated with this check.");
+      continue;
+    }
+
+    for (const evidenceId of check.evidenceIds) {
+      const artifact = artifactById.get(evidenceId);
+
+      if (artifact) {
+        lines.push(`- [${artifact.kind} — ${evidenceId}](${encodeURI(artifact.path)})`);
+      }
+    }
+  }
+
+  lines.push("", "## Evidence package", "");
+
+  if (report.evidence.warnings.length === 0) {
+    lines.push("The required evidence package is complete.");
+  } else {
+    for (const warning of report.evidence.warnings) {
+      lines.push(`- ${warning}`);
+    }
+  }
+
+  lines.push("", `[Artifact manifest](${QA_MANIFEST_FILENAME})`, "");
+
+  return `${lines.join("\n")}\n`;
+}
+
+async function listFiles(root: string): Promise<readonly string[]> {
+  const entries = await readdir(root, { withFileTypes: true });
+
+  const nestedFiles = await Promise.all(
+    entries
+      .toSorted((left, right) => left.name.localeCompare(right.name))
+      .map(async (entry): Promise<readonly string[]> => {
+        const path = join(root, entry.name);
+
+        if (entry.isDirectory()) {
+          return listFiles(path);
+        }
+
+        return entry.isFile() ? [path] : [];
+      }),
+  );
+
+  return nestedFiles.flat();
+}
+
+function toRelativePath(root: string, path: string): string {
+  const rootPath = resolve(root);
+  const filePath = resolve(path);
+  const relativePath = relative(rootPath, filePath);
+
+  if (relativePath === "" || relativePath === ".." || relativePath.startsWith(`..${sep}`)) {
+    throw new Error(`Artifact path escapes its attempt directory: ${path}`);
+  }
+
+  return relativePath.split(sep).join("/");
+}
+
+function titleCase(value: string): string {
+  return `${value.slice(0, 1).toUpperCase()}${value.slice(1)}`;
+}
+
+function statusSymbol(status: QaCheck["status"]): string {
+  switch (status) {
+    case "passed":
+      return "✓";
+    case "failed":
+      return "✗";
+    case "blocked":
+      return "⊘";
+    default:
+      status satisfies never;
+
+      return "";
+  }
+}
