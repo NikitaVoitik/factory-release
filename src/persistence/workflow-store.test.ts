@@ -67,8 +67,13 @@ describe("TaskStore", () => {
         complexity: "S+",
         side: "Front",
         taskTypes: ["Bug", "Improvement"],
-        pullRequestBranch: "fix/board-loading",
-        pullRequestUrl: "https://github.com/product/client/pull/42",
+        pullRequests: [
+          {
+            repository: "client",
+            branch: "fix/board-loading",
+            url: "https://github.com/example-org/client/pull/42",
+          },
+        ],
       };
 
       const created = store.createTask(TASK_ID, input);
@@ -89,8 +94,13 @@ describe("TaskStore", () => {
           description: "## Expected\n\nThe board loads its cards.",
           side: "Front",
           taskTypes: ["Bug", "Improvement"],
-          pullRequestBranch: "fix/board-loading",
-          pullRequestUrl: "https://github.com/product/client/pull/42",
+          pullRequests: [
+            {
+              repository: "client",
+              branch: "fix/board-loading",
+              url: "https://github.com/example-org/client/pull/42",
+            },
+          ],
         },
       });
       expect(duplicate).toEqual({ created: false, task: created.task });
@@ -451,6 +461,7 @@ describe("TaskStore", () => {
           { version: 5, filename: "005_pull_request_url.sql" },
           { version: 6, filename: "006_notion_status_outbox.sql" },
           { version: 7, filename: "007_qa_reports.sql" },
+          { version: 8, filename: "008_multi_repository_publications.sql" },
         ]);
       } finally {
         reopened.$client.close();

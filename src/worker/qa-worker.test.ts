@@ -148,8 +148,13 @@ async function passthroughFinalizer(
       task: {
         id: "task-1",
         title: "Repair board loading",
-        pullRequestUrl: "https://github.com/product/client/pull/42",
-        pullRequestBranch: "factory/task-1",
+        pullRequests: [
+          {
+            repository: "client",
+            branch: "factory/task-1",
+            url: "https://github.com/example-org/client/pull/42",
+          },
+        ],
       },
       attempt: {
         id: "qa-attempt-1",
@@ -226,8 +231,13 @@ function qaInput(): QaWorkerProcessInput {
         complexity: "S",
         side: "Front",
         taskTypes: ["Bug"],
-        pullRequestBranch: "factory/task-1",
-        pullRequestUrl: "https://github.com/product/client/pull/42",
+        pullRequests: [
+          {
+            repository: "client",
+            branch: "factory/task-1",
+            url: "https://github.com/example-org/client/pull/42",
+          },
+        ],
         state: "qa_queued",
         version: 5,
         queueEntry: { id: "qa-queue-1", workType: "qa" },

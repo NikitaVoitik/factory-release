@@ -1,0 +1,34 @@
+CREATE TABLE pull_requests (
+  id INTEGER PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES tasks(id),
+  attempt_id TEXT REFERENCES attempts(id),
+  repository TEXT NOT NULL,
+  branch TEXT NOT NULL,
+  url TEXT NOT NULL,
+  created_at TEXT NOT NULL
+) STRICT;
+
+CREATE UNIQUE INDEX one_pull_request_per_task_repository
+ON pull_requests(task_id, repository);
+
+CREATE INDEX pull_requests_by_attempt
+ON pull_requests(attempt_id);
+
+INSERT INTO pull_requests (task_id, repository, branch, url, created_at)
+SELECT
+  id,
+  substr(
+    pull_request_url,
+    length('https://github.com/example-org/') + 1,
+    instr(substr(pull_request_url, length('https://github.com/example-org/') + 1), '/') - 1
+  ),
+  pull_request_branch,
+  pull_request_url,
+  updated_at
+FROM tasks
+WHERE pull_request_branch IS NOT NULL
+  AND pull_request_url IS NOT NULL
+  AND pull_request_url LIKE 'https://github.com/example-org/%/pull/%';
+
+ALTER TABLE tasks DROP COLUMN pull_request_branch;
+ALTER TABLE tasks DROP COLUMN pull_request_url;

@@ -1,0 +1,174 @@
+import { describe, expect, it } from "vitest";
+import type { SoftwareWorkerProcessInput } from "../dispatcher/local-software-process-launcher.ts";
+import { SOFTWARE_REPOSITORIES } from "../tasks/repositories.ts";
+import {
+  ProductSoftwareWorkspace,
+  type SoftwareRepositoryBaseline,
+} from "./product-software-workspace.ts";
+import type { OutputCommandRunner } from "./command-runner.ts";
+import type { PreparedRepository, SourceRepository } from "./git-repository.ts";
+
+describe("ProductSoftwareWorkspace", () => {
+  it("prepares every approved repository from its base and records every HEAD", async () => {
+    const repositories = recordingRepositories();
+
+    const runner = new GitStateRunner(
+      Object.fromEntries(SOFTWARE_REPOSITORIES.map((name) => [`/workspace/${name}`, ["base", ""]])),
+    );
+
+    const workspace = new ProductSoftwareWorkspace(".", repositories, runner);
+
+    const prepared = await workspace.prepare(input());
+
+    expect(Object.keys(prepared.repositories)).toEqual(SOFTWARE_REPOSITORIES);
+    expect(SOFTWARE_REPOSITORIES.map((name) => repositories[name].baseRequests)).toEqual(
+      SOFTWARE_REPOSITORIES.map(() => ["task-1"]),
+    );
+    expect(SOFTWARE_REPOSITORIES.map((name) => prepared.repositories[name].head)).toEqual(
+      SOFTWARE_REPOSITORIES.map(() => "base"),
+    );
+  });
+
+  it("detects HEAD, index, tracked, and untracked changes while ignoring clean repositories", async () => {
+    const repositories = recordingRepositories();
+
+    const runner = new GitStateRunner({
+      "/workspace/client": ["changed-head", ""],
+      "/workspace/server": ["base", "M  staged.ts"],
+      "/workspace/parser": ["base", " M tracked.ts"],
+      "/workspace/social-data-package": ["base", "?? untracked.ts"],
+      "/workspace/admin_pannel": ["base", ""],
+      "/workspace/extension": ["base", ""],
+      "/workspace/signaling": ["base", ""],
+      "/workspace/lambdas": ["base", ""],
+      "/workspace/viral_scraper": ["base", ""],
+    });
+
+    const workspace = new ProductSoftwareWorkspace("/workspace", repositories, runner);
+
+    const baselines = softwareBaselines();
+
+    await expect(
+      workspace.changed({ path: "/workspace", repositories: baselines }),
+    ).resolves.toEqual(["client", "server", "parser", "social-data-package"]);
+  });
+});
+
+function recordingRepositories(): Record<
+  (typeof SOFTWARE_REPOSITORIES)[number],
+  RecordingRepository
+> {
+  return {
+    client: new RecordingRepository("/workspace/client"),
+    server: new RecordingRepository("/workspace/server"),
+    parser: new RecordingRepository("/workspace/parser"),
+    "social-data-package": new RecordingRepository("/workspace/social-data-package"),
+    admin_pannel: new RecordingRepository("/workspace/admin_pannel"),
+    extension: new RecordingRepository("/workspace/extension"),
+    signaling: new RecordingRepository("/workspace/signaling"),
+    lambdas: new RecordingRepository("/workspace/lambdas"),
+    viral_scraper: new RecordingRepository("/workspace/viral_scraper"),
+  };
+}
+
+function softwareBaselines(): Record<
+  (typeof SOFTWARE_REPOSITORIES)[number],
+  SoftwareRepositoryBaseline
+> {
+  return {
+    client: baseline("client"),
+    server: baseline("server"),
+    parser: baseline("parser"),
+    "social-data-package": baseline("social-data-package"),
+    admin_pannel: baseline("admin_pannel"),
+    extension: baseline("extension"),
+    signaling: baseline("signaling"),
+    lambdas: baseline("lambdas"),
+    viral_scraper: baseline("viral_scraper"),
+  };
+}
+
+function baseline(name: string): SoftwareRepositoryBaseline {
+  return {
+    head: "base",
+    repository: { branch: "factory/task-1", path: `/workspace/${name}` },
+  };
+}
+
+class RecordingRepository implements SourceRepository {
+  readonly baseRequests: string[] = [];
+
+  constructor(private readonly path: string) {}
+
+  async prepare(): Promise<PreparedRepository> {
+    throw new Error("Pull request branches are not software workspace inputs");
+  }
+
+  async prepareBase(taskId: string): Promise<PreparedRepository> {
+    this.baseRequests.push(taskId);
+
+    return { branch: "factory/task-1", path: this.path };
+  }
+}
+
+class GitStateRunner implements OutputCommandRunner {
+  constructor(
+    private readonly states: Readonly<Record<string, readonly [head: string, status: string]>>,
+  ) {}
+
+  async run(): Promise<boolean> {
+    return true;
+  }
+
+  async read(_executable: string, args: readonly string[]): Promise<string> {
+    const state = this.states[args[1] ?? ""];
+
+    if (!state) {
+      return "";
+    }
+
+    return args[2] === "rev-parse" ? state[0] : state[1];
+  }
+}
+
+function input(): SoftwareWorkerProcessInput {
+  return {
+    request: {
+      attemptId: "attempt-1",
+      claim: {
+        id: "queue-1",
+        taskId: "task-1",
+        workType: "software",
+        status: "claimed",
+        claimId: "claim-1",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        claimedAt: "2026-01-01T00:00:01.000Z",
+        consumedAt: null,
+        taskVersion: 1,
+      },
+      task: {
+        id: "task-1",
+        source: "cli",
+        sourceId: null,
+        title: "Change products",
+        summary: null,
+        description: "Change all necessary products.",
+        complexity: "S",
+        side: "Front",
+        taskTypes: [],
+        pullRequests: [],
+        state: "implementing",
+        version: 2,
+        queueEntry: null,
+        activeAttempt: {
+          id: "attempt-1",
+          workType: "software",
+          queueEntryId: "queue-1",
+        },
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:01.000Z",
+      },
+    },
+    resultUrls: { failed: "http://factory/failed", prepped: "http://factory/prepped" },
+  };
+}

@@ -28,8 +28,23 @@ export const WORKER_LAUNCH_REQUEST_SCHEMA = v.object({
     taskTypes: v.array(
       v.picklist(["Bug", "Research", "Feature", "Improvement", "Idea", "Design System"]),
     ),
-    pullRequestBranch: v.nullable(v.string()),
-    pullRequestUrl: v.nullable(v.string()),
+    pullRequests: v.array(
+      v.object({
+        repository: v.picklist([
+          "client",
+          "server",
+          "parser",
+          "social-data-package",
+          "admin_pannel",
+          "extension",
+          "signaling",
+          "lambdas",
+          "viral_scraper",
+        ]),
+        branch: v.string(),
+        url: v.string(),
+      }),
+    ),
     state: v.picklist([
       "received",
       "software_queued",
@@ -65,6 +80,7 @@ export const SOFTWARE_WORKER_PROCESS_INPUT_SCHEMA = v.object({
   resultUrls: v.object({
     failed: v.string(),
     prepped: v.string(),
+    publication: v.optional(v.string(), ""),
   }),
 });
 
@@ -73,6 +89,7 @@ export interface SoftwareWorkerProcessInput {
   readonly resultUrls: {
     readonly failed: string;
     readonly prepped: string;
+    readonly publication?: string;
   };
 }
 
@@ -138,6 +155,7 @@ export class LocalSoftwareProcessLauncher implements WorkerLauncher {
       resultUrls: {
         failed: `${resultBase}/failed`,
         prepped: `${resultBase}/prepped`,
+        publication: `${resultBase}/publications`,
       },
     };
 

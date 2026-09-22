@@ -38,8 +38,13 @@ describe("local software worker process", () => {
           "-e",
           `process.stdin.resume(); process.stdin.on("end", () => console.log(${JSON.stringify(
             JSON.stringify({
-              pullRequestBranch: "factory/task-1",
-              pullRequestUrl: "https://github.com/product/client/pull/42",
+              publications: [
+                {
+                  repository: "client",
+                  branch: "factory/task-1",
+                  url: "https://github.com/example-org/client/pull/42",
+                },
+              ],
             }),
           )}))`,
         ]),
@@ -121,8 +126,7 @@ function launchRequest(): LaunchRequest {
       complexity: "S",
       side: null,
       taskTypes: [],
-      pullRequestBranch: null,
-      pullRequestUrl: null,
+      pullRequests: [],
       state: "software_queued",
       version: 2,
       queueEntry: { id: "queue-1", workType: "software" },

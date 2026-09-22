@@ -4,6 +4,7 @@ import {
   type PullRequestBranchSource,
 } from "../github/pull-request-branch-source.ts";
 import { TASK_INPUT_SCHEMA, type TaskInput } from "../tasks/task-input.ts";
+import type { SoftwareRepositoryName } from "../tasks/repositories.ts";
 
 const NOTION_VERSION = "2025-09-03";
 
@@ -71,6 +72,23 @@ type NotionBlock = v.InferOutput<typeof BLOCK_SCHEMA>;
 
 type PageProperty = v.InferOutput<typeof PAGE_PROPERTY_SCHEMA>;
 
+function softwareRepositoryName(value: string): SoftwareRepositoryName {
+  switch (value) {
+    case "client":
+    case "server":
+    case "parser":
+    case "social-data-package":
+    case "admin_pannel":
+    case "extension":
+    case "signaling":
+    case "lambdas":
+    case "viral_scraper":
+      return value;
+    default:
+      throw new Error(`Unsupported product repository: ${value}`);
+  }
+}
+
 export interface NotionTaskSource {
   fetchTask(pageUrl: string): Promise<TaskInput>;
 }
@@ -104,7 +122,7 @@ export class NotionApiTaskSource implements NotionTaskSource {
       await this.request(`/v1/pages/${pageId}`),
     );
 
-    const pullRequest = await this.latestPullRequest(page);
+    const pullRequests = await this.pullRequests(page);
 
     const pageTitle = title(page, "Task");
     const summary = optionalRichText(page, "Summary");
@@ -119,17 +137,10 @@ export class NotionApiTaskSource implements NotionTaskSource {
       complexity: selected(page, "Complexity"),
       side: optionalSelected(page, "Side"),
       taskTypes: multiSelected(page, "Type of task "),
+      pullRequests,
     };
 
-    if (!pullRequest) {
-      return v.parse(TASK_INPUT_SCHEMA, input);
-    }
-
-    return v.parse(TASK_INPUT_SCHEMA, {
-      ...input,
-      pullRequestBranch: pullRequest.branch,
-      pullRequestUrl: pullRequest.url,
-    });
+    return v.parse(TASK_INPUT_SCHEMA, input);
   }
 
   async updateStatus(pageId: string, status: NotionTaskStatus): Promise<void> {
@@ -167,13 +178,17 @@ export class NotionApiTaskSource implements NotionTaskSource {
     return rendered.filter(Boolean).join("\n\n").trim();
   }
 
-  private async latestPullRequest(
-    taskPage: NotionPage,
-  ): Promise<{ readonly branch: string; readonly url: string } | undefined> {
+  private async pullRequests(taskPage: NotionPage): Promise<
+    readonly {
+      readonly repository: SoftwareRepositoryName;
+      readonly branch: string;
+      readonly url: string;
+    }[]
+  > {
     const pageIds = await this.relatedPageIds(taskPage, "GitHub Pull Requests");
 
     if (pageIds.length === 0) {
-      return undefined;
+      return [];
     }
 
     const pages = await Promise.all(
@@ -185,33 +200,32 @@ export class NotionApiTaskSource implements NotionTaskSource {
       ),
     );
 
-    let latest:
-      | {
-          readonly page: NotionPage;
-          readonly createdAt: number;
+    pages.sort(
+      (left, right) =>
+        dateTimestamp(left, "Created At") - dateTimestamp(right, "Created At") ||
+        left.id.localeCompare(right.id),
+    );
+
+    return Promise.all(
+      pages.map(async (page) => {
+        const url = requiredUrl(page, "_external_object_url");
+
+        const match =
+          /^https:\/\/github\.com\/example-org\/(client|server|parser|social-data-package|admin_pannel|extension|signaling|lambdas|viral_scraper)\/pull\/[^/]+\/?$/u.exec(
+            url,
+          );
+
+        if (!match?.[1]) {
+          throw new Error(`Unsupported product pull request URL: ${url}`);
         }
-      | undefined;
 
-    for (const page of pages) {
-      const createdAt = dateTimestamp(page, "Created At");
-
-      if (
-        !latest ||
-        createdAt > latest.createdAt ||
-        (createdAt === latest.createdAt && page.id > latest.page.id)
-      ) {
-        latest = { page, createdAt };
-      }
-    }
-
-    if (!latest) {
-      return undefined;
-    }
-
-    const url = requiredUrl(latest.page, "_external_object_url");
-    const branch = await this.pullRequestBranchSource.branchFor(url);
-
-    return { branch, url };
+        return {
+          repository: softwareRepositoryName(match[1]),
+          branch: await this.pullRequestBranchSource.branchFor(url),
+          url,
+        };
+      }),
+    );
   }
 
   private async relatedPageIds(page: NotionPage, name: string): Promise<readonly string[]> {

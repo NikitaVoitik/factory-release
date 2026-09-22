@@ -4,6 +4,7 @@ import type { Complexity, TaskState, WorkType } from "../task.ts";
 import { TASK_COMPLEXITIES, TASK_SIDES, TASK_SOURCES, type TaskType } from "../tasks/task-input.ts";
 import type { AttemptStatus, QueueEntryStatus } from "./types.ts";
 import type { QaReport } from "../worker/qa-report.ts";
+import { SOFTWARE_REPOSITORIES, type SoftwareRepositoryName } from "../tasks/repositories.ts";
 
 const COMPLEXITIES = TASK_COMPLEXITIES satisfies readonly Complexity[];
 
@@ -46,8 +47,6 @@ export const tasks = sqliteTable(
     complexity: text({ enum: COMPLEXITIES }).notNull(),
     side: text({ enum: TASK_SIDES }),
     taskTypes: text("task_types", { mode: "json" }).$type<readonly TaskType[]>().notNull(),
-    pullRequestBranch: text("pull_request_branch"),
-    pullRequestUrl: text("pull_request_url"),
     state: text({ enum: TASK_STATES }).notNull(),
     version: integer().notNull(),
     createdAt: text("created_at").notNull(),
@@ -115,6 +114,25 @@ export const attempts = sqliteTable(
     uniqueIndex("one_running_attempt_per_task")
       .on(table.taskId)
       .where(sql`${table.status} = 'running'`),
+  ],
+);
+
+export const pullRequests = sqliteTable(
+  "pull_requests",
+  {
+    id: integer().primaryKey(),
+    taskId: text("task_id")
+      .notNull()
+      .references(() => tasks.id),
+    attemptId: text("attempt_id").references(() => attempts.id),
+    repository: text({ enum: SOFTWARE_REPOSITORIES }).$type<SoftwareRepositoryName>().notNull(),
+    branch: text().notNull(),
+    url: text().notNull(),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("one_pull_request_per_task_repository").on(table.taskId, table.repository),
+    index("pull_requests_by_attempt").on(table.attemptId),
   ],
 );
 

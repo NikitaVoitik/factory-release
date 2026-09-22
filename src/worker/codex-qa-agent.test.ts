@@ -134,8 +134,7 @@ describe("CodexQaAgent", () => {
           ...input.request,
           task: {
             ...input.request.task,
-            pullRequestBranch: null,
-            pullRequestUrl: null,
+            pullRequests: [],
           },
         },
       }),
@@ -170,8 +169,7 @@ describe("CodexQaAgent", () => {
           ...input.request,
           task: {
             ...input.request.task,
-            pullRequestBranch: null,
-            pullRequestUrl: null,
+            pullRequests: [],
           },
         },
       }),
@@ -216,8 +214,9 @@ describe("CodexQaAgent", () => {
     expect(prompt).toContain("Leave the evidence array empty");
     expect(prompt).toContain("Do not rewrite or delete earlier journal lines");
     expect(prompt).not.toContain("Parser URL:");
-    expect(prompt).toContain("Pull request: https://github.com/product/client/pull/42");
-    expect(prompt).toContain("Branch: factory/task-1");
+    expect(prompt).toContain(
+      "Pull requests: client: https://github.com/example-org/client/pull/42 (factory/task-1)",
+    );
     expect(prompt).toContain("Cards must load.");
     expect(prompt).toContain("deterministic checks");
     expect(prompt).toContain("use its diff as fallback context");
@@ -373,8 +372,13 @@ function qaInput(): QaWorkerProcessInput {
         complexity: "S",
         side: "Front",
         taskTypes: ["Bug"],
-        pullRequestBranch: "factory/task-1",
-        pullRequestUrl: "https://github.com/product/client/pull/42",
+        pullRequests: [
+          {
+            repository: "client",
+            branch: "factory/task-1",
+            url: "https://github.com/example-org/client/pull/42",
+          },
+        ],
         state: "qa_queued",
         version: 5,
         queueEntry: { id: "qa-queue-1", workType: "qa" },

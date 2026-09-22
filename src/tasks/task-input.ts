@@ -1,4 +1,5 @@
 import * as v from "valibot";
+import { SOFTWARE_REPOSITORIES } from "./repositories.ts";
 
 export const TASK_SOURCES = ["notion", "cli"] as const;
 
@@ -27,8 +28,16 @@ export const TASK_INPUT_SCHEMA = v.pipe(
     complexity: v.picklist(TASK_COMPLEXITIES),
     side: v.optional(v.picklist(TASK_SIDES)),
     taskTypes: v.optional(v.array(v.picklist(TASK_TYPES)), []),
-    pullRequestBranch: v.optional(REQUIRED_TEXT),
-    pullRequestUrl: v.optional(v.pipe(REQUIRED_TEXT, v.url())),
+    pullRequests: v.optional(
+      v.array(
+        v.object({
+          repository: v.picklist(SOFTWARE_REPOSITORIES),
+          branch: REQUIRED_TEXT,
+          url: v.pipe(REQUIRED_TEXT, v.url()),
+        }),
+      ),
+      [],
+    ),
   }),
   v.check(
     (input) => input.source !== "notion" || input.sourceId !== undefined,
@@ -36,10 +45,16 @@ export const TASK_INPUT_SCHEMA = v.pipe(
   ),
 );
 
-export type TaskInput = v.InferOutput<typeof TASK_INPUT_SCHEMA>;
+type ParsedTaskInput = v.InferOutput<typeof TASK_INPUT_SCHEMA>;
+
+export type TaskInput = Omit<ParsedTaskInput, "pullRequests"> & {
+  readonly pullRequests?: ParsedTaskInput["pullRequests"];
+};
 
 export type TaskSource = (typeof TASK_SOURCES)[number];
 
 export type TaskSide = (typeof TASK_SIDES)[number];
 
 export type TaskType = (typeof TASK_TYPES)[number];
+
+export type PullRequestReference = ParsedTaskInput["pullRequests"][number];

@@ -6,6 +6,7 @@ import type { DispatchResult, LocalDispatcher } from "../dispatcher/local-dispat
 import type { NotionTaskSource } from "../notion/notion-task-source.ts";
 import type { CreateTaskResult, QaReportRecord, TaskStore } from "../persistence/task-store.ts";
 import type { Task } from "../task.ts";
+import { SOFTWARE_REPOSITORIES } from "../tasks/repositories.ts";
 import { TASK_INPUT_SCHEMA } from "../tasks/task-input.ts";
 import { parseQaReport } from "../worker/qa-report.ts";
 
@@ -99,6 +100,42 @@ async function handleRequest(
 
       sendJson(response, 200, { task: result.task });
       stateChanged();
+
+      return;
+    }
+
+    const publicationResult = softwarePublicationFromPath(url.pathname);
+
+    if (request.method === "POST" && publicationResult) {
+      const publication = await decodePublication(request);
+
+      if (!publication) {
+        sendJson(response, 400, { error: "invalid_software_publication" });
+
+        return;
+      }
+
+      if (
+        !store.recordSoftwarePublication(
+          publicationResult.taskId,
+          publicationResult.attemptId,
+          publication,
+        )
+      ) {
+        sendJson(response, 409, { error: "attempt_mismatch" });
+
+        return;
+      }
+
+      const task = store.getTask(publicationResult.taskId);
+
+      if (!task) {
+        sendJson(response, 404, { error: "task_not_found" });
+
+        return;
+      }
+
+      sendJson(response, 200, { task });
 
       return;
     }
@@ -289,6 +326,14 @@ function softwareResultFromPath(pathname: string): SoftwareResultPath | null {
   };
 }
 
+function softwarePublicationFromPath(pathname: string): Omit<SoftwareResultPath, "outcome"> | null {
+  const match = /^\/tasks\/([^/]+)\/software-attempts\/([^/]+)\/publications$/u.exec(pathname);
+
+  return match?.[1] && match[2]
+    ? { taskId: decodeURIComponent(match[1]), attemptId: decodeURIComponent(match[2]) }
+    : null;
+}
+
 interface QaResultPath {
   readonly taskId: string;
   readonly attemptId: string;
@@ -346,8 +391,16 @@ async function decodeSoftwarePublication(request: IncomingMessage) {
   try {
     const decoded = v.safeParse(
       v.object({
-        pullRequestBranch: v.pipe(v.string(), v.nonEmpty()),
-        pullRequestUrl: v.pipe(v.string(), v.url()),
+        publications: v.pipe(
+          v.array(
+            v.object({
+              repository: v.picklist(SOFTWARE_REPOSITORIES),
+              branch: v.pipe(v.string(), v.nonEmpty()),
+              url: v.pipe(v.string(), v.url()),
+            }),
+          ),
+          v.nonEmpty(),
+        ),
       }),
       JSON.parse(await text(request)),
     );
@@ -357,13 +410,33 @@ async function decodeSoftwarePublication(request: IncomingMessage) {
           success: true as const,
           output: {
             outcome: "prepped" as const,
-            pullRequestBranch: decoded.output.pullRequestBranch,
-            pullRequestUrl: decoded.output.pullRequestUrl,
+            publications: decoded.output.publications,
           },
         }
       : { success: false as const };
   } catch {
     return { success: false as const };
+  }
+}
+
+async function decodePublication(request: IncomingMessage) {
+  if (!request.headers["content-type"]?.startsWith("application/json")) {
+    return null;
+  }
+
+  try {
+    const decoded = v.safeParse(
+      v.object({
+        repository: v.picklist(SOFTWARE_REPOSITORIES),
+        branch: v.pipe(v.string(), v.nonEmpty()),
+        url: v.pipe(v.string(), v.url()),
+      }),
+      JSON.parse(await text(request)),
+    );
+
+    return decoded.success ? decoded.output : null;
+  } catch {
+    return null;
   }
 }
 

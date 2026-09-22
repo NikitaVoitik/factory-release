@@ -1,79 +1,127 @@
 import type { Task } from "../task.ts";
 import { SpawnCommandRunner, type OutputCommandRunner } from "./command-runner.ts";
-import type { PreparedRepository } from "./git-repository.ts";
+import { taskBranch, type PreparedRepository } from "./git-repository.ts";
+import type { SoftwareRepositoryName } from "../tasks/repositories.ts";
+import type { SoftwareRepositoryBaseline } from "./product-software-workspace.ts";
+
+export interface SoftwarePublication {
+  readonly repository: SoftwareRepositoryName;
+  readonly branch: string;
+  readonly url: string;
+}
 
 export interface PublishedSoftware {
-  readonly pullRequestBranch: string;
-  readonly pullRequestUrl: string;
+  readonly publications: readonly SoftwarePublication[];
+}
+
+export interface ChangedSoftwareRepository extends SoftwareRepositoryBaseline {
+  readonly name: SoftwareRepositoryName;
 }
 
 export interface SoftwarePublisher {
-  publish(repository: PreparedRepository, task: Task): Promise<PublishedSoftware>;
+  publish(
+    repositories: readonly ChangedSoftwareRepository[],
+    task: Task,
+  ): Promise<PublishedSoftware>;
 }
 
 export class GitHubSoftwarePublisher implements SoftwarePublisher {
   private readonly pullRequestBase: string;
   private readonly commandRunner: OutputCommandRunner;
+  private readonly onPublished: (publication: SoftwarePublication) => Promise<void>;
 
   constructor(
     pullRequestBase: string,
     commandRunner: OutputCommandRunner = new SpawnCommandRunner(),
+    onPublished: (publication: SoftwarePublication) => Promise<void> = () => Promise.resolve(),
   ) {
     this.pullRequestBase = pullRequestBase;
     this.commandRunner = commandRunner;
+    this.onPublished = onPublished;
   }
 
-  async publish(repository: PreparedRepository, task: Task): Promise<PublishedSoftware> {
-    const status = await this.readGit(repository.path, ["status", "--porcelain"]);
+  async publish(
+    repositories: readonly ChangedSoftwareRepository[],
+    task: Task,
+  ): Promise<PublishedSoftware> {
+    const publications = await Promise.all(
+      repositories.map(async (repository) => {
+        const publication = await this.publishRepository(repository, task);
+        await this.onPublished(publication);
 
-    if (!status) {
+        return publication;
+      }),
+    );
+
+    return { publications };
+  }
+
+  private async publishRepository(
+    changed: ChangedSoftwareRepository,
+    task: Task,
+  ): Promise<SoftwarePublication> {
+    const repository: PreparedRepository = changed.repository;
+    const status = await this.readGit(repository.path, ["status", "--porcelain"]);
+    const head = await this.readGit(repository.path, ["rev-parse", "HEAD"]);
+
+    if (!status && head === changed.head) {
       throw new Error("Software agent completed without changing the repository");
     }
 
     const repositoryName = await this.repositoryName(repository.path);
+    const branch = taskBranch(task.id);
 
     const existingUrl = await this.commandRunner.read(
       "gh",
-      ["pr", "view", repository.branch, "--repo", repositoryName, "--json", "url", "--jq", ".url"],
+      ["pr", "view", branch, "--repo", repositoryName, "--json", "url", "--jq", ".url"],
       "",
     );
 
-    if (task.pullRequestBranch && !existingUrl) {
-      throw new Error(`Connected pull request was not found for branch: ${repository.branch}`);
+    if (existingUrl) {
+      return { repository: changed.name, branch, url: existingUrl };
     }
 
+    await this.runGit(repository.path, ["checkout", "-B", branch]);
     await this.runGit(repository.path, ["add", "--all"]);
-    await this.runGit(repository.path, ["commit", "--message", commitMessage(task.id, task.title)]);
-    await this.runGit(repository.path, ["push", "--set-upstream", "origin", repository.branch]);
+    const staged = await this.readGit(repository.path, ["diff", "--cached", "--name-only"]);
 
-    const pullRequestUrl =
-      existingUrl ??
-      (await this.commandRunner.read(
-        "gh",
-        [
-          "pr",
-          "create",
-          "--repo",
-          repositoryName,
-          "--head",
-          repository.branch,
-          "--base",
-          this.pullRequestBase,
-          "--title",
-          task.title,
-          "--body",
-          task.description,
-        ],
-        "",
-      ));
+    if (staged) {
+      await this.runGit(repository.path, [
+        "commit",
+        "--message",
+        commitMessage(task.id, task.title),
+      ]);
+    }
+
+    await this.runGit(repository.path, ["push", "--set-upstream", "origin", branch]);
+
+    const pullRequestUrl = await this.commandRunner.read(
+      "gh",
+      [
+        "pr",
+        "create",
+        "--repo",
+        repositoryName,
+        "--head",
+        branch,
+        "--base",
+        this.pullRequestBase,
+        "--title",
+        task.title,
+        "--body",
+        task.description,
+      ],
+      "",
+    );
 
     if (!pullRequestUrl) {
-      throw new Error(`Failed to create a pull request for branch: ${repository.branch}`);
+      throw new Error(`Failed to create a pull request for branch: ${branch}`);
     }
 
     return {
-      pullRequestBranch: repository.branch,
-      pullRequestUrl,
+      repository: changed.name,
+      branch,
+      url: pullRequestUrl,
     };
   }
 

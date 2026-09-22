@@ -31,7 +31,13 @@ describe("coordinator task API", () => {
           complexity: "S+",
           side: "Front",
           taskTypes: ["Bug", "Improvement"],
-          pullRequestBranch: "fix/board-loading",
+          pullRequests: [
+            {
+              repository: "client",
+              branch: "fix/board-loading",
+              url: "https://github.com/example-org/client/pull/40",
+            },
+          ],
         };
 
         const created = await fetch(`${apiUrl}/tasks`, jsonRequest(request));
@@ -62,7 +68,13 @@ describe("coordinator task API", () => {
             id: "task-1",
             description: "## Expected\n\nThe board loads its cards.",
             taskTypes: ["Bug", "Improvement"],
-            pullRequestBranch: "fix/board-loading",
+            pullRequests: [
+              {
+                repository: "client",
+                branch: "fix/board-loading",
+                url: "https://github.com/example-org/client/pull/40",
+              },
+            ],
           },
         });
         expect(store.getQueuedEntries()).toHaveLength(1);
@@ -435,8 +447,7 @@ describe("coordinator task API", () => {
         const invalidPublication = await fetch(
           `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/prepped`,
           jsonRequest({
-            pullRequestBranch: "",
-            pullRequestUrl: "not a URL",
+            publications: [{ repository: "client", branch: "", url: "not a URL" }],
           }),
         );
 
@@ -447,11 +458,43 @@ describe("coordinator task API", () => {
         expect(malformedPublication.status).toBe(400);
         expect(invalidPublication.status).toBe(400);
 
+        const invalidProgress = await fetch(
+          `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/publications`,
+          jsonRequest({ repository: "unknown", branch: "factory/task-1", url: "not a URL" }),
+        );
+
+        const publicationProgress = await fetch(
+          `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/publications`,
+          jsonRequest({
+            repository: "client",
+            branch: "factory/task-1",
+            url: "https://github.com/example-org/client/pull/42",
+          }),
+        );
+
+        const wrongProgressAttempt = await fetch(
+          `${apiUrl}/tasks/task-1/software-attempts/wrong-attempt/publications`,
+          jsonRequest({
+            repository: "server",
+            branch: "factory/task-1",
+            url: "https://github.com/example-org/server/pull/43",
+          }),
+        );
+
+        expect(invalidProgress.status).toBe(400);
+        expect(publicationProgress.status).toBe(200);
+        expect(wrongProgressAttempt.status).toBe(409);
+
         const prepared = await fetch(
           `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/prepped`,
           jsonRequest({
-            pullRequestBranch: "factory/task-1",
-            pullRequestUrl: "https://github.com/product/client/pull/42",
+            publications: [
+              {
+                repository: "client",
+                branch: "factory/task-1",
+                url: "https://github.com/example-org/client/pull/42",
+              },
+            ],
           }),
         );
 
@@ -459,8 +502,13 @@ describe("coordinator task API", () => {
         await expect(prepared.json()).resolves.toMatchObject({
           task: {
             id: "task-1",
-            pullRequestBranch: "factory/task-1",
-            pullRequestUrl: "https://github.com/product/client/pull/42",
+            pullRequests: [
+              {
+                repository: "client",
+                branch: "factory/task-1",
+                url: "https://github.com/example-org/client/pull/42",
+              },
+            ],
             state: "qa_queued",
             queueEntry: { id: "qa-queue-1", workType: "qa" },
             activeAttempt: null,
@@ -492,8 +540,13 @@ describe("coordinator task API", () => {
         const wrongAttempt = await fetch(
           `${apiUrl}/tasks/task-1/software-attempts/wrong-attempt/prepped`,
           jsonRequest({
-            pullRequestBranch: "factory/task-1",
-            pullRequestUrl: "https://github.com/product/client/pull/42",
+            publications: [
+              {
+                repository: "client",
+                branch: "factory/task-1",
+                url: "https://github.com/example-org/client/pull/42",
+              },
+            ],
           }),
         );
 
@@ -615,7 +668,10 @@ function addressUrl(address: AddressInfo): string {
   return `http://127.0.0.1:${address.port}`;
 }
 
-type JsonRequestBody = Readonly<Record<string, string | readonly string[]>>;
+type JsonValue =
+  string | number | boolean | null | readonly JsonValue[] | { readonly [key: string]: JsonValue };
+
+type JsonRequestBody = Readonly<Record<string, JsonValue>>;
 
 function jsonRequest(body: JsonRequestBody): RequestInit {
   return {

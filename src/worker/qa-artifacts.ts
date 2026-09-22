@@ -3,6 +3,7 @@ import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/p
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import * as v from "valibot";
 import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launcher.ts";
+import type { Task } from "../task.ts";
 import { qaModeForTask } from "./qa-mode.ts";
 import {
   createBlockedQaReport,
@@ -106,8 +107,7 @@ export interface QaPackagedReport {
   readonly task: {
     readonly id: string;
     readonly title: string;
-    readonly pullRequestUrl: string | null;
-    readonly pullRequestBranch: string | null;
+    readonly pullRequests: Task["pullRequests"];
   };
   readonly attempt: {
     readonly id: string;
@@ -519,8 +519,7 @@ function createPackagedReport(
     task: {
       id: input.request.task.id,
       title: input.request.task.title,
-      pullRequestUrl: input.request.task.pullRequestUrl,
-      pullRequestBranch: input.request.task.pullRequestBranch,
+      pullRequests: input.request.task.pullRequests,
     },
     attempt: {
       id: input.request.attemptId,
@@ -584,8 +583,16 @@ function renderQaReportMarkdown(report: QaPackagedReport, manifest: QaArtifactMa
     `**Attempt:** ${report.attempt.id}`,
     `**QA mode:** ${report.attempt.mode}`,
     `**Runtime:** ${report.attempt.runtime.client} client / ${report.attempt.runtime.backend} backend`,
-    `**Pull request:** ${report.task.pullRequestUrl ?? "Not provided"}`,
-    `**Branch:** ${report.task.pullRequestBranch ?? "Not provided"}`,
+    `**Pull requests:** ${
+      report.task.pullRequests.length > 0
+        ? report.task.pullRequests
+            .map(
+              (pullRequest) =>
+                `${pullRequest.repository}: ${pullRequest.url} (${pullRequest.branch})`,
+            )
+            .join(", ")
+        : "Not provided"
+    }`,
     "",
     "## Summary",
     "",

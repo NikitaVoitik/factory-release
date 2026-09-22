@@ -66,8 +66,23 @@ export class CommandSoftwareAgent implements SoftwareAgent {
     try {
       return v.parse(
         v.object({
-          pullRequestBranch: v.pipe(v.string(), v.nonEmpty()),
-          pullRequestUrl: v.pipe(v.string(), v.url()),
+          publications: v.array(
+            v.object({
+              repository: v.picklist([
+                "client",
+                "server",
+                "parser",
+                "social-data-package",
+                "admin_pannel",
+                "extension",
+                "signaling",
+                "lambdas",
+                "viral_scraper",
+              ]),
+              branch: v.pipe(v.string(), v.nonEmpty()),
+              url: v.pipe(v.string(), v.url()),
+            }),
+          ),
         }),
         JSON.parse(output ?? "null"),
       );

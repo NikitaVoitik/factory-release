@@ -73,6 +73,7 @@ describe("NotionApiTaskSource", () => {
       complexity: "S+",
       side: "Front",
       taskTypes: ["Bug", "Improvement"],
+      pullRequests: [],
     });
     expect(requests).toHaveLength(4);
 
@@ -149,10 +150,23 @@ describe("NotionApiTaskSource", () => {
     );
 
     await expect(source.fetchTask(PAGE_URL)).resolves.toMatchObject({
-      pullRequestBranch: "fix/latest",
-      pullRequestUrl: "https://github.com/example-org/client/pull/42",
+      pullRequests: [
+        {
+          repository: "client",
+          branch: "fix/latest",
+          url: "https://github.com/example-org/client/pull/41",
+        },
+        {
+          repository: "client",
+          branch: "fix/latest",
+          url: "https://github.com/example-org/client/pull/42",
+        },
+      ],
     });
-    expect(branchSource.urls).toEqual(["https://github.com/example-org/client/pull/42"]);
+    expect(branchSource.urls).toEqual([
+      "https://github.com/example-org/client/pull/41",
+      "https://github.com/example-org/client/pull/42",
+    ]);
   });
 
   it("loads every page of a paginated pull request relation", async () => {
@@ -220,10 +234,27 @@ describe("NotionApiTaskSource", () => {
     );
 
     await expect(source.fetchTask(PAGE_URL)).resolves.toMatchObject({
-      pullRequestBranch: "fix/paginated",
-      pullRequestUrl: "https://github.com/example-org/client/pull/latest-pull-request",
+      pullRequests: [
+        {
+          repository: "client",
+          branch: "fix/paginated",
+          url: "https://github.com/example-org/client/pull/oldest-pull-request",
+        },
+        {
+          repository: "client",
+          branch: "fix/paginated",
+          url: "https://github.com/example-org/client/pull/middle-pull-request",
+        },
+        {
+          repository: "client",
+          branch: "fix/paginated",
+          url: "https://github.com/example-org/client/pull/latest-pull-request",
+        },
+      ],
     });
     expect(branchSource.urls).toEqual([
+      "https://github.com/example-org/client/pull/oldest-pull-request",
+      "https://github.com/example-org/client/pull/middle-pull-request",
       "https://github.com/example-org/client/pull/latest-pull-request",
     ]);
   });

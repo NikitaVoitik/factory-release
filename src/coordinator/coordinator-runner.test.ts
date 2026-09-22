@@ -69,8 +69,13 @@ describe("CoordinatorRunner", () => {
       expect(
         store.finishSoftwareAttempt("task-1", "software-attempt-1", {
           outcome: "prepped",
-          pullRequestBranch: "factory/task-1",
-          pullRequestUrl: "https://github.com/product/client/pull/42",
+          publications: [
+            {
+              repository: "client",
+              branch: "factory/task-1",
+              url: "https://github.com/example-org/client/pull/42",
+            },
+          ],
         }).accepted,
       ).toBe(true);
       await runner.runOnce();
@@ -88,8 +93,13 @@ describe("CoordinatorRunner", () => {
       expect(
         store.finishSoftwareAttempt("task-1", "software-attempt-2", {
           outcome: "prepped",
-          pullRequestBranch: "factory/task-1",
-          pullRequestUrl: "https://github.com/product/client/pull/42",
+          publications: [
+            {
+              repository: "client",
+              branch: "factory/task-1",
+              url: "https://github.com/example-org/client/pull/42",
+            },
+          ],
         }).accepted,
       ).toBe(true);
       await runner.runOnce();
@@ -174,8 +184,13 @@ describe("CoordinatorRunner", () => {
       await runner.runOnce();
       store.finishSoftwareAttempt("task-1", "software-attempt-1", {
         outcome: "prepped",
-        pullRequestBranch: "factory/task-1",
-        pullRequestUrl: "https://github.com/product/client/pull/42",
+        publications: [
+          {
+            repository: "client",
+            branch: "factory/task-1",
+            url: "https://github.com/example-org/client/pull/42",
+          },
+        ],
       });
 
       await runner.runOnce();

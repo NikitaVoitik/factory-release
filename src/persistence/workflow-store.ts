@@ -17,6 +17,7 @@ import type { FactoryDatabase } from "./database.ts";
 import {
   attempts,
   notionStatusUpdates,
+  pullRequests,
   qaReports,
   queueEntries,
   tasks,
@@ -108,8 +109,11 @@ export type StoreEvent = Exclude<
 export type SoftwareAttemptResult =
   | {
       readonly outcome: "prepped";
-      readonly pullRequestBranch: string;
-      readonly pullRequestUrl: string;
+      readonly publications: readonly {
+        readonly repository: (typeof pullRequests.$inferInsert)["repository"];
+        readonly branch: string;
+        readonly url: string;
+      }[];
     }
   | {
       readonly outcome: "failed";
@@ -175,14 +179,27 @@ export class TaskStore {
             complexity: created.task.complexity,
             side: created.task.side,
             taskTypes: created.task.taskTypes,
-            pullRequestBranch: created.task.pullRequestBranch,
-            pullRequestUrl: created.task.pullRequestUrl,
             state: created.task.state,
             version: created.task.version,
             createdAt: created.task.createdAt,
             updatedAt: created.task.updatedAt,
           })
           .run();
+
+        for (const pullRequest of created.task.pullRequests) {
+          this.database
+            .insert(pullRequests)
+            .values({
+              taskId,
+              attemptId: null,
+              repository: pullRequest.repository,
+              branch: pullRequest.branch,
+              url: pullRequest.url,
+              createdAt: now,
+            })
+            .run();
+        }
+
         this.insertTransition(
           taskId,
           created.task.version,
@@ -229,14 +246,13 @@ export class TaskStore {
         return transition;
       }
 
-      this.database
-        .update(tasks)
-        .set({
-          pullRequestBranch: result.pullRequestBranch,
-          pullRequestUrl: result.pullRequestUrl,
-        })
-        .where(eq(tasks.id, taskId))
-        .run();
+      if (result.publications.length === 0) {
+        throw new Error("A prepped software attempt requires at least one publication");
+      }
+
+      for (const publication of result.publications) {
+        this.saveSoftwarePublication(taskId, attemptId, publication);
+      }
 
       const updatedTask = this.getTask(taskId);
 
@@ -247,6 +263,38 @@ export class TaskStore {
       this.enqueueNotionStatus(updatedTask, "Prepped");
 
       return { accepted: true, task: updatedTask };
+    });
+  }
+
+  recordSoftwarePublication(
+    taskId: string,
+    attemptId: string,
+    publication: {
+      readonly repository: (typeof pullRequests.$inferInsert)["repository"];
+      readonly branch: string;
+      readonly url: string;
+    },
+  ): boolean {
+    return this.database.transaction(() => {
+      const attempt = this.database
+        .select({ id: attempts.id })
+        .from(attempts)
+        .where(
+          and(
+            eq(attempts.id, attemptId),
+            eq(attempts.taskId, taskId),
+            eq(attempts.workType, "software"),
+          ),
+        )
+        .get();
+
+      if (!attempt) {
+        return false;
+      }
+
+      this.saveSoftwarePublication(taskId, attemptId, publication);
+
+      return true;
     });
   }
 
@@ -425,6 +473,17 @@ export class TaskStore {
       .where(and(eq(attempts.taskId, taskId), eq(attempts.status, "running")))
       .get();
 
+    const taskPullRequests = this.database
+      .select({
+        repository: pullRequests.repository,
+        branch: pullRequests.branch,
+        url: pullRequests.url,
+      })
+      .from(pullRequests)
+      .where(eq(pullRequests.taskId, taskId))
+      .orderBy(asc(pullRequests.repository))
+      .all();
+
     return {
       id: taskRow.id,
       source: taskRow.source,
@@ -435,8 +494,7 @@ export class TaskStore {
       complexity: taskRow.complexity,
       side: taskRow.side,
       taskTypes: taskRow.taskTypes,
-      pullRequestBranch: taskRow.pullRequestBranch,
-      pullRequestUrl: taskRow.pullRequestUrl,
+      pullRequests: taskPullRequests,
       state: taskRow.state,
       version: taskRow.version,
       queueEntry: queueEntry ? { id: queueEntry.id, workType: queueEntry.workType } : null,
@@ -450,6 +508,38 @@ export class TaskStore {
       createdAt: taskRow.createdAt,
       updatedAt: taskRow.updatedAt,
     };
+  }
+
+  private saveSoftwarePublication(
+    taskId: string,
+    attemptId: string,
+    publication: {
+      readonly repository: (typeof pullRequests.$inferInsert)["repository"];
+      readonly branch: string;
+      readonly url: string;
+    },
+  ): void {
+    const now = this.readClock();
+    this.database
+      .insert(pullRequests)
+      .values({
+        taskId,
+        attemptId,
+        repository: publication.repository,
+        branch: publication.branch,
+        url: publication.url,
+        createdAt: now,
+      })
+      .onConflictDoUpdate({
+        target: [pullRequests.taskId, pullRequests.repository],
+        set: {
+          attemptId,
+          branch: publication.branch,
+          url: publication.url,
+          createdAt: now,
+        },
+      })
+      .run();
   }
 
   getTaskHistory(taskId: string): readonly TransitionRecord[] {

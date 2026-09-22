@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launcher.ts";
 import { SpawnCommandRunner, type OutputCommandRunner } from "./command-runner.ts";
 import {
@@ -6,10 +6,11 @@ import {
   type PreparedRepository,
   type SourceRepository,
 } from "./git-repository.ts";
+import { SOFTWARE_REPOSITORIES, type SoftwareRepositoryName } from "../tasks/repositories.ts";
 
-export const PRODUCT_REPOSITORIES = ["client", "server", "parser", "social-data-package"] as const;
+export const PRODUCT_REPOSITORIES = SOFTWARE_REPOSITORIES;
 
-export type ProductRepository = (typeof PRODUCT_REPOSITORIES)[number];
+export type ProductRepository = SoftwareRepositoryName;
 
 export interface PreparedQaWorkspaces {
   readonly agentPath: string;
@@ -36,12 +37,11 @@ export class ProductWorkspaceResolver implements QaWorkspaceResolver {
 
   async prepare(input: QaWorkerProcessInput): Promise<PreparedQaWorkspaces> {
     const { task } = input.request;
-    const connectedRepository = repositoryFromPullRequestUrl(task.pullRequestUrl);
     const selected = new Set<ProductRepository>();
 
-    if ((connectedRepository === null) !== (task.pullRequestBranch === null)) {
-      throw new Error("Connected pull request URL and branch must be provided together");
-    }
+    const publishedBranches = new Map(
+      task.pullRequests.map((pullRequest) => [pullRequest.repository, pullRequest.branch]),
+    );
 
     if (input.runtimeSelection.client === "local") {
       selected.add("client");
@@ -53,8 +53,8 @@ export class ProductWorkspaceResolver implements QaWorkspaceResolver {
       selected.add("social-data-package");
     }
 
-    if (connectedRepository) {
-      selected.add(connectedRepository);
+    for (const repository of publishedBranches.keys()) {
+      selected.add(repository);
     }
 
     if (selected.size === 0) {
@@ -67,8 +67,11 @@ export class ProductWorkspaceResolver implements QaWorkspaceResolver {
       PRODUCT_REPOSITORIES.flatMap((repositoryName) =>
         selected.has(repositoryName)
           ? [
-              (connectedRepository === repositoryName
-                ? this.repositories[repositoryName].prepare(task.id, task.pullRequestBranch)
+              (publishedBranches.has(repositoryName)
+                ? this.repositories[repositoryName].prepare(
+                    task.id,
+                    publishedBranches.get(repositoryName) ?? null,
+                  )
                 : this.repositories[repositoryName].prepareBase(task.id)
               ).then((repository) => [repositoryName, repository] as const),
             ]
@@ -92,11 +95,8 @@ export class ProductWorkspaceResolver implements QaWorkspaceResolver {
       await this.prepareLocalBackend(prepared);
     }
 
-    const agentRepository =
-      connectedRepository ?? (input.runtimeSelection.client === "local" ? "client" : "server");
-
-    const agentPath =
-      prepared[agentRepository]?.path ?? prepared.client?.path ?? prepared.server?.path;
+    const firstRepository = Object.values(prepared)[0];
+    const agentPath = firstRepository ? dirname(firstRepository.path) : undefined;
 
     if (!agentPath) {
       throw new Error("QA workspace resolver did not prepare an agent workspace");
@@ -154,6 +154,11 @@ export function createProductWorkspaceResolver(
     server: repository("server"),
     parser: repository("parser"),
     "social-data-package": repository("social-data-package"),
+    admin_pannel: repository("admin_pannel"),
+    extension: repository("extension"),
+    signaling: repository("signaling"),
+    lambdas: repository("lambdas"),
+    viral_scraper: repository("viral_scraper"),
   };
 
   return new ProductWorkspaceResolver(repositories, commandRunner);

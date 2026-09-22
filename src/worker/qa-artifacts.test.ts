@@ -418,8 +418,13 @@ function qaInput(artifactDirectory: string): QaWorkerProcessInput {
         complexity: "S",
         side: "Front",
         taskTypes: ["Bug"],
-        pullRequestBranch: "factory/task-1",
-        pullRequestUrl: "https://github.com/product/client/pull/42",
+        pullRequests: [
+          {
+            repository: "client",
+            branch: "factory/task-1",
+            url: "https://github.com/example-org/client/pull/42",
+          },
+        ],
         state: "qa_queued",
         version: 5,
         queueEntry: { id: "qa-queue-1", workType: "qa" },

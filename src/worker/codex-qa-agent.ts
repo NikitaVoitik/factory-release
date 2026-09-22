@@ -184,8 +184,16 @@ export function createQaPrompt(input: QaWorkerProcessInput, runtime: ResolvedRun
       : ["API URL: unavailable to browser-only QA"]),
     `Local artifact directory: ${input.artifactDirectory}`,
     `QA check journal: ${join(input.artifactDirectory, QA_CHECK_JOURNAL_FILENAME)}`,
-    `Pull request: ${task.pullRequestUrl ?? "Missing"}`,
-    `Branch: ${task.pullRequestBranch ?? "Missing"}`,
+    `Pull requests: ${
+      task.pullRequests.length > 0
+        ? task.pullRequests
+            .map(
+              (pullRequest) =>
+                `${pullRequest.repository}: ${pullRequest.url} (${pullRequest.branch})`,
+            )
+            .join(", ")
+        : "Missing"
+    }`,
     "",
     "Testing interface:",
     ...(qaMode === "frontend" || qaMode === "full"

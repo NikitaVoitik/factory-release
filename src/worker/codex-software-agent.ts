@@ -1,7 +1,7 @@
 import type { SoftwareWorkerProcessInput } from "../dispatcher/local-software-process-launcher.ts";
 import type { SoftwareAgent } from "./software-worker.ts";
 import { SpawnCommandRunner, type CommandRunner } from "./command-runner.ts";
-import type { SoftwareRepository } from "./git-repository.ts";
+import type { SoftwareWorkspace } from "./product-software-workspace.ts";
 import type { PublishedSoftware, SoftwarePublisher } from "./software-publisher.ts";
 import {
   appendCodexMcpArguments,
@@ -12,7 +12,7 @@ import {
 } from "./codex-mcp.ts";
 
 export class CodexSoftwareAgent implements SoftwareAgent {
-  private readonly repository: SoftwareRepository;
+  private readonly workspace: SoftwareWorkspace;
   private readonly publisher: SoftwarePublisher;
   private readonly executable: string;
   private readonly model: string | undefined;
@@ -21,7 +21,7 @@ export class CodexSoftwareAgent implements SoftwareAgent {
   private readonly commandRunner: CommandRunner;
 
   constructor(
-    repository: SoftwareRepository,
+    workspace: SoftwareWorkspace,
     publisher: SoftwarePublisher,
     executable = "codex",
     model?: string,
@@ -29,7 +29,7 @@ export class CodexSoftwareAgent implements SoftwareAgent {
     mcpConfiguration: CodexMcpConfiguration = NO_MCP_OVERRIDES,
     commandRunner: CommandRunner = new SpawnCommandRunner(),
   ) {
-    this.repository = repository;
+    this.workspace = workspace;
     this.publisher = publisher;
     this.executable = executable;
     this.model = model;
@@ -39,10 +39,7 @@ export class CodexSoftwareAgent implements SoftwareAgent {
   }
 
   async run(input: SoftwareWorkerProcessInput): Promise<PublishedSoftware | null> {
-    const prepared = await this.repository.prepare(
-      input.request.task.id,
-      input.request.task.pullRequestBranch,
-    );
+    const prepared = await this.workspace.prepare(input);
 
     const args = [
       "exec",
@@ -68,26 +65,34 @@ export class CodexSoftwareAgent implements SoftwareAgent {
       return null;
     }
 
-    return this.publisher.publish(prepared, input.request.task);
+    const changed = await this.workspace.changed(prepared);
+
+    if (changed.length === 0) {
+      return null;
+    }
+
+    return this.publisher.publish(
+      changed.map((name) => ({ name, ...prepared.repositories[name] })),
+      input.request.task,
+    );
   }
 }
 
 export function createSoftwarePrompt(input: SoftwareWorkerProcessInput): string {
   const { task } = input.request;
   const summary = task.summary ?? "Not provided";
-  const side = task.side ?? "Not specified";
   const taskTypes = task.taskTypes.length > 0 ? task.taskTypes.join(", ") : "Not specified";
 
   return [
     "You are the software implementation worker for the factory.",
     "",
-    "Implement the task in the current repository.",
+    "Implement the task using the provided product repositories.",
+    "Change only the repositories necessary to complete the task.",
     "",
     `Task ID: ${task.id}`,
     `Title: ${task.title}`,
     `Summary: ${summary}`,
     `Complexity: ${task.complexity}`,
-    `Side: ${side}`,
     `Task types: ${taskTypes}`,
     "",
     "Task description:",
@@ -96,8 +101,9 @@ export function createSoftwarePrompt(input: SoftwareWorkerProcessInput): string 
     "</task-description>",
     "",
     "Factory-specific boundaries:",
-    "- Never modify an infrastructure repository or infrastructure configuration.",
-    "- Do not update Notion, merge branches, push commits, or open pull requests in this step.",
+    "- Do not modify infrastructure.",
+    "- Do not commit, push, merge branches, open pull requests, or update Notion.",
+    "- The factory owns publication.",
     "- Leave the completed and validated changes in the working tree.",
   ].join("\n");
 }
