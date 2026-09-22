@@ -156,7 +156,11 @@ describe("CodexQaAgent", () => {
     expect(prompt).toContain(
       "Local artifact directory: /artifacts/task-task-1/attempt-qa-attempt-1",
     );
-    expect(prompt).toContain("Record video for every browser run");
+    expect(prompt).toContain("Do not run tests, test commands, or add regression tests");
+    expect(prompt).toContain(
+      "Save MCP screenshots, page snapshots, console logs, and network logs",
+    );
+    expect(prompt).not.toContain("Run the relevant existing tests");
     expect(prompt).toContain("FACTORY_QA_ARTIFACT_DIR");
     expect(prompt).not.toContain("Parser URL:");
     expect(prompt).toContain("Pull request: https://github.com/product/client/pull/42");
