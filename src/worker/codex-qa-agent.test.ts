@@ -145,6 +145,9 @@ describe("CodexQaAgent", () => {
     expect(prompt).toContain(
       "Authenticate and create or modify test data through visible UI controls",
     );
+    expect(prompt).toContain(
+      "use PRODUCT_STAGING_QA_EMAIL and PRODUCT_STAGING_QA_PASSWORD from the process environment",
+    );
     expect(prompt).not.toContain("Exercise the backend directly through API requests");
     expect(prompt).toContain("Web URL: http://client.test");
     expect(prompt).toContain("API URL: unavailable to browser-only QA");
