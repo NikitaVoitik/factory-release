@@ -236,6 +236,7 @@ export function createQaPrompt(
     "Install dependencies, run setup commands, and start only the allowed local services you need.",
     "Perform task-specific checks and evidence collection in this same turn.",
     "The selected runtime is the source of behavioral evidence; reading a diff alone cannot justify QA Passed.",
+    "When a broad repository check fails, compare the same check against clean origin/main; record identical baseline diagnostics as unrelated warnings, and fail or block only diagnostics introduced by the task branches.",
     "",
     `Task ID: ${task.id}`,
     `Title: ${task.title}`,
