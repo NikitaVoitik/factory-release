@@ -54,6 +54,32 @@ describe("QA reports", () => {
     });
   });
 
+  it("defaults omitted completion evidence to an empty list", () => {
+    expect(
+      assembleQaReport(
+        PASSED_VERDICT,
+        [
+          {
+            event: "check_started",
+            checkId: "check",
+            recordedAt: "2026-04-20T10:00:00.000Z",
+            name: "Check",
+            expected: "It works.",
+          },
+          {
+            event: "check_completed",
+            checkId: "check",
+            recordedAt: "2026-04-20T10:01:00.000Z",
+            status: "passed",
+            observed: "It worked.",
+          },
+        ]
+          .map((event) => JSON.stringify(event))
+          .join("\n"),
+      ).checks[0]?.evidence,
+    ).toEqual([]);
+  });
+
   it("preserves an incomplete check in a blocked report", () => {
     const report = assembleQaReport(
       PASSED_VERDICT,
