@@ -239,7 +239,7 @@ describe("CoordinatorRunner", () => {
       fetchTask: async () => {
         throw new Error("Unexpected snapshot fetch");
       },
-      pollInQa: () => {
+      pollQaTriggers: () => {
         pollCalls += 1;
 
         return poll;
@@ -311,7 +311,7 @@ describe("CoordinatorRunner", () => {
       (error) => errors.push(error),
       60_000,
       {
-        pollInQa: async () => [
+        pollQaTriggers: async () => [
           {
             pageId: "bad-page",
             status: "In QA" as const,
@@ -528,7 +528,7 @@ function createPollingRunner(
     (error) => errors.push(error),
     60_000,
     {
-      pollInQa,
+      pollQaTriggers: pollInQa,
       fetchTask: async (pageUrl: string) => {
         const pageId = pageUrl.split("/").at(-1) ?? "page";
 

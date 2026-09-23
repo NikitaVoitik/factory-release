@@ -10,7 +10,7 @@ import {
   type TransitionRejection,
   type WorkType,
 } from "../task.ts";
-import type { NotionTaskStatus } from "../notion/notion-task-source.ts";
+import type { NotionQaTriggerStatus, NotionTaskStatus } from "../notion/notion-task-source.ts";
 import type { TaskInput } from "../tasks/task-input.ts";
 import type { QaReport } from "../worker/qa-report.ts";
 import type { FactoryDatabase } from "./database.ts";
@@ -43,6 +43,7 @@ export interface QueueEntryRecord {
   readonly createdAt: string;
   readonly claimedAt: string | null;
   readonly consumedAt: string | null;
+  readonly notionTriggerStatus?: NotionQaTriggerStatus | null;
 }
 
 export interface QueueClaim extends QueueEntryRecord {
@@ -86,7 +87,7 @@ export interface NotionStatusUpdateRecord {
 export interface NotionTriggerEventRecord {
   readonly id: number;
   readonly pageId: string;
-  readonly status: "In QA";
+  readonly status: NotionQaTriggerStatus;
   readonly editedAt: string;
   readonly taskId: string | null;
   readonly outcome: "accepted" | "rejected_active" | "baseline" | "rejected_snapshot";
@@ -236,9 +237,13 @@ export class TaskStore {
     );
   }
 
-  acceptNotionInQaTrigger(input: TaskInput, editedAt: string): NotionTriggerResult {
+  acceptNotionQaTrigger(
+    input: TaskInput,
+    status: NotionQaTriggerStatus,
+    editedAt: string,
+  ): NotionTriggerResult {
     if (input.source !== "notion" || !input.sourceId) {
-      throw new Error("An In QA trigger requires a Notion task with a source ID");
+      throw new Error("A Notion QA trigger requires a Notion task with a source ID");
     }
 
     const pageId = input.sourceId;
@@ -251,7 +256,7 @@ export class TaskStore {
           .where(
             and(
               eq(notionTriggerEvents.pageId, pageId),
-              eq(notionTriggerEvents.status, "In QA"),
+              eq(notionTriggerEvents.status, status),
               eq(notionTriggerEvents.editedAt, editedAt),
             ),
           )
@@ -284,7 +289,7 @@ export class TaskStore {
             .insert(notionTriggerEvents)
             .values({
               pageId,
-              status: "In QA",
+              status,
               editedAt,
               taskId,
               outcome: "rejected_active",
@@ -359,13 +364,14 @@ export class TaskStore {
             workType: "qa",
             status: "queued",
             createdAt: now,
+            notionTriggerStatus: status,
           })
           .run();
         this.updateTask(taskId, "qa_queued", version);
         this.insertTransition(
           taskId,
           version,
-          "notion.in_qa",
+          status === "In QA" ? "notion.in_qa" : "notion.prepped",
           before.state,
           "qa_queued",
           queueEntryId,
@@ -375,7 +381,7 @@ export class TaskStore {
           .insert(notionTriggerEvents)
           .values({
             pageId,
-            status: "In QA",
+            status,
             editedAt,
             taskId,
             outcome: "accepted",
@@ -396,7 +402,7 @@ export class TaskStore {
       .get()?.watermarkAt;
   }
 
-  hasNotionObservation(pageId: string, status: "In QA", editedAt: string): boolean {
+  hasNotionObservation(pageId: string, status: NotionQaTriggerStatus, editedAt: string): boolean {
     return (
       this.database
         .select({ id: notionTriggerEvents.id })
@@ -437,12 +443,13 @@ export class TaskStore {
     );
   }
 
-  rejectNotionSnapshot(pageId: string, editedAt: string): void {
-    this.insertNotionObservation(pageId, editedAt, "rejected_snapshot", this.readClock());
+  rejectNotionSnapshot(pageId: string, status: NotionQaTriggerStatus, editedAt: string): void {
+    this.insertNotionObservation(pageId, status, editedAt, "rejected_snapshot", this.readClock());
   }
 
   private insertNotionObservation(
     pageId: string,
+    status: NotionQaTriggerStatus,
     editedAt: string,
     outcome: "baseline" | "rejected_snapshot",
     createdAt: string,
@@ -451,7 +458,7 @@ export class TaskStore {
       .insert(notionTriggerEvents)
       .values({
         pageId,
-        status: "In QA",
+        status,
         editedAt,
         taskId: null,
         outcome,
@@ -611,6 +618,7 @@ export class TaskStore {
             createdAt: queueEntries.createdAt,
             claimedAt: queueEntries.claimedAt,
             consumedAt: queueEntries.consumedAt,
+            notionTriggerStatus: queueEntries.notionTriggerStatus,
             taskVersion: tasks.version,
           })
           .from(queueEntries)

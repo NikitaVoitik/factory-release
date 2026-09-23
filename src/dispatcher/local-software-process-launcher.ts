@@ -15,6 +15,7 @@ export const WORKER_LAUNCH_REQUEST_SCHEMA = v.object({
     createdAt: v.string(),
     claimedAt: v.string(),
     consumedAt: v.nullable(v.string()),
+    notionTriggerStatus: v.optional(v.nullable(v.picklist(["Prepped", "In QA"]))),
     taskVersion: v.number(),
   }),
   task: v.object({

@@ -82,7 +82,7 @@ describe("NotionApiTaskSource", () => {
     }
   });
 
-  it("paginates a data-source query filtered to only In QA", async () => {
+  it("paginates a bounded data-source query filtered to exact QA trigger statuses", async () => {
     const queryBodies: string[] = [];
 
     const source = new NotionApiTaskSource(
@@ -121,7 +121,7 @@ describe("NotionApiTaskSource", () => {
     );
 
     await expect(
-      source.pollInQa("2026-05-01T09:00:00.000Z", "2026-05-01T11:00:00.000Z"),
+      source.pollQaTriggers("2026-05-01T09:00:00.000Z", "2026-05-01T11:00:00.000Z"),
     ).resolves.toMatchObject([
       {
         pageId: PAGE_ID,
@@ -130,8 +130,8 @@ describe("NotionApiTaskSource", () => {
       },
     ]);
     expect(queryBodies).toEqual([
-      '{"filter":{"and":[{"property":"Status","status":{"equals":"In QA"}},{"timestamp":"last_edited_time","last_edited_time":{"on_or_after":"2026-05-01T09:00:00.000Z"}},{"timestamp":"last_edited_time","last_edited_time":{"on_or_before":"2026-05-01T11:00:00.000Z"}}]},"sorts":[{"timestamp":"last_edited_time","direction":"ascending"}]}',
-      '{"filter":{"and":[{"property":"Status","status":{"equals":"In QA"}},{"timestamp":"last_edited_time","last_edited_time":{"on_or_after":"2026-05-01T09:00:00.000Z"}},{"timestamp":"last_edited_time","last_edited_time":{"on_or_before":"2026-05-01T11:00:00.000Z"}}]},"sorts":[{"timestamp":"last_edited_time","direction":"ascending"}],"start_cursor":"page 2"}',
+      '{"filter":{"and":[{"or":[{"property":"Status","status":{"equals":"Prepped"}},{"property":"Status","status":{"equals":"In QA"}}]},{"timestamp":"last_edited_time","last_edited_time":{"on_or_after":"2026-05-01T09:00:00.000Z"}},{"timestamp":"last_edited_time","last_edited_time":{"on_or_before":"2026-05-01T11:00:00.000Z"}}]},"sorts":[{"timestamp":"last_edited_time","direction":"ascending"}]}',
+      '{"filter":{"and":[{"or":[{"property":"Status","status":{"equals":"Prepped"}},{"property":"Status","status":{"equals":"In QA"}}]},{"timestamp":"last_edited_time","last_edited_time":{"on_or_after":"2026-05-01T09:00:00.000Z"}},{"timestamp":"last_edited_time","last_edited_time":{"on_or_before":"2026-05-01T11:00:00.000Z"}}]},"sorts":[{"timestamp":"last_edited_time","direction":"ascending"}],"start_cursor":"page 2"}',
     ]);
   });
 
@@ -178,16 +178,16 @@ describe("NotionApiTaskSource", () => {
     );
 
     await expect(
-      source.pollInQa("2026-05-01T09:00:00.000Z", "2026-05-01T10:00:00.000Z"),
+      source.pollQaTriggers("2026-05-01T09:00:00.000Z", "2026-05-01T10:00:00.000Z"),
     ).rejects.toThrow("Notion returned 429");
     await expect(
-      source.pollInQa("2026-05-01T09:00:00.000Z", "2026-05-01T10:00:01.000Z"),
+      source.pollQaTriggers("2026-05-01T09:00:00.000Z", "2026-05-01T10:00:01.000Z"),
     ).rejects.toThrow("rate limited until 2026-05-01T10:00:15.000Z");
     expect(requests).toBe(1);
 
     now += 15_000;
     await expect(
-      source.pollInQa("2026-05-01T09:00:00.000Z", "2026-05-01T10:00:15.000Z"),
+      source.pollQaTriggers("2026-05-01T09:00:00.000Z", "2026-05-01T10:00:15.000Z"),
     ).rejects.toThrow("Notion returned 429");
     expect(requests).toBe(2);
   });
@@ -217,17 +217,17 @@ describe("NotionApiTaskSource", () => {
     );
 
     await expect(
-      dated.pollInQa("2026-05-01T09:00:00.000Z", "2026-05-01T10:00:00.000Z"),
+      dated.pollQaTriggers("2026-05-01T09:00:00.000Z", "2026-05-01T10:00:00.000Z"),
     ).rejects.toThrow("Notion returned 429");
     await expect(
-      dated.pollInQa("2026-05-01T09:00:00.000Z", "2026-05-01T10:00:01.000Z"),
+      dated.pollQaTriggers("2026-05-01T09:00:00.000Z", "2026-05-01T10:00:01.000Z"),
     ).rejects.toThrow("rate limited until 2026-05-01T10:00:20.000Z");
 
     await expect(
-      fallback.pollInQa("2026-05-01T09:00:00.000Z", "2026-05-01T10:00:00.000Z"),
+      fallback.pollQaTriggers("2026-05-01T09:00:00.000Z", "2026-05-01T10:00:00.000Z"),
     ).rejects.toThrow("Notion returned 429");
     await expect(
-      fallback.pollInQa("2026-05-01T09:00:00.000Z", "2026-05-01T10:00:01.000Z"),
+      fallback.pollQaTriggers("2026-05-01T09:00:00.000Z", "2026-05-01T10:00:01.000Z"),
     ).rejects.toThrow("rate limited until 2026-05-01T10:00:30.000Z");
   });
 

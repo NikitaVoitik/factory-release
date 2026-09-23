@@ -99,7 +99,7 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
 
     return new SpawnedQaWorker(child, {
       request,
-      runtimeSelection: this.runtimeSelection,
+      runtimeSelection: qaRuntimeSelection(request, this.runtimeSelection),
       artifactDirectory: qaArtifactDirectory(this.artifactRoot, request.task.id, request.attemptId),
       resultUrls: {
         passed: `${resultBase}/passed`,
@@ -108,6 +108,15 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
       },
     });
   }
+}
+
+export function qaRuntimeSelection(
+  request: { readonly claim: { readonly notionTriggerStatus?: "Prepped" | "In QA" | null } },
+  configured: RuntimeSelection,
+): RuntimeSelection {
+  return request.claim.notionTriggerStatus === "In QA"
+    ? { client: "staging", backend: "staging" }
+    : configured;
 }
 
 export function qaWorkerEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {

@@ -277,6 +277,11 @@ export function createQaPrompt(
     ...(input.runtimeSelection.client === "local"
       ? [
           `- Start the client locally at ${runtime.web.url}; the factory will verify ${runtime.web.readinessUrl}.`,
+          ...(input.runtimeSelection.backend === "staging"
+            ? [
+                `- Start the client with NEXT_PUBLIC_API_URL=/api/proxy, BACKEND_URL=${runtime.api.url}, and NEXT_PUBLIC_BACKEND_URL=${runtime.api.url} so browser authentication remains same-origin.`,
+              ]
+            : []),
         ]
       : [
           `- Use the supplied staging web URL ${runtime.web.url}; do not start a local replacement.`,

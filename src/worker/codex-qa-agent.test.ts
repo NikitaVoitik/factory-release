@@ -233,6 +233,9 @@ describe("CodexQaAgent", () => {
     expect(prompt).toContain("Task ID: task-1");
     expect(prompt).toContain("Client runtime: local");
     expect(prompt).toContain("Backend runtime: staging (server and parser together)");
+    expect(prompt).toContain("NEXT_PUBLIC_API_URL=/api/proxy");
+    expect(prompt).toContain("BACKEND_URL=http://api.test");
+    expect(prompt).toContain("NEXT_PUBLIC_BACKEND_URL=http://api.test");
     expect(prompt).toContain("QA mode: full");
     expect(prompt).toContain("Use Playwright to exercise the web application");
     expect(prompt).toContain("Browser QA is UI-only");

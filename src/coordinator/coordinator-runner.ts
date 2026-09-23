@@ -153,7 +153,7 @@ export class CoordinatorRunner {
     }
 
     try {
-      const triggers = await this.notionTriggerSource?.pollInQa(watermark, pollStartedAt);
+      const triggers = await this.notionTriggerSource?.pollQaTriggers(watermark, pollStartedAt);
 
       if (!this.isCurrent(generation)) {
         return;
@@ -180,11 +180,14 @@ export class CoordinatorRunner {
             return;
           }
 
-          if (this.store.acceptNotionInQaTrigger(task, trigger.editedAt).outcome === "accepted") {
+          if (
+            this.store.acceptNotionQaTrigger(task, trigger.status, trigger.editedAt).outcome ===
+            "accepted"
+          ) {
             accepted = true;
           }
         } catch (error) {
-          this.store.rejectNotionSnapshot(trigger.pageId, trigger.editedAt);
+          this.store.rejectNotionSnapshot(trigger.pageId, trigger.status, trigger.editedAt);
           this.reportError(
             new Error(`Could not read Notion page snapshot ${trigger.pageId}: ${String(error)}`),
           );

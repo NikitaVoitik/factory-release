@@ -1,6 +1,10 @@
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { qaArtifactDirectory, terminateAttemptProcesses } from "./local-qa-process-launcher.ts";
+import {
+  qaArtifactDirectory,
+  qaRuntimeSelection,
+  terminateAttemptProcesses,
+} from "./local-qa-process-launcher.ts";
 
 interface MutableChild {
   pid: number;
@@ -8,11 +12,28 @@ interface MutableChild {
   kill(): boolean;
 }
 
+function requestWithNotionStatus(status?: "Prepped" | "In QA") {
+  return { claim: { notionTriggerStatus: status } };
+}
+
 describe("local QA artifact directory", () => {
   it("isolates artifacts by task and attempt without allowing path traversal", () => {
     expect(qaArtifactDirectory("/factory/artifacts", "../task/1", "../attempt/2")).toBe(
       resolve("/factory/artifacts", "task-..%2Ftask%2F1", "attempt-..%2Fattempt%2F2"),
     );
+  });
+});
+
+describe("QA runtime selection", () => {
+  it("forces deployed In QA work to staging and retains configured branch runtime otherwise", () => {
+    const configured = { client: "local", backend: "staging" } as const;
+
+    expect(qaRuntimeSelection(requestWithNotionStatus("In QA"), configured)).toEqual({
+      client: "staging",
+      backend: "staging",
+    });
+    expect(qaRuntimeSelection(requestWithNotionStatus("Prepped"), configured)).toBe(configured);
+    expect(qaRuntimeSelection(requestWithNotionStatus(), configured)).toBe(configured);
   });
 });
 

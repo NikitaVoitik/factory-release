@@ -36,6 +36,7 @@ describe("TaskStore", () => {
           createdAt: NOW,
           claimedAt: null,
           consumedAt: null,
+          notionTriggerStatus: null,
         },
       ]);
       expect(store.getTaskHistory(TASK_ID)).toMatchObject([
@@ -348,6 +349,7 @@ describe("TaskStore", () => {
         createdAt: NOW,
         claimedAt: NOW,
         consumedAt: null,
+        notionTriggerStatus: null,
         taskVersion: 2,
       });
       expect(store.claimNext()).toBeNull();
@@ -462,6 +464,7 @@ describe("TaskStore", () => {
           { version: 8, filename: "008_multi_repository_publications.sql" },
           { version: 9, filename: "009_notion_trigger_events.sql" },
           { version: 10, filename: "010_notion_poll_watermark.sql" },
+          { version: 11, filename: "011_notion_qa_status_semantics.sql" },
         ]);
       } finally {
         reopened.$client.close();

@@ -25,23 +25,74 @@ describe("Notion In QA triggers", () => {
     const store = createStore(["task-1", "qa-queue-1"]);
     const input = notionInput("Initial snapshot");
 
-    expect(store.acceptNotionInQaTrigger(input, "2026-05-01T10:00:00.000Z")).toMatchObject({
+    expect(store.acceptNotionQaTrigger(input, "In QA", "2026-05-01T10:00:00.000Z")).toMatchObject({
       outcome: "accepted",
       task: { id: "task-1", state: "qa_queued", description: "Initial snapshot" },
     });
     expect(store.getQueuedEntries()).toMatchObject([{ taskId: "task-1", workType: "qa" }]);
-    expect(store.acceptNotionInQaTrigger(input, "2026-05-01T10:00:00.000Z")).toEqual({
+    expect(store.acceptNotionQaTrigger(input, "In QA", "2026-05-01T10:00:00.000Z")).toEqual({
       outcome: "duplicate",
     });
     expect(store.getNotionTriggerEvents("page-1")).toHaveLength(1);
   });
 
-  it("records a changed event as rejected while the task is active", () => {
-    const store = createStore(["task-1", "qa-queue-1"]);
-    store.acceptNotionInQaTrigger(notionInput("First"), "2026-05-01T10:00:00.000Z");
+  it("persists Prepped separately from In QA through a restart", () => {
+    const directory = mkdtempSync(join(tmpdir(), "product-notion-status-restart-"));
+    directories.push(directory);
+    const path = join(directory, "factory.sqlite");
+    const firstDatabase = openFactoryDatabase(path);
+    const ids = ["task-1", "qa-queue-1"][Symbol.iterator]();
+    const firstStore = new TaskStore(firstDatabase, () => ids.next().value ?? "unexpected-id");
 
     expect(
-      store.acceptNotionInQaTrigger(notionInput("Changed"), "2026-05-01T11:00:00.000Z"),
+      firstStore.acceptNotionQaTrigger(
+        notionInput("Branch QA"),
+        "Prepped",
+        "2026-05-01T10:00:00.000Z",
+      ).outcome,
+    ).toBe("accepted");
+    expect(firstStore.getQueuedEntries()).toMatchObject([
+      { notionTriggerStatus: "Prepped", workType: "qa" },
+    ]);
+    firstDatabase.$client.close();
+
+    const secondDatabase = openFactoryDatabase(path);
+    databases.push(secondDatabase);
+    const secondStore = new TaskStore(secondDatabase);
+
+    expect(secondStore.getQueuedEntries()).toMatchObject([{ notionTriggerStatus: "Prepped" }]);
+    expect(secondStore.hasNotionObservation("page-1", "Prepped", "2026-05-01T10:00:00.000Z")).toBe(
+      true,
+    );
+    expect(secondStore.hasNotionObservation("page-1", "In QA", "2026-05-01T10:00:00.000Z")).toBe(
+      false,
+    );
+  });
+
+  it("records a status move at the same edit timestamp as a distinct observation", () => {
+    const store = createStore(["task-1", "qa-queue-1"]);
+    const editedAt = "2026-05-01T10:00:00.000Z";
+
+    expect(store.acceptNotionQaTrigger(notionInput("Branch QA"), "Prepped", editedAt).outcome).toBe(
+      "accepted",
+    );
+    expect(store.acceptNotionQaTrigger(notionInput("Deployed QA"), "In QA", editedAt).outcome).toBe(
+      "rejected_active",
+    );
+    expect(
+      store.getNotionTriggerEvents("page-1").map(({ status, outcome }) => ({ status, outcome })),
+    ).toEqual([
+      { status: "Prepped", outcome: "accepted" },
+      { status: "In QA", outcome: "rejected_active" },
+    ]);
+  });
+
+  it("records a changed event as rejected while the task is active", () => {
+    const store = createStore(["task-1", "qa-queue-1"]);
+    store.acceptNotionQaTrigger(notionInput("First"), "In QA", "2026-05-01T10:00:00.000Z");
+
+    expect(
+      store.acceptNotionQaTrigger(notionInput("Changed"), "In QA", "2026-05-01T11:00:00.000Z"),
     ).toMatchObject({ outcome: "rejected_active", task: { description: "First" } });
     expect(store.getQueuedEntries()).toHaveLength(1);
     expect(store.getNotionTriggerEvents("page-1").map((event) => event.outcome)).toEqual([
@@ -53,8 +104,9 @@ describe("Notion In QA triggers", () => {
   it("accepts a changed event after the prior QA attempt reaches an idle state", () => {
     const store = createStore(["task-1", "qa-queue-1", "claim-1", "qa-queue-2"]);
 
-    const accepted = store.acceptNotionInQaTrigger(
+    const accepted = store.acceptNotionQaTrigger(
       notionInput("First"),
+      "In QA",
       "2026-05-01T10:00:00.000Z",
     );
 
@@ -74,7 +126,7 @@ describe("Notion In QA triggers", () => {
     expect(store.finishQaAttempt("task-1", "attempt-1", passedReport()).accepted).toBe(true);
 
     expect(
-      store.acceptNotionInQaTrigger(notionInput("Changed"), "2026-05-01T11:00:00.000Z"),
+      store.acceptNotionQaTrigger(notionInput("Changed"), "In QA", "2026-05-01T11:00:00.000Z"),
     ).toMatchObject({
       outcome: "accepted",
       task: { state: "qa_queued", description: "Changed" },
@@ -136,7 +188,7 @@ describe("Notion In QA triggers", () => {
         .prepare(
           `INSERT INTO notion_trigger_events
              (page_id, status, edited_at, outcome, created_at)
-           VALUES ('page', 'Prepped', 'edited', 'baseline', 'created')`,
+           VALUES ('page', 'Ready', 'edited', 'baseline', 'created')`,
         )
         .run(),
     ).toThrow(/CHECK constraint failed/u);
