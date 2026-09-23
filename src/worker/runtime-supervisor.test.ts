@@ -68,6 +68,10 @@ describe("ProductRuntimePolicy", () => {
       FACTORY_QA_STAGING_WEB_URL: "https://web.test",
       FACTORY_QA_STAGING_API_URL: "https://api.test#fragment",
     },
+    {
+      FACTORY_QA_STAGING_WEB_URL: "https://user:password@web.test",
+      FACTORY_QA_STAGING_API_URL: "https://api.test",
+    },
     { FACTORY_QA_API_HEALTH_PATH: "/health?full=true" },
     { FACTORY_QA_API_HEALTH_PATH: "//other.test/health" },
   ])("rejects unsafe runtime URL configuration", (environment) => {
