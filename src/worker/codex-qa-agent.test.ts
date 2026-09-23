@@ -199,6 +199,7 @@ describe("CodexQaAgent", () => {
     expect(prompt).toContain(
       "use PRODUCT_STAGING_QA_EMAIL and PRODUCT_STAGING_QA_PASSWORD from the process environment",
     );
+    expect(prompt).toContain("complete a fresh UI sign-in");
     expect(prompt).toContain("Use the configured Playwright MCP tools for all browser interaction");
     expect(prompt).toContain("Exercise the backend directly through API requests");
     expect(prompt).toContain("Web URL: http://client.test");
