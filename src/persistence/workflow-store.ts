@@ -16,6 +16,7 @@ import type { QaReport } from "../worker/qa-report.ts";
 import type { FactoryDatabase } from "./database.ts";
 import {
   attempts,
+  notionPollState,
   notionStatusUpdates,
   notionTriggerEvents,
   pullRequests,
@@ -88,7 +89,7 @@ export interface NotionTriggerEventRecord {
   readonly status: "In QA";
   readonly editedAt: string;
   readonly taskId: string | null;
-  readonly outcome: "accepted" | "rejected_active";
+  readonly outcome: "accepted" | "rejected_active" | "baseline" | "rejected_snapshot";
   readonly createdAt: string;
 }
 
@@ -386,6 +387,69 @@ export class TaskStore {
       },
       { behavior: "immediate" },
     );
+  }
+
+  isNotionPollingInitialized(): boolean {
+    return (
+      this.database.select({ singleton: notionPollState.singleton }).from(notionPollState).get() !==
+      undefined
+    );
+  }
+
+  initializeNotionPolling(
+    pages: readonly {
+      readonly pageId: string;
+      readonly editedAt: string;
+      readonly valid: boolean;
+    }[],
+  ): boolean {
+    return this.database.transaction(
+      () => {
+        if (this.isNotionPollingInitialized()) {
+          return false;
+        }
+
+        const now = this.readClock();
+
+        for (const page of pages) {
+          this.insertNotionObservation(
+            page.pageId,
+            page.editedAt,
+            page.valid ? "baseline" : "rejected_snapshot",
+            now,
+          );
+        }
+
+        this.database.insert(notionPollState).values({ singleton: 1, initializedAt: now }).run();
+
+        return true;
+      },
+      { behavior: "immediate" },
+    );
+  }
+
+  rejectNotionSnapshot(pageId: string, editedAt: string): void {
+    this.insertNotionObservation(pageId, editedAt, "rejected_snapshot", this.readClock());
+  }
+
+  private insertNotionObservation(
+    pageId: string,
+    editedAt: string,
+    outcome: "baseline" | "rejected_snapshot",
+    createdAt: string,
+  ): void {
+    this.database
+      .insert(notionTriggerEvents)
+      .values({
+        pageId,
+        status: "In QA",
+        editedAt,
+        taskId: null,
+        outcome,
+        createdAt,
+      })
+      .onConflictDoNothing()
+      .run();
   }
 
   handleEvent(taskId: string, expectedVersion: number, event: StoreEvent): TaskUpdateResult {

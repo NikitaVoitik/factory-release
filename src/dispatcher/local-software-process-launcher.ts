@@ -2,6 +2,7 @@ import { spawn, type ChildProcessByStdio } from "node:child_process";
 import type { Writable } from "node:stream";
 import * as v from "valibot";
 import type { LaunchRequest, WorkerHandle, WorkerLauncher } from "./local-dispatcher.ts";
+import { sanitizeWorkerEnvironment } from "./worker-environment.ts";
 
 export const WORKER_LAUNCH_REQUEST_SCHEMA = v.object({
   attemptId: v.string(),
@@ -132,7 +133,7 @@ export class LocalSoftwareProcessLauncher implements WorkerLauncher {
 
     try {
       child = spawn(this.executable, this.args, {
-        env: this.environment,
+        env: softwareWorkerEnvironment(this.environment),
         stdio: ["pipe", "inherit", "inherit"],
       });
       child.once("exit", (code, signal) => {
@@ -160,6 +161,10 @@ export class LocalSoftwareProcessLauncher implements WorkerLauncher {
 
     return new SpawnedWorker(child, input);
   }
+}
+
+export function softwareWorkerEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return sanitizeWorkerEnvironment(environment);
 }
 
 class SpawnedWorker implements WorkerHandle {

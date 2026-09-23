@@ -87,7 +87,15 @@ const dispatcher =
     : undefined;
 
 const runner = dispatcher
-  ? new CoordinatorRunner(store, dispatcher, notion, console.error, notionConfig.intervalMs, notion)
+  ? new CoordinatorRunner(
+      store,
+      dispatcher,
+      notion,
+      console.error,
+      1_000,
+      notion,
+      notionConfig.intervalMs,
+    )
   : undefined;
 
 const server = createCoordinatorServer(store, undefined, dispatcher, notion, () => runner?.wake());

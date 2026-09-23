@@ -4,6 +4,7 @@ import type { Writable } from "node:stream";
 import * as v from "valibot";
 import { RUNTIME_SELECTION_SCHEMA, type RuntimeSelection } from "../runtime-selection.ts";
 import type { LaunchRequest, WorkerHandle, WorkerLauncher } from "./local-dispatcher.ts";
+import { sanitizeWorkerEnvironment } from "./worker-environment.ts";
 import {
   WORKER_LAUNCH_REQUEST_SCHEMA,
   type WorkerExit,
@@ -78,7 +79,7 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
     try {
       child = spawn(this.executable, this.args, {
         detached: true,
-        env: { ...this.environment, [QA_PROCESS_GROUP_LEADER_ENV]: "1" },
+        env: qaWorkerEnvironment(this.environment),
         stdio: ["pipe", "inherit", "inherit"],
       });
       child.once("exit", (code, signal) => {
@@ -114,6 +115,13 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
       },
     });
   }
+}
+
+export function qaWorkerEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return {
+    ...sanitizeWorkerEnvironment(environment),
+    [QA_PROCESS_GROUP_LEADER_ENV]: "1",
+  };
 }
 
 export function qaArtifactDirectory(

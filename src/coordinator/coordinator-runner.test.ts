@@ -160,9 +160,6 @@ describe("CoordinatorRunner", () => {
 
     const errors: unknown[] = [];
     let shouldFail = true;
-    let pollCalls = 0;
-    let activePolls = 0;
-    let maximumActivePolls = 0;
 
     const notion: NotionTaskStatusSink = {
       updateStatus: async () => {
@@ -173,30 +170,7 @@ describe("CoordinatorRunner", () => {
       },
     };
 
-    const triggerSource = {
-      pollInQa: async () => {
-        const call = ++pollCalls;
-        activePolls += 1;
-        maximumActivePolls = Math.max(maximumActivePolls, activePolls);
-        await new Promise<void>((resolve) => setImmediate(resolve));
-        activePolls -= 1;
-
-        if (call === 1) {
-          throw new Error("Notion polling is unavailable");
-        }
-
-        return [];
-      },
-    };
-
-    const runner = new CoordinatorRunner(
-      store,
-      dispatcher,
-      notion,
-      (error) => errors.push(error),
-      1_000,
-      triggerSource,
-    );
+    const runner = new CoordinatorRunner(store, dispatcher, notion, (error) => errors.push(error));
 
     try {
       store.createTask("task-1", {
@@ -224,12 +198,154 @@ describe("CoordinatorRunner", () => {
 
       await runner.runOnce();
       expect(store.getPendingNotionStatusUpdates()).toHaveLength(1);
-      expect(errors).toHaveLength(2);
+      expect(errors).toHaveLength(1);
 
       await Promise.all([runner.runOnce(), runner.runOnce()]);
       expect(store.getPendingNotionStatusUpdates()).toEqual([]);
-      expect(pollCalls).toBe(4);
-      expect(maximumActivePolls).toBe(1);
+    } finally {
+      database.$client.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("dispatches work and delivers the outbox while a non-overlapping poll is unresolved", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "product-factory-independent-poll-"));
+    const database = openFactoryDatabase(join(directory, "factory.sqlite"));
+
+    const store = new TaskStore(
+      database,
+      createIdSequence(["software-queue", "claim", "qa-queue", "qa-claim"]),
+      () => "2026-05-01T12:00:00.000Z",
+    );
+
+    const qa = new RecordingLauncher();
+    const notion = new RecordingNotionStatusSink();
+
+    const dispatcher = new LocalDispatcher(
+      store,
+      new RecordingLauncher(),
+      qa,
+      createIdSequence(["qa-attempt"]),
+    );
+
+    let resolvePoll: ((value: readonly []) => void) | undefined;
+    let pollCalls = 0;
+
+    const poll = new Promise<readonly []>((resolve) => {
+      resolvePoll = resolve;
+    });
+
+    const runner = new CoordinatorRunner(store, dispatcher, notion, undefined, 1_000, {
+      pollInQa: () => {
+        pollCalls += 1;
+
+        return poll;
+      },
+    });
+
+    try {
+      store.initializeNotionPolling([]);
+      store.createTask("task", {
+        source: "notion",
+        sourceId: "page",
+        title: "Task",
+        description: "Description",
+        complexity: "S",
+        taskTypes: [],
+      });
+      const claim = store.claimNext();
+
+      if (!claim) {
+        throw new Error("Expected software claim");
+      }
+
+      store.startClaim(claim.id, claim.claimId, "software-attempt", claim.taskVersion);
+      store.finishSoftwareAttempt("task", "software-attempt", {
+        outcome: "prepped",
+        publications: [
+          {
+            repository: "client",
+            branch: "factory/task",
+            url: "https://github.com/example-org/client/pull/42",
+          },
+        ],
+      });
+
+      const firstPoll = runner.pollNotion();
+      const secondPoll = runner.pollNotion();
+      await runner.runOnce();
+
+      expect(pollCalls).toBe(1);
+      expect(qa.requests).toHaveLength(1);
+      expect(notion.updates).toEqual([{ pageId: "page", status: "Prepped" }]);
+
+      resolvePoll?.([]);
+      await Promise.all([firstPoll, secondPoll]);
+    } finally {
+      database.$client.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("isolates a bad page and wakes dispatch immediately for a valid edited page", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "product-factory-isolated-page-"));
+    const database = openFactoryDatabase(join(directory, "factory.sqlite"));
+
+    const store = new TaskStore(
+      database,
+      createIdSequence(["task", "qa-queue", "claim"]),
+      () => "2026-05-01T12:00:00.000Z",
+    );
+
+    const qa = new RecordingLauncher();
+    const errors: Error[] = [];
+
+    const runner = new CoordinatorRunner(
+      store,
+      new LocalDispatcher(store, new RecordingLauncher(), qa, createIdSequence(["qa-attempt"])),
+      undefined,
+      (error) => errors.push(error),
+      60_000,
+      {
+        pollInQa: async () => [
+          {
+            pageId: "bad-page",
+            status: "In QA" as const,
+            editedAt: "2026-05-01T11:00:00.000Z",
+            error: new Error("Could not read Notion page snapshot bad-page"),
+          },
+          {
+            pageId: "valid-page",
+            status: "In QA" as const,
+            editedAt: "2026-05-01T11:00:00.000Z",
+            task: {
+              source: "notion" as const,
+              sourceId: "valid-page",
+              title: "Valid",
+              description: "Valid snapshot",
+              complexity: "S" as const,
+              taskTypes: [],
+            },
+          },
+        ],
+      },
+    );
+
+    try {
+      store.initializeNotionPolling([]);
+      await runner.pollNotion();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      expect(qa.requests).toHaveLength(1);
+      expect(errors.map((error) => error.message)).toEqual([
+        "Could not read Notion page snapshot bad-page",
+      ]);
+      expect(store.getNotionTriggerEvents("bad-page")).toMatchObject([
+        { outcome: "rejected_snapshot", taskId: null },
+      ]);
+      expect(store.getNotionTriggerEvents("valid-page")).toMatchObject([
+        { outcome: "accepted", taskId: "task" },
+      ]);
     } finally {
       database.$client.close();
       rmSync(directory, { recursive: true, force: true });

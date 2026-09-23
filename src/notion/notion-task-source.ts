@@ -115,8 +115,17 @@ export interface NotionTrigger {
   readonly task: TaskInput;
 }
 
+export interface NotionTriggerSnapshotError {
+  readonly pageId: string;
+  readonly status: "In QA";
+  readonly editedAt: string;
+  readonly error: Error;
+}
+
+export type NotionPollItem = NotionTrigger | NotionTriggerSnapshotError;
+
 export interface NotionTriggerSource {
-  pollInQa(): Promise<readonly NotionTrigger[]>;
+  pollInQa(): Promise<readonly NotionPollItem[]>;
 }
 
 interface NotionInQaQuery {
@@ -148,7 +157,7 @@ export class NotionApiTaskSource implements NotionTaskSource {
     this.dataSourceId = dataSourceId;
   }
 
-  async pollInQa(): Promise<readonly NotionTrigger[]> {
+  async pollInQa(): Promise<readonly NotionPollItem[]> {
     if (!this.dataSourceId) {
       throw new Error("NOTION_TASKS_DATA_SOURCE_ID is required for polling");
     }
@@ -156,12 +165,23 @@ export class NotionApiTaskSource implements NotionTaskSource {
     const pages = await this.queryInQa();
 
     return Promise.all(
-      pages.map(async (page) => ({
-        pageId: page.id,
-        status: "In QA" as const,
-        editedAt: page.last_edited_time,
-        task: await this.fetchTask(page.url),
-      })),
+      pages.map(async (page): Promise<NotionPollItem> => {
+        try {
+          return {
+            pageId: page.id,
+            status: "In QA",
+            editedAt: page.last_edited_time,
+            task: await this.fetchTask(page.url),
+          };
+        } catch {
+          return {
+            pageId: page.id,
+            status: "In QA",
+            editedAt: page.last_edited_time,
+            error: new Error(`Could not read Notion page snapshot ${page.id}`),
+          };
+        }
+      }),
     );
   }
 

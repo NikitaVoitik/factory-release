@@ -81,6 +81,57 @@ describe("Notion In QA triggers", () => {
     });
     expect(store.getTaskQueueEntries("task-1")).toHaveLength(2);
   });
+
+  it("persists an inspectable first-poll baseline across restart and accepts only a later edit", () => {
+    const directory = mkdtempSync(join(tmpdir(), "product-notion-baseline-"));
+    directories.push(directory);
+    const path = join(directory, "factory.sqlite");
+    const firstDatabase = openFactoryDatabase(path);
+
+    const firstStore = new TaskStore(
+      firstDatabase,
+      () => "unused",
+      () => "2026-05-01T12:00:00.000Z",
+    );
+
+    expect(
+      firstStore.initializeNotionPolling([
+        { pageId: "page-1", editedAt: "2026-05-01T10:00:00.000Z", valid: true },
+        { pageId: "bad-page", editedAt: "2026-05-01T10:00:00.000Z", valid: false },
+      ]),
+    ).toBe(true);
+    expect(firstStore.getQueuedEntries()).toEqual([]);
+    expect(firstStore.getNotionTriggerEvents().map((event) => event.outcome)).toEqual([
+      "baseline",
+      "rejected_snapshot",
+    ]);
+    firstDatabase.$client.close();
+
+    const reopened = openFactoryDatabase(path);
+    databases.push(reopened);
+
+    const store = new TaskStore(
+      reopened,
+      createIdSequence(["task-1", "qa-queue-1"]),
+      () => "2026-05-01T13:00:00.000Z",
+    );
+
+    expect(store.isNotionPollingInitialized()).toBe(true);
+    expect(
+      store.acceptNotionInQaTrigger(notionInput("Unchanged"), "2026-05-01T10:00:00.000Z"),
+    ).toEqual({ outcome: "duplicate" });
+    expect(
+      store.acceptNotionInQaTrigger(notionInput("Changed"), "2026-05-01T11:00:00.000Z"),
+    ).toMatchObject({ outcome: "accepted", task: { state: "qa_queued" } });
+  });
+
+  it("initializes successfully from an empty complete poll", () => {
+    const store = createStore([]);
+
+    expect(store.initializeNotionPolling([])).toBe(true);
+    expect(store.isNotionPollingInitialized()).toBe(true);
+    expect(store.initializeNotionPolling([])).toBe(false);
+  });
 });
 
 function createStore(ids: readonly string[]): TaskStore {
@@ -106,6 +157,12 @@ function notionInput(description: string) {
     complexity: "S" as const,
     taskTypes: ["Bug" as const],
   };
+}
+
+function createIdSequence(ids: readonly string[]): () => string {
+  let index = 0;
+
+  return () => ids[index++] ?? `id-${index}`;
 }
 
 function passedReport(): QaReport {

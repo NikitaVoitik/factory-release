@@ -172,7 +172,9 @@ export const notionTriggerEvents = sqliteTable(
     status: text({ enum: ["In QA"] }).notNull(),
     editedAt: text("edited_at").notNull(),
     taskId: text("task_id").references(() => tasks.id),
-    outcome: text({ enum: ["accepted", "rejected_active"] }).notNull(),
+    outcome: text({
+      enum: ["accepted", "rejected_active", "baseline", "rejected_snapshot"],
+    }).notNull(),
     createdAt: text("created_at").notNull(),
   },
   (table) => [
@@ -180,6 +182,11 @@ export const notionTriggerEvents = sqliteTable(
     index("notion_trigger_events_by_page").on(table.pageId, table.createdAt),
   ],
 );
+
+export const notionPollState = sqliteTable("notion_poll_state", {
+  singleton: integer().primaryKey(),
+  initializedAt: text("initialized_at").notNull(),
+});
 
 export const qaReports = sqliteTable(
   "qa_reports",

@@ -10,8 +10,10 @@ export class CoordinatorRunner {
   private readonly notionStatusSink: NotionTaskStatusSink | undefined;
   private readonly notionTriggerSource: NotionTriggerSource | undefined;
   private readonly reportError: ReportError;
-  private readonly retryIntervalMs: number;
-  private interval: NodeJS.Timeout | undefined;
+  private readonly dispatchIntervalMs: number;
+  private readonly notionPollIntervalMs: number;
+  private dispatchInterval: NodeJS.Timeout | undefined;
+  private notionPollInterval: NodeJS.Timeout | undefined;
   private running: Promise<void> | undefined;
   private polling: Promise<void> | undefined;
   private requested = false;
@@ -21,31 +23,48 @@ export class CoordinatorRunner {
     dispatcher: LocalDispatcher,
     notionStatusSink?: NotionTaskStatusSink,
     reportError: ReportError = console.error,
-    retryIntervalMs = 1_000,
+    dispatchIntervalMs = 1_000,
     notionTriggerSource?: NotionTriggerSource,
+    notionPollIntervalMs = 1_000,
   ) {
     this.store = store;
     this.dispatcher = dispatcher;
     this.notionStatusSink = notionStatusSink;
     this.reportError = reportError;
-    this.retryIntervalMs = retryIntervalMs;
+    this.dispatchIntervalMs = dispatchIntervalMs;
     this.notionTriggerSource = notionTriggerSource;
+    this.notionPollIntervalMs = notionPollIntervalMs;
   }
 
   start(): void {
-    if (this.interval) {
+    if (this.dispatchInterval) {
       return;
     }
 
-    this.interval = setInterval(() => this.wake(), this.retryIntervalMs);
-    this.interval.unref();
+    this.dispatchInterval = setInterval(() => this.wake(), this.dispatchIntervalMs);
+    this.dispatchInterval.unref();
+
+    if (this.notionTriggerSource) {
+      this.notionPollInterval = setInterval(
+        () => void this.pollNotion(),
+        this.notionPollIntervalMs,
+      );
+      this.notionPollInterval.unref();
+      void this.pollNotion();
+    }
+
     this.wake();
   }
 
   stop(): void {
-    if (this.interval) {
-      clearInterval(this.interval);
-      this.interval = undefined;
+    if (this.dispatchInterval) {
+      clearInterval(this.dispatchInterval);
+      this.dispatchInterval = undefined;
+    }
+
+    if (this.notionPollInterval) {
+      clearInterval(this.notionPollInterval);
+      this.notionPollInterval = undefined;
     }
   }
 
@@ -64,8 +83,6 @@ export class CoordinatorRunner {
   }
 
   async runOnce(): Promise<void> {
-    await this.pollNotion();
-
     try {
       await this.dispatcher.dispatchNext();
     } catch (error) {
@@ -75,9 +92,9 @@ export class CoordinatorRunner {
     await this.synchronizeNotionStatuses();
   }
 
-  private async pollNotion(): Promise<void> {
+  pollNotion(): Promise<void> {
     if (!this.notionTriggerSource) {
-      return;
+      return Promise.resolve();
     }
 
     if (!this.polling) {
@@ -86,15 +103,49 @@ export class CoordinatorRunner {
       });
     }
 
-    await this.polling;
+    return this.polling;
   }
 
   private async performNotionPoll(): Promise<void> {
     try {
       const triggers = await this.notionTriggerSource?.pollInQa();
 
+      if (!this.store.isNotionPollingInitialized()) {
+        this.store.initializeNotionPolling(
+          (triggers ?? []).map((trigger) => ({
+            pageId: trigger.pageId,
+            editedAt: trigger.editedAt,
+            valid: "task" in trigger,
+          })),
+        );
+
+        for (const trigger of triggers ?? []) {
+          if ("error" in trigger) {
+            this.reportError(trigger.error);
+          }
+        }
+
+        return;
+      }
+
+      let accepted = false;
+
       for (const trigger of triggers ?? []) {
-        this.store.acceptNotionInQaTrigger(trigger.task, trigger.editedAt);
+        if ("error" in trigger) {
+          this.store.rejectNotionSnapshot(trigger.pageId, trigger.editedAt);
+          this.reportError(trigger.error);
+          continue;
+        }
+
+        if (
+          this.store.acceptNotionInQaTrigger(trigger.task, trigger.editedAt).outcome === "accepted"
+        ) {
+          accepted = true;
+        }
+      }
+
+      if (accepted) {
+        this.wake();
       }
     } catch (error) {
       this.reportError(new Error(String(error)));
