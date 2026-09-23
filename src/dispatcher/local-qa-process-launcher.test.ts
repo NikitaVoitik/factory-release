@@ -2,6 +2,12 @@ import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { qaArtifactDirectory, terminateAttemptProcesses } from "./local-qa-process-launcher.ts";
 
+interface MutableChild {
+  pid: number;
+  exitCode: number | null;
+  kill(): boolean;
+}
+
 describe("local QA artifact directory", () => {
   it("isolates artifacts by task and attempt without allowing path traversal", () => {
     expect(qaArtifactDirectory("/factory/artifacts", "../task/1", "../attempt/2")).toBe(
@@ -15,17 +21,37 @@ describe("QA attempt process cleanup", () => {
     const signals: Array<[number, NodeJS.Signals]> = [];
     const waits: number[] = [];
 
-    await terminateAttemptProcesses(
-      { pid: 42, exitCode: null, kill: () => true },
-      (pid, signal) => signals.push([pid, signal]),
-      async (milliseconds) => {
-        waits.push(milliseconds);
-      },
-      async () => [
+    const snapshots = [
+      [
         { pid: 42, processGroupId: 42 },
         { pid: 43, processGroupId: 42 },
         { pid: 99, processGroupId: 99 },
       ],
+      [
+        { pid: 42, processGroupId: 42 },
+        { pid: 43, processGroupId: 42 },
+      ],
+    ];
+
+    const child: MutableChild = {
+      pid: 42,
+      exitCode: null,
+      kill: () => true,
+    };
+
+    await terminateAttemptProcesses(
+      child,
+      (pid, signal) => {
+        signals.push([pid, signal]);
+
+        if (signal === "SIGKILL" && pid === 42) {
+          child.exitCode = 0;
+        }
+      },
+      async (milliseconds) => {
+        waits.push(milliseconds);
+      },
+      async () => snapshots.shift() ?? [],
     );
 
     expect(signals).toEqual([
@@ -34,10 +60,10 @@ describe("QA attempt process cleanup", () => {
       [42, "SIGKILL"],
       [43, "SIGKILL"],
     ]);
-    expect(waits).toEqual([100]);
+    expect(waits).toEqual([100, 25]);
   });
 
-  it("does not signal an unrelated group after the launched group disappears", async () => {
+  it("never enumerates or signals after normal worker exit", async () => {
     const signals: number[] = [];
     let reads = 0;
 
@@ -48,10 +74,24 @@ describe("QA attempt process cleanup", () => {
       async () => {
         reads += 1;
 
-        return reads === 1 ? [{ pid: 43, processGroupId: 42 }] : [{ pid: 99, processGroupId: 42 }];
+        return [{ pid: 99, processGroupId: 42 }];
       },
     );
 
-    expect(signals).toEqual([43]);
+    expect(signals).toEqual([]);
+    expect(reads).toBe(0);
+  });
+
+  it("does not signal a group unless the live child is its current leader", async () => {
+    const signals: number[] = [];
+
+    await terminateAttemptProcesses(
+      { pid: 42, exitCode: null, kill: () => true },
+      (pid) => signals.push(pid),
+      async () => undefined,
+      async () => [{ pid: 99, processGroupId: 42 }],
+    );
+
+    expect(signals).toEqual([]);
   });
 });

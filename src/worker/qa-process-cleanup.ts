@@ -1,12 +1,25 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { spawn } from "node:child_process";
+import { text } from "node:stream/consumers";
 import { QA_PROCESS_GROUP_LEADER_ENV } from "../dispatcher/local-qa-process-launcher.ts";
 
-const execFileAsync = promisify(execFile);
+const CLEANUP_DEADLINE_MS = 1_000;
+
+const TERM_GRACE_MS = 100;
+
+const RECHECK_INTERVAL_MS = 25;
 
 export interface ProcessRow {
   readonly pid: number;
   readonly processGroupId: number;
+}
+
+export class QaProcessCleanupError extends Error {
+  readonly code = "QA_PROCESS_GROUP_CLEANUP_FAILED";
+
+  constructor() {
+    super("The QA process group could not be cleaned up");
+    this.name = "QaProcessCleanupError";
+  }
 }
 
 export async function stopQaProcessGroupMembers(
@@ -17,21 +30,60 @@ export async function stopQaProcessGroupMembers(
     process.kill(pid, processSignal),
   wait: (milliseconds: number) => Promise<void> = (milliseconds) =>
     new Promise((resolve) => setTimeout(resolve, milliseconds)),
+  now: () => number = Date.now,
 ): Promise<void> {
   if (environment[QA_PROCESS_GROUP_LEADER_ENV] !== "1") {
     return;
   }
 
-  const members = findProcessGroupMembers(await listProcesses(), ownPid);
-  const errors = signalAll(members, "SIGTERM", signal);
-  await wait(100);
-  errors.push(
-    ...signalAll(findProcessGroupMembers(await listProcesses(), ownPid), "SIGKILL", signal),
-  );
+  const deadline = now() + CLEANUP_DEADLINE_MS;
 
-  if (errors.length > 0) {
-    throw new AggregateError(errors, "Failed to clean up QA process group members");
+  try {
+    if (signalAll(findProcessGroupMembers(await listProcesses(), ownPid), "SIGTERM", signal)) {
+      throw new QaProcessCleanupError();
+    }
+
+    await wait(TERM_GRACE_MS);
+    await killUntilEmpty(deadline, ownPid, listProcesses, signal, wait, now);
+  } catch (error) {
+    if (error instanceof QaProcessCleanupError) {
+      throw error;
+    }
+
+    throw new QaProcessCleanupError();
   }
+}
+
+async function killUntilEmpty(
+  deadline: number,
+  ownPid: number,
+  listProcesses: () => Promise<readonly ProcessRow[]>,
+  signal: (pid: number, signal: NodeJS.Signals) => void,
+  wait: (milliseconds: number) => Promise<void>,
+  now: () => number,
+): Promise<void> {
+  const members = findProcessGroupMembers(await listProcesses(), ownPid);
+
+  if (members.length === 0) {
+    return;
+  }
+
+  if (signalAll(members, "SIGKILL", signal)) {
+    throw new QaProcessCleanupError();
+  }
+
+  if (now() >= deadline) {
+    const finalMembers = findProcessGroupMembers(await listProcesses(), ownPid);
+
+    if (finalMembers.length === 0) {
+      return;
+    }
+
+    throw new QaProcessCleanupError();
+  }
+
+  await wait(Math.min(RECHECK_INTERVAL_MS, Math.max(0, deadline - now())));
+  await killUntilEmpty(deadline, ownPid, listProcesses, signal, wait, now);
 }
 
 export function findProcessGroupMembers(
@@ -44,7 +96,7 @@ export function findProcessGroupMembers(
 }
 
 async function listPosixProcesses(): Promise<readonly ProcessRow[]> {
-  const { stdout } = await execFileAsync("ps", ["-axo", "pid=,pgid="]);
+  const stdout = await runProcessListing();
 
   return stdout
     .trim()
@@ -57,22 +109,44 @@ async function listPosixProcesses(): Promise<readonly ProcessRow[]> {
     }));
 }
 
+async function runProcessListing(): Promise<string> {
+  const child = spawn("ps", ["-axo", "pid=,pgid="], {
+    detached: true,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+
+  const output = text(child.stdout);
+
+  await new Promise<void>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("exit", (code) => {
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error("Process enumeration failed"));
+      }
+    });
+  });
+
+  return output;
+}
+
 function signalAll(
   pids: readonly number[],
   processSignal: NodeJS.Signals,
   signal: (pid: number, signal: NodeJS.Signals) => void,
-): unknown[] {
-  const errors: unknown[] = [];
+): boolean {
+  let failed = false;
 
   for (const pid of pids) {
     try {
       signal(pid, processSignal);
     } catch (error) {
       if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) {
-        errors.push(error);
+        failed = true;
       }
     }
   }
 
-  return errors;
+  return failed;
 }

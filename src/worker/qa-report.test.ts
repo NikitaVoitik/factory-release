@@ -198,6 +198,32 @@ describe("QA reports", () => {
       evidencePackage,
     });
   });
+
+  it("accepts unavailable evidence only without artifact pointers", () => {
+    const unavailable = {
+      status: "unavailable",
+      warnings: ["The factory could not safely finalize the QA evidence package."],
+    } as const;
+
+    const report = {
+      outcome: "blocked",
+      summary: "Evidence unavailable.",
+      blockingReason: "Evidence unavailable.",
+      checks: [],
+      repositories: [],
+      evidencePackage: unavailable,
+    };
+
+    expect(parseQaReport(JSON.stringify(report))).toEqual(report);
+    expect(() =>
+      parseQaReport(
+        JSON.stringify({
+          ...report,
+          evidencePackage: { ...unavailable, directory: "/unsafe" },
+        }),
+      ),
+    ).toThrow("Invalid key");
+  });
 });
 
 function journal(...events: readonly object[]): string {

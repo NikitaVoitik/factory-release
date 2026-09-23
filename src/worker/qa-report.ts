@@ -62,13 +62,19 @@ export const QA_CHECK_SCHEMA = v.strictObject({
   completedAt: v.nullable(ISO_TIMESTAMP),
 });
 
-export const QA_EVIDENCE_PACKAGE_SCHEMA = v.strictObject({
-  status: v.picklist(["complete", "incomplete"]),
-  warnings: v.array(REQUIRED_TEXT),
-  directory: REQUIRED_TEXT,
-  report: v.literal("report.json"),
-  manifest: v.literal("manifest.json"),
-});
+export const QA_EVIDENCE_PACKAGE_SCHEMA = v.variant("status", [
+  v.strictObject({
+    status: v.picklist(["complete", "incomplete"]),
+    warnings: v.array(REQUIRED_TEXT),
+    directory: REQUIRED_TEXT,
+    report: v.literal("report.json"),
+    manifest: v.literal("manifest.json"),
+  }),
+  v.strictObject({
+    status: v.literal("unavailable"),
+    warnings: v.array(REQUIRED_TEXT),
+  }),
+]);
 
 export const QA_AGENT_REPORT_SCHEMA = v.pipe(
   v.strictObject({

@@ -125,6 +125,75 @@ describe("QA worker", () => {
     expect(order).toEqual(["quiesce", "finalize", "deliver"]);
   });
 
+  it.each(["passed", "failed"] as const)(
+    "blocks a %s verdict without artifact pointers when cleanup fails",
+    async (outcome) => {
+      const fetchMock = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(new Response(null, { status: 200 }));
+
+      const finalizeArtifacts = vi.fn<typeof passthroughFinalizer>(passthroughFinalizer);
+
+      const removeArtifacts = vi.fn<(artifactDirectory: string) => Promise<void>>(
+        async () => undefined,
+      );
+
+      await runQaWorker(qaInput(), {
+        agent: new StaticQaAgent(outcome),
+        fetch: fetchMock,
+        quiesce: async () => {
+          throw new Error("sensitive cleanup details");
+        },
+        finalizeArtifacts,
+        removeArtifacts,
+      });
+
+      expect(removeArtifacts).toHaveBeenCalledWith("/artifacts/task-task-1/attempt-qa-attempt-1");
+      expect(finalizeArtifacts).not.toHaveBeenCalled();
+      expect(fetchMock).toHaveBeenCalledWith("http://coordinator.test/blocked", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          outcome: "blocked",
+          summary:
+            "QA evidence is unavailable because the factory could not establish a stable artifact boundary.",
+          blockingReason:
+            "QA evidence is unavailable because the factory could not establish a stable artifact boundary.",
+          checks: [],
+          repositories: [],
+          evidencePackage: {
+            status: "unavailable",
+            warnings: ["The factory could not safely finalize the QA evidence package."],
+          },
+        }),
+      });
+      expect(JSON.stringify(fetchMock.mock.calls)).not.toContain("sensitive cleanup details");
+    },
+  );
+
+  it("delivers the unavailable evidence contract when artifact removal fails", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 200 }));
+
+    await runQaWorker(qaInput(), {
+      agent: new StaticQaAgent("blocked"),
+      fetch: fetchMock,
+      quiesce: async () => {
+        throw new Error("cleanup failed");
+      },
+      finalizeArtifacts: vi.fn<typeof passthroughFinalizer>(passthroughFinalizer),
+      removeArtifacts: async () => {
+        throw new Error("removal failed");
+      },
+    });
+
+    const body = fetchMock.mock.calls[0]?.[1]?.body;
+
+    expect(body).toContain('"status":"unavailable"');
+    expect(body).not.toContain("artifactDirectory");
+    expect(body).not.toContain("report.json");
+    expect(body).not.toContain("manifest.json");
+  });
+
   it.each(["failed", "blocked"] as const)(
     "preserves a %s verdict when evidence finalization crashes",
     async (outcome) => {

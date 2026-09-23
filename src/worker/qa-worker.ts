@@ -1,3 +1,4 @@
+import { rm } from "node:fs/promises";
 import { text } from "node:stream/consumers";
 import * as v from "valibot";
 import {
@@ -26,6 +27,7 @@ export interface QaWorkerDependencies {
     verdict: QaAgentReport,
   ) => Promise<FinalizedQaArtifacts>;
   readonly quiesce?: () => Promise<void>;
+  readonly removeArtifacts?: (artifactDirectory: string) => Promise<void>;
 }
 
 export async function runQaWorker(
@@ -40,33 +42,53 @@ export async function runQaWorker(
     verdict = createBlockedQaReport("The QA agent failed before producing a valid report.");
   }
 
-  let deliveryReport: QaReport;
+  let deliveryReport: QaReport | undefined;
 
   try {
     await (dependencies.quiesce ?? stopQaProcessGroupMembers)();
-    const finalized = await dependencies.finalizeArtifacts(input, verdict);
-
-    deliveryReport = finalized.deliveryReport;
   } catch {
-    const warning = "The factory could not finalize the QA evidence package.";
-
-    const publishableReport =
-      verdict.outcome === "passed"
-        ? createBlockedQaReport(
-            "QA produced a passing verdict, but the factory could not finalize its evidence package.",
-          )
-        : verdict;
+    await (dependencies.removeArtifacts ?? removeArtifactDirectory)(input.artifactDirectory).catch(
+      () => undefined,
+    );
 
     deliveryReport = {
-      ...publishableReport,
+      ...createBlockedQaReport(
+        "QA evidence is unavailable because the factory could not establish a stable artifact boundary.",
+        verdict.repositories,
+      ),
       evidencePackage: {
-        status: "incomplete",
-        warnings: [warning],
-        directory: input.artifactDirectory,
-        report: "report.json",
-        manifest: "manifest.json",
+        status: "unavailable",
+        warnings: ["The factory could not safely finalize the QA evidence package."],
       },
     };
+  }
+
+  if (deliveryReport === undefined) {
+    try {
+      const finalized = await dependencies.finalizeArtifacts(input, verdict);
+
+      deliveryReport = finalized.deliveryReport;
+    } catch {
+      const warning = "The factory could not finalize the QA evidence package.";
+
+      const publishableReport =
+        verdict.outcome === "passed"
+          ? createBlockedQaReport(
+              "QA produced a passing verdict, but the factory could not finalize its evidence package.",
+            )
+          : verdict;
+
+      deliveryReport = {
+        ...publishableReport,
+        evidencePackage: {
+          status: "incomplete",
+          warnings: [warning],
+          directory: input.artifactDirectory,
+          report: "report.json",
+          manifest: "manifest.json",
+        },
+      };
+    }
   }
 
   const response = await dependencies.fetch(input.resultUrls[deliveryReport.outcome], {
@@ -78,6 +100,10 @@ export async function runQaWorker(
   if (!response.ok) {
     throw new Error(`Coordinator rejected QA worker result with status ${response.status}`);
   }
+}
+
+async function removeArtifactDirectory(artifactDirectory: string): Promise<void> {
+  await rm(artifactDirectory, { recursive: true, force: true });
 }
 
 export class CommandQaAgent implements QaAgent {

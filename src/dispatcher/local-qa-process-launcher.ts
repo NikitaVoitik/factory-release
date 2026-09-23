@@ -1,7 +1,7 @@
-import { execFile, spawn, type ChildProcess, type ChildProcessByStdio } from "node:child_process";
+import { spawn, type ChildProcess, type ChildProcessByStdio } from "node:child_process";
 import { resolve as resolvePath } from "node:path";
 import type { Writable } from "node:stream";
-import { promisify } from "node:util";
+import { text } from "node:stream/consumers";
 import * as v from "valibot";
 import { RUNTIME_SELECTION_SCHEMA, type RuntimeSelection } from "../runtime-selection.ts";
 import type { LaunchRequest, WorkerHandle, WorkerLauncher } from "./local-dispatcher.ts";
@@ -34,8 +34,6 @@ export interface QaWorkerProcessInput {
 }
 
 export const QA_PROCESS_GROUP_LEADER_ENV = "FACTORY_QA_PROCESS_GROUP_LEADER";
-
-const execFileAsync = promisify(execFile);
 
 type WorkerChild = ChildProcessByStdio<Writable, null, null>;
 
@@ -86,16 +84,8 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
         stdio: ["pipe", "inherit", "inherit"],
       });
       child.once("exit", (code, signal) => {
-        void (async () => {
-          try {
-            await terminateAttemptProcesses(child);
-          } catch (error) {
-            console.error("Failed to clean up the QA worker process group", error);
-          } finally {
-            this.active = false;
-            this.onExit({ code, signal });
-          }
-        })();
+        this.active = false;
+        this.onExit({ code, signal });
       });
       await waitForSpawn(child);
     } catch (error) {
@@ -176,44 +166,37 @@ export async function terminateAttemptProcesses(
   wait: (milliseconds: number) => Promise<void> = (milliseconds) =>
     new Promise((resolve) => setTimeout(resolve, milliseconds)),
   listProcesses: () => Promise<readonly ProcessGroupRow[]> = listPosixProcessGroups,
+  now: () => number = Date.now,
 ): Promise<void> {
   const pid = child.pid;
 
-  if (!pid) {
+  if (!pid || child.exitCode !== null) {
     return;
   }
 
-  const initialMembers = membersOfGroup(await listProcesses(), pid);
-
   const signalMembers = (members: readonly number[], signal: NodeJS.Signals) => {
-    const errors: unknown[] = [];
-
     for (const memberPid of members) {
       try {
         killProcess(memberPid, signal);
       } catch (error) {
         if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) {
-          errors.push(error);
+          throw new Error("Failed to clean up the QA process group", { cause: error });
         }
       }
     }
-
-    return errors;
   };
 
-  const errors = signalMembers(initialMembers, "SIGTERM");
-  await wait(100);
-  const remaining = new Set(membersOfGroup(await listProcesses(), pid));
-  errors.push(
-    ...signalMembers(
-      initialMembers.filter((memberPid) => remaining.has(memberPid)),
-      "SIGKILL",
-    ),
-  );
+  const initialRows = await listProcesses();
 
-  if (errors.length > 0) {
-    throw new AggregateError(errors, "Failed to clean up QA process group members");
+  if (!leaderIsCurrent(initialRows, pid) || child.exitCode !== null) {
+    return;
   }
+
+  signalMembers(membersOfGroup(initialRows, pid), "SIGTERM");
+  await wait(100);
+  const deadline = now() + 1_000;
+
+  await killCurrentAttemptMembers(child, pid, deadline, signalMembers, wait, listProcesses, now);
 }
 
 interface ProcessGroupRow {
@@ -225,8 +208,41 @@ function membersOfGroup(rows: readonly ProcessGroupRow[], processGroupId: number
   return rows.flatMap((row) => (row.processGroupId === processGroupId ? [row.pid] : []));
 }
 
+function leaderIsCurrent(rows: readonly ProcessGroupRow[], pid: number): boolean {
+  return rows.some((row) => row.pid === pid && row.processGroupId === pid);
+}
+
+async function killCurrentAttemptMembers(
+  child: Pick<ChildProcess, "exitCode">,
+  pid: number,
+  deadline: number,
+  signalMembers: (members: readonly number[], signal: NodeJS.Signals) => void,
+  wait: (milliseconds: number) => Promise<void>,
+  listProcesses: () => Promise<readonly ProcessGroupRow[]>,
+  now: () => number,
+): Promise<void> {
+  if (child.exitCode !== null) {
+    return;
+  }
+
+  const rows = await listProcesses();
+
+  if (!leaderIsCurrent(rows, pid)) {
+    return;
+  }
+
+  signalMembers(membersOfGroup(rows, pid), "SIGKILL");
+
+  if (now() >= deadline) {
+    throw new Error("Failed to clean up the QA process group");
+  }
+
+  await wait(25);
+  await killCurrentAttemptMembers(child, pid, deadline, signalMembers, wait, listProcesses, now);
+}
+
 async function listPosixProcessGroups(): Promise<readonly ProcessGroupRow[]> {
-  const { stdout } = await execFileAsync("ps", ["-axo", "pid=,pgid="]);
+  const stdout = await runProcessListing();
 
   return stdout
     .trim()
@@ -237,6 +253,28 @@ async function listPosixProcessGroups(): Promise<readonly ProcessGroupRow[]> {
       pid: pid ?? 0,
       processGroupId: processGroupId ?? 0,
     }));
+}
+
+async function runProcessListing(): Promise<string> {
+  const child = spawn("ps", ["-axo", "pid=,pgid="], {
+    detached: true,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+
+  const output = text(child.stdout);
+
+  await new Promise<void>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("exit", (code) => {
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error("Process enumeration failed"));
+      }
+    });
+  });
+
+  return output;
 }
 
 async function waitForSpawn(child: WorkerChild): Promise<void> {
