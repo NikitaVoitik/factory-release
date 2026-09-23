@@ -13,6 +13,7 @@ import { openFactoryDatabase } from "../persistence/database.ts";
 import { TaskStore } from "../persistence/task-store.ts";
 import { parseRuntimeSelection } from "../runtime-selection.ts";
 import { CoordinatorRunner } from "../coordinator/coordinator-runner.ts";
+import { createNotionPollingConfig } from "../config-values.ts";
 
 loadDotenv({ quiet: true });
 
@@ -57,9 +58,11 @@ const qaRuntimeSelection = parseRuntimeSelection(
   process.env.FACTORY_QA_BACKEND_TARGET,
 );
 
-const notionAccessToken = process.env.NOTION_ACCESS_TOKEN;
+const notionConfig = createNotionPollingConfig();
 
-const notion = notionAccessToken ? new NotionApiTaskSource(notionAccessToken) : undefined;
+const notion = notionConfig.token
+  ? new NotionApiTaskSource(notionConfig.token, fetch, undefined, notionConfig.dataSourceId)
+  : undefined;
 
 const dispatcher =
   softwareWorkspaceRoot || softwareAgentExecutable || qaWorkspaceRoot || qaAgentExecutable
@@ -83,7 +86,9 @@ const dispatcher =
       )
     : undefined;
 
-const runner = dispatcher ? new CoordinatorRunner(store, dispatcher, notion) : undefined;
+const runner = dispatcher
+  ? new CoordinatorRunner(store, dispatcher, notion, console.error, notionConfig.intervalMs, notion)
+  : undefined;
 
 const server = createCoordinatorServer(store, undefined, dispatcher, notion, () => runner?.wake());
 

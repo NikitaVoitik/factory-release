@@ -82,6 +82,57 @@ describe("NotionApiTaskSource", () => {
     }
   });
 
+  it("paginates a data-source query filtered to only In QA", async () => {
+    const queryBodies: string[] = [];
+
+    const source = new NotionApiTaskSource(
+      "secret-token",
+      async (input, init) => {
+        const request = new Request(input, init);
+
+        if (request.url.endsWith("/v1/data_sources/tasks-source/query")) {
+          const secondPage = queryBodies.length > 0;
+          const body = await request.text();
+          queryBodies.push(body);
+
+          if (secondPage) {
+            return jsonResponse({ results: [], has_more: false, next_cursor: null });
+          }
+
+          return jsonResponse({
+            results: [queryPage(PAGE_ID, "2026-05-01T10:00:00.000Z")],
+            has_more: true,
+            next_cursor: "page 2",
+          });
+        }
+
+        if (request.url.endsWith(`/v1/pages/${PAGE_ID}`)) {
+          return jsonResponse(taskPage([]));
+        }
+
+        return jsonResponse({
+          results: [block("description", "paragraph", "Description")],
+          has_more: false,
+          next_cursor: null,
+        });
+      },
+      new RecordingPullRequestBranchSource("unused"),
+      "tasks-source",
+    );
+
+    await expect(source.pollInQa()).resolves.toMatchObject([
+      {
+        pageId: PAGE_ID,
+        status: "In QA",
+        editedAt: "2026-05-01T10:00:00.000Z",
+      },
+    ]);
+    expect(queryBodies).toEqual([
+      '{"filter":{"property":"Status","status":{"equals":"In QA"}}}',
+      '{"filter":{"property":"Status","status":{"equals":"In QA"}},"start_cursor":"page 2"}',
+    ]);
+  });
+
   it("updates the task status without exposing the access token in the body", async () => {
     let request: Request | undefined;
 
@@ -426,6 +477,15 @@ function taskPage(pullRequests: readonly { readonly id: string }[]) {
         status: { name: "Front" },
       },
     },
+  };
+}
+
+function queryPage(id: string, editedAt: string) {
+  return {
+    ...taskPage([]),
+    id,
+    last_edited_time: editedAt,
+    url: PAGE_URL,
   };
 }
 

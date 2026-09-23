@@ -27,7 +27,22 @@ const PAGE_PROPERTY_SCHEMA = v.object({
 
 const PAGE_SCHEMA = v.object({
   id: v.string(),
+  last_edited_time: v.optional(v.string()),
+  url: v.optional(v.string()),
   properties: v.record(v.string(), PAGE_PROPERTY_SCHEMA),
+});
+
+const QUERY_PAGE_SCHEMA = v.object({
+  id: v.string(),
+  last_edited_time: v.string(),
+  url: v.string(),
+  properties: v.record(v.string(), PAGE_PROPERTY_SCHEMA),
+});
+
+const QUERY_RESPONSE_SCHEMA = v.object({
+  results: v.array(QUERY_PAGE_SCHEMA),
+  has_more: v.boolean(),
+  next_cursor: v.nullable(v.string()),
 });
 
 const BLOCK_SCHEMA = v.object({
@@ -93,6 +108,22 @@ export interface NotionTaskSource {
   fetchTask(pageUrl: string): Promise<TaskInput>;
 }
 
+export interface NotionTrigger {
+  readonly pageId: string;
+  readonly status: "In QA";
+  readonly editedAt: string;
+  readonly task: TaskInput;
+}
+
+export interface NotionTriggerSource {
+  pollInQa(): Promise<readonly NotionTrigger[]>;
+}
+
+interface NotionInQaQuery {
+  filter: { property: string; status: { equals: string } };
+  start_cursor?: string;
+}
+
 export type NotionTaskStatus = "Prepped" | "QA Passed" | "QA Failed";
 
 export interface NotionTaskStatusSink {
@@ -101,6 +132,7 @@ export interface NotionTaskStatusSink {
 
 export class NotionApiTaskSource implements NotionTaskSource {
   private readonly token: string;
+  private readonly dataSourceId: string | undefined;
   private readonly fetch: typeof fetch;
   private readonly pullRequestBranchSource: PullRequestBranchSource;
 
@@ -108,10 +140,29 @@ export class NotionApiTaskSource implements NotionTaskSource {
     token: string,
     fetchImplementation: typeof fetch = fetch,
     pullRequestBranchSource: PullRequestBranchSource = new GhPullRequestBranchSource(),
+    dataSourceId?: string,
   ) {
     this.token = token;
     this.fetch = fetchImplementation;
     this.pullRequestBranchSource = pullRequestBranchSource;
+    this.dataSourceId = dataSourceId;
+  }
+
+  async pollInQa(): Promise<readonly NotionTrigger[]> {
+    if (!this.dataSourceId) {
+      throw new Error("NOTION_TASKS_DATA_SOURCE_ID is required for polling");
+    }
+
+    const pages = await this.queryInQa();
+
+    return Promise.all(
+      pages.map(async (page) => ({
+        pageId: page.id,
+        status: "In QA" as const,
+        editedAt: page.last_edited_time,
+        task: await this.fetchTask(page.url),
+      })),
+    );
   }
 
   async fetchTask(pageUrl: string): Promise<TaskInput> {
@@ -160,6 +211,37 @@ export class NotionApiTaskSource implements NotionTaskSource {
     const markdown = await this.renderPageMarkdown(pageId);
 
     return markdown || fallback;
+  }
+
+  private async queryInQa(
+    cursor: string | null = null,
+  ): Promise<readonly v.InferOutput<typeof QUERY_PAGE_SCHEMA>[]> {
+    const body: NotionInQaQuery = {
+      filter: { property: "Status", status: { equals: "In QA" } },
+    };
+
+    if (cursor) {
+      body.start_cursor = cursor;
+    }
+
+    const response = v.parse(
+      v.pipe(v.string(), v.parseJson(), QUERY_RESPONSE_SCHEMA),
+      await this.request(`/v1/data_sources/${encodeURIComponent(this.dataSourceId ?? "")}/query`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    );
+
+    if (!response.has_more) {
+      return response.results;
+    }
+
+    if (!response.next_cursor) {
+      throw new Error("Notion returned a paginated query response without a cursor");
+    }
+
+    return [...response.results, ...(await this.queryInQa(response.next_cursor))];
   }
 
   private async renderPageMarkdown(pageId: string): Promise<string> {

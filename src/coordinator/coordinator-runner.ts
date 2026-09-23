@@ -1,5 +1,5 @@
 import type { LocalDispatcher } from "../dispatcher/local-dispatcher.ts";
-import type { NotionTaskStatusSink } from "../notion/notion-task-source.ts";
+import type { NotionTaskStatusSink, NotionTriggerSource } from "../notion/notion-task-source.ts";
 import type { TaskStore } from "../persistence/task-store.ts";
 
 type ReportError = (error: Error) => void;
@@ -8,10 +8,12 @@ export class CoordinatorRunner {
   private readonly store: TaskStore;
   private readonly dispatcher: LocalDispatcher;
   private readonly notionStatusSink: NotionTaskStatusSink | undefined;
+  private readonly notionTriggerSource: NotionTriggerSource | undefined;
   private readonly reportError: ReportError;
   private readonly retryIntervalMs: number;
   private interval: NodeJS.Timeout | undefined;
   private running: Promise<void> | undefined;
+  private polling: Promise<void> | undefined;
   private requested = false;
 
   constructor(
@@ -20,12 +22,14 @@ export class CoordinatorRunner {
     notionStatusSink?: NotionTaskStatusSink,
     reportError: ReportError = console.error,
     retryIntervalMs = 1_000,
+    notionTriggerSource?: NotionTriggerSource,
   ) {
     this.store = store;
     this.dispatcher = dispatcher;
     this.notionStatusSink = notionStatusSink;
     this.reportError = reportError;
     this.retryIntervalMs = retryIntervalMs;
+    this.notionTriggerSource = notionTriggerSource;
   }
 
   start(): void {
@@ -60,6 +64,8 @@ export class CoordinatorRunner {
   }
 
   async runOnce(): Promise<void> {
+    await this.pollNotion();
+
     try {
       await this.dispatcher.dispatchNext();
     } catch (error) {
@@ -67,6 +73,32 @@ export class CoordinatorRunner {
     }
 
     await this.synchronizeNotionStatuses();
+  }
+
+  private async pollNotion(): Promise<void> {
+    if (!this.notionTriggerSource) {
+      return;
+    }
+
+    if (!this.polling) {
+      this.polling = this.performNotionPoll().finally(() => {
+        this.polling = undefined;
+      });
+    }
+
+    await this.polling;
+  }
+
+  private async performNotionPoll(): Promise<void> {
+    try {
+      const triggers = await this.notionTriggerSource?.pollInQa();
+
+      for (const trigger of triggers ?? []) {
+        this.store.acceptNotionInQaTrigger(trigger.task, trigger.editedAt);
+      }
+    } catch (error) {
+      this.reportError(new Error(String(error)));
+    }
   }
 
   private async runRequestedCycles(): Promise<void> {

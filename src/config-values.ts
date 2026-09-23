@@ -1,5 +1,12 @@
 type QaEnvironment = Partial<Record<"QA_API_HEALTH_PATH" | "QA_API_URL" | "QA_WEB_URL", string>>;
 
+type NotionPollingEnvironment = Partial<
+  Record<
+    "NOTION_ACCESS_TOKEN" | "NOTION_TASKS_DATA_SOURCE_ID" | "FACTORY_NOTION_POLL_INTERVAL_MS",
+    string
+  >
+>;
+
 function requiredUrl(
   environment: QaEnvironment,
   name: "QA_WEB_URL" | "QA_API_URL",
@@ -38,4 +45,29 @@ export function createQaConfig(environment: QaEnvironment = process.env) {
     apiUrl: requiredUrl(environment, "QA_API_URL", "http://localhost:3000"),
     apiHealthPath: path(environment, "QA_API_HEALTH_PATH", "/health"),
   });
+}
+
+export function createNotionPollingConfig(environment: NotionPollingEnvironment = process.env) {
+  const token = environment.NOTION_ACCESS_TOKEN;
+  const dataSourceId = environment.NOTION_TASKS_DATA_SOURCE_ID;
+
+  if (token && !dataSourceId) {
+    throw new Error(
+      "NOTION_TASKS_DATA_SOURCE_ID is required when NOTION_ACCESS_TOKEN is configured",
+    );
+  }
+
+  if (!token && dataSourceId) {
+    throw new Error(
+      "NOTION_ACCESS_TOKEN is required when NOTION_TASKS_DATA_SOURCE_ID is configured",
+    );
+  }
+
+  const intervalMs = Number(environment.FACTORY_NOTION_POLL_INTERVAL_MS ?? "10000");
+
+  if (!Number.isInteger(intervalMs) || intervalMs < 100) {
+    throw new Error("FACTORY_NOTION_POLL_INTERVAL_MS must be an integer of at least 100");
+  }
+
+  return Object.freeze({ token, dataSourceId, intervalMs });
 }

@@ -164,6 +164,23 @@ export const notionStatusUpdates = sqliteTable(
   ],
 );
 
+export const notionTriggerEvents = sqliteTable(
+  "notion_trigger_events",
+  {
+    id: integer().primaryKey(),
+    pageId: text("page_id").notNull(),
+    status: text({ enum: ["In QA"] }).notNull(),
+    editedAt: text("edited_at").notNull(),
+    taskId: text("task_id").references(() => tasks.id),
+    outcome: text({ enum: ["accepted", "rejected_active"] }).notNull(),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("unique_notion_trigger_event").on(table.pageId, table.status, table.editedAt),
+    index("notion_trigger_events_by_page").on(table.pageId, table.createdAt),
+  ],
+);
+
 export const qaReports = sqliteTable(
   "qa_reports",
   {

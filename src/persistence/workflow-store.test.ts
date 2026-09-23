@@ -460,6 +460,7 @@ describe("TaskStore", () => {
           { version: 6, filename: "006_notion_status_outbox.sql" },
           { version: 7, filename: "007_qa_reports.sql" },
           { version: 8, filename: "008_multi_repository_publications.sql" },
+          { version: 9, filename: "009_notion_trigger_events.sql" },
         ]);
       } finally {
         reopened.$client.close();

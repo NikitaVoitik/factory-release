@@ -160,6 +160,9 @@ describe("CoordinatorRunner", () => {
 
     const errors: unknown[] = [];
     let shouldFail = true;
+    let pollCalls = 0;
+    let activePolls = 0;
+    let maximumActivePolls = 0;
 
     const notion: NotionTaskStatusSink = {
       updateStatus: async () => {
@@ -170,7 +173,30 @@ describe("CoordinatorRunner", () => {
       },
     };
 
-    const runner = new CoordinatorRunner(store, dispatcher, notion, (error) => errors.push(error));
+    const triggerSource = {
+      pollInQa: async () => {
+        const call = ++pollCalls;
+        activePolls += 1;
+        maximumActivePolls = Math.max(maximumActivePolls, activePolls);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        activePolls -= 1;
+
+        if (call === 1) {
+          throw new Error("Notion polling is unavailable");
+        }
+
+        return [];
+      },
+    };
+
+    const runner = new CoordinatorRunner(
+      store,
+      dispatcher,
+      notion,
+      (error) => errors.push(error),
+      1_000,
+      triggerSource,
+    );
 
     try {
       store.createTask("task-1", {
@@ -198,10 +224,12 @@ describe("CoordinatorRunner", () => {
 
       await runner.runOnce();
       expect(store.getPendingNotionStatusUpdates()).toHaveLength(1);
-      expect(errors).toHaveLength(1);
+      expect(errors).toHaveLength(2);
 
-      await runner.runOnce();
+      await Promise.all([runner.runOnce(), runner.runOnce()]);
       expect(store.getPendingNotionStatusUpdates()).toEqual([]);
+      expect(pollCalls).toBe(4);
+      expect(maximumActivePolls).toBe(1);
     } finally {
       database.$client.close();
       rmSync(directory, { recursive: true, force: true });

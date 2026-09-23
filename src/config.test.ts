@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createQaConfig } from "./config-values.ts";
+import { createNotionPollingConfig, createQaConfig } from "./config-values.ts";
 
 describe("createQaConfig", () => {
   it("provides local defaults", () => {
@@ -47,5 +47,37 @@ describe("createQaConfig", () => {
 
   it("returns an immutable configuration", () => {
     expect(Object.isFrozen(createQaConfig({}))).toBe(true);
+  });
+});
+
+describe("createNotionPollingConfig", () => {
+  it("is disabled by default with the local polling interval", () => {
+    expect(createNotionPollingConfig({})).toEqual({
+      token: undefined,
+      dataSourceId: undefined,
+      intervalMs: 10_000,
+    });
+  });
+
+  it("requires credentials and data source identity together", () => {
+    expect(() => createNotionPollingConfig({ NOTION_ACCESS_TOKEN: "secret" })).toThrow(
+      "NOTION_TASKS_DATA_SOURCE_ID is required",
+    );
+    expect(() => createNotionPollingConfig({ NOTION_TASKS_DATA_SOURCE_ID: "tasks" })).toThrow(
+      "NOTION_ACCESS_TOKEN is required",
+    );
+  });
+
+  it("validates and returns the polling interval", () => {
+    expect(() => createNotionPollingConfig({ FACTORY_NOTION_POLL_INTERVAL_MS: "99" })).toThrow(
+      "must be an integer of at least 100",
+    );
+    expect(
+      createNotionPollingConfig({
+        NOTION_ACCESS_TOKEN: "secret",
+        NOTION_TASKS_DATA_SOURCE_ID: "tasks",
+        FACTORY_NOTION_POLL_INTERVAL_MS: "2500",
+      }),
+    ).toEqual({ token: "secret", dataSourceId: "tasks", intervalMs: 2500 });
   });
 });

@@ -17,6 +17,7 @@ import type { FactoryDatabase } from "./database.ts";
 import {
   attempts,
   notionStatusUpdates,
+  notionTriggerEvents,
   pullRequests,
   qaReports,
   queueEntries,
@@ -80,6 +81,21 @@ export interface NotionStatusUpdateRecord {
   readonly createdAt: string;
   readonly deliveredAt: string | null;
 }
+
+export interface NotionTriggerEventRecord {
+  readonly id: number;
+  readonly pageId: string;
+  readonly status: "In QA";
+  readonly editedAt: string;
+  readonly taskId: string | null;
+  readonly outcome: "accepted" | "rejected_active";
+  readonly createdAt: string;
+}
+
+export type NotionTriggerResult =
+  | { readonly outcome: "accepted"; readonly task: Task }
+  | { readonly outcome: "duplicate" }
+  | { readonly outcome: "rejected_active"; readonly task: Task };
 
 export interface QaReportRecord {
   readonly attemptId: string;
@@ -214,6 +230,159 @@ export class TaskStore {
           created: true,
           task: this.settleNextAction(created.task, created.nextAction),
         };
+      },
+      { behavior: "immediate" },
+    );
+  }
+
+  acceptNotionInQaTrigger(input: TaskInput, editedAt: string): NotionTriggerResult {
+    if (input.source !== "notion" || !input.sourceId) {
+      throw new Error("An In QA trigger requires a Notion task with a source ID");
+    }
+
+    const pageId = input.sourceId;
+
+    return this.database.transaction(
+      (): NotionTriggerResult => {
+        const prior = this.database
+          .select({ id: notionTriggerEvents.id })
+          .from(notionTriggerEvents)
+          .where(
+            and(
+              eq(notionTriggerEvents.pageId, pageId),
+              eq(notionTriggerEvents.status, "In QA"),
+              eq(notionTriggerEvents.editedAt, editedAt),
+            ),
+          )
+          .get();
+
+        if (prior) {
+          return { outcome: "duplicate" };
+        }
+
+        const existingRow = this.database
+          .select({ id: tasks.id })
+          .from(tasks)
+          .where(and(eq(tasks.source, "notion"), eq(tasks.sourceId, pageId)))
+          .get();
+
+        const taskId = existingRow?.id ?? this.createId();
+
+        const existing = existingRow ? this.requireTask(taskId) : null;
+
+        const active =
+          existing !== null &&
+          (existing.queueEntry !== null ||
+            existing.activeAttempt !== null ||
+            !["qa_passed", "qa_failed", "blocked"].includes(existing.state));
+
+        const now = this.readClock();
+
+        if (active && existing) {
+          this.database
+            .insert(notionTriggerEvents)
+            .values({
+              pageId,
+              status: "In QA",
+              editedAt,
+              taskId,
+              outcome: "rejected_active",
+              createdAt: now,
+            })
+            .run();
+
+          return { outcome: "rejected_active", task: existing };
+        }
+
+        if (!existing) {
+          this.database
+            .insert(tasks)
+            .values({
+              id: taskId,
+              source: "notion",
+              sourceId: pageId,
+              title: input.title,
+              summary: input.summary ?? null,
+              description: input.description,
+              complexity: input.complexity,
+              taskTypes: input.taskTypes,
+              state: "received",
+              version: 1,
+              createdAt: now,
+              updatedAt: now,
+            })
+            .run();
+          this.insertTransition(taskId, 1, "task.created", null, "received", null, null);
+        } else {
+          this.database
+            .update(tasks)
+            .set({
+              title: input.title,
+              summary: input.summary ?? null,
+              description: input.description,
+              complexity: input.complexity,
+              taskTypes: input.taskTypes,
+              updatedAt: now,
+            })
+            .where(eq(tasks.id, taskId))
+            .run();
+          this.database
+            .delete(pullRequests)
+            .where(and(eq(pullRequests.taskId, taskId), eq(pullRequests.kind, "reference")))
+            .run();
+        }
+
+        for (const reference of input.pullRequests ?? []) {
+          this.database
+            .insert(pullRequests)
+            .values({
+              taskId,
+              attemptId: null,
+              kind: "reference",
+              repository: reference.repository,
+              branch: reference.branch,
+              url: reference.url,
+              createdAt: now,
+            })
+            .run();
+        }
+
+        const before = this.requireTask(taskId);
+        const queueEntryId = this.createId();
+        const version = before.version + 1;
+        this.database
+          .insert(queueEntries)
+          .values({
+            id: queueEntryId,
+            taskId,
+            workType: "qa",
+            status: "queued",
+            createdAt: now,
+          })
+          .run();
+        this.updateTask(taskId, "qa_queued", version);
+        this.insertTransition(
+          taskId,
+          version,
+          "notion.in_qa",
+          before.state,
+          "qa_queued",
+          queueEntryId,
+          null,
+        );
+        this.database
+          .insert(notionTriggerEvents)
+          .values({
+            pageId,
+            status: "In QA",
+            editedAt,
+            taskId,
+            outcome: "accepted",
+            createdAt: now,
+          })
+          .run();
+
+        return { outcome: "accepted", task: this.requireTask(taskId) };
       },
       { behavior: "immediate" },
     );
@@ -618,6 +787,17 @@ export class TaskStore {
       .where(isNull(notionStatusUpdates.deliveredAt))
       .orderBy(asc(notionStatusUpdates.id))
       .all();
+  }
+
+  getNotionTriggerEvents(pageId?: string): readonly NotionTriggerEventRecord[] {
+    const query = this.database.select().from(notionTriggerEvents);
+
+    return pageId
+      ? query
+          .where(eq(notionTriggerEvents.pageId, pageId))
+          .orderBy(asc(notionTriggerEvents.id))
+          .all()
+      : query.orderBy(asc(notionTriggerEvents.id)).all();
   }
 
   getNextPendingNotionStatusUpdate(): NotionStatusUpdateRecord | null {
