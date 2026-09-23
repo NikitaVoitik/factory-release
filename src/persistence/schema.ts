@@ -178,15 +178,24 @@ export const notionTriggerEvents = sqliteTable(
     createdAt: text("created_at").notNull(),
   },
   (table) => [
+    check("notion_trigger_status_in_qa", sql`${table.status} = 'In QA'`),
+    check(
+      "notion_trigger_outcome",
+      sql`${table.outcome} IN ('accepted', 'rejected_active', 'baseline', 'rejected_snapshot')`,
+    ),
     uniqueIndex("unique_notion_trigger_event").on(table.pageId, table.status, table.editedAt),
     index("notion_trigger_events_by_page").on(table.pageId, table.createdAt),
   ],
 );
 
-export const notionPollState = sqliteTable("notion_poll_state", {
-  singleton: integer().primaryKey(),
-  initializedAt: text("initialized_at").notNull(),
-});
+export const notionPollState = sqliteTable(
+  "notion_poll_state",
+  {
+    singleton: integer().primaryKey(),
+    initializedAt: text("initialized_at").notNull(),
+  },
+  (table) => [check("notion_poll_state_singleton", sql`${table.singleton} = 1`)],
+);
 
 export const qaReports = sqliteTable(
   "qa_reports",

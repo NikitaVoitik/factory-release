@@ -14,9 +14,11 @@ export class CoordinatorRunner {
   private readonly notionPollIntervalMs: number;
   private dispatchInterval: NodeJS.Timeout | undefined;
   private notionPollInterval: NodeJS.Timeout | undefined;
-  private running: Promise<void> | undefined;
-  private polling: Promise<void> | undefined;
+  private running: { readonly generation: number; readonly promise: Promise<void> } | undefined;
+  private polling: { readonly generation: number; readonly promise: Promise<void> } | undefined;
   private requested = false;
+  private lifecycle: "idle" | "running" | "stopped" = "idle";
+  private generation = 0;
 
   constructor(
     store: TaskStore,
@@ -37,26 +39,33 @@ export class CoordinatorRunner {
   }
 
   start(): void {
-    if (this.dispatchInterval) {
+    if (this.lifecycle === "running") {
       return;
     }
 
+    this.lifecycle = "running";
+    this.generation += 1;
+    const generation = this.generation;
     this.dispatchInterval = setInterval(() => this.wake(), this.dispatchIntervalMs);
     this.dispatchInterval.unref();
 
     if (this.notionTriggerSource) {
       this.notionPollInterval = setInterval(
-        () => void this.pollNotion(),
+        () => void this.pollNotion(generation),
         this.notionPollIntervalMs,
       );
       this.notionPollInterval.unref();
-      void this.pollNotion();
+      void this.pollNotion(generation);
     }
 
     this.wake();
   }
 
   stop(): void {
+    this.lifecycle = "stopped";
+    this.generation += 1;
+    this.requested = false;
+
     if (this.dispatchInterval) {
       clearInterval(this.dispatchInterval);
       this.dispatchInterval = undefined;
@@ -69,16 +78,28 @@ export class CoordinatorRunner {
   }
 
   wake(): void {
+    if (this.lifecycle === "stopped") {
+      return;
+    }
+
     this.requested = true;
 
     if (!this.running) {
-      this.running = this.runRequestedCycles().finally(() => {
+      const generation = this.generation;
+
+      const running = this.runRequestedCycles(generation).finally(() => {
+        if (this.running?.promise !== running) {
+          return;
+        }
+
         this.running = undefined;
 
-        if (this.requested) {
+        if (this.requested && this.lifecycle !== "stopped") {
           this.wake();
         }
       });
+
+      this.running = { generation, promise: running };
     }
   }
 
@@ -92,25 +113,41 @@ export class CoordinatorRunner {
     await this.synchronizeNotionStatuses();
   }
 
-  pollNotion(): Promise<void> {
-    if (!this.notionTriggerSource) {
+  pollNotion(generation = this.generation): Promise<void> {
+    if (
+      !this.notionTriggerSource ||
+      this.lifecycle === "stopped" ||
+      generation !== this.generation
+    ) {
       return Promise.resolve();
     }
 
-    if (!this.polling) {
-      this.polling = this.performNotionPoll().finally(() => {
+    if (!this.polling || this.polling.generation !== generation) {
+      const polling = this.performNotionPoll(generation).finally(() => {
+        if (this.polling?.promise !== polling) {
+          return;
+        }
+
         this.polling = undefined;
       });
+
+      this.polling = { generation, promise: polling };
     }
 
-    return this.polling;
+    return this.polling.promise;
   }
 
-  private async performNotionPoll(): Promise<void> {
+  private async performNotionPoll(generation: number): Promise<void> {
+    const baseline = !this.store.isNotionPollingInitialized();
+
     try {
       const triggers = await this.notionTriggerSource?.pollInQa();
 
-      if (!this.store.isNotionPollingInitialized()) {
+      if (!this.isCurrent(generation)) {
+        return;
+      }
+
+      if (baseline) {
         this.store.initializeNotionPolling(
           (triggers ?? []).map((trigger) => ({
             pageId: trigger.pageId,
@@ -148,18 +185,27 @@ export class CoordinatorRunner {
         this.wake();
       }
     } catch (error) {
-      this.reportError(new Error(String(error)));
+      if (this.isCurrent(generation)) {
+        this.reportError(new Error(String(error)));
+      }
     }
   }
 
-  private async runRequestedCycles(): Promise<void> {
-    if (!this.requested) {
+  private async runRequestedCycles(generation: number): Promise<void> {
+    if (!this.requested || !this.isCurrent(generation)) {
       return;
     }
 
     this.requested = false;
     await this.runOnce();
-    await this.runRequestedCycles();
+
+    if (this.isCurrent(generation)) {
+      await this.runRequestedCycles(generation);
+    }
+  }
+
+  private isCurrent(generation: number): boolean {
+    return this.lifecycle !== "stopped" && this.generation === generation;
   }
 
   private async synchronizeNotionStatuses(): Promise<void> {

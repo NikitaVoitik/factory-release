@@ -132,6 +132,40 @@ describe("Notion In QA triggers", () => {
     expect(store.isNotionPollingInitialized()).toBe(true);
     expect(store.initializeNotionPolling([])).toBe(false);
   });
+
+  it("enforces trigger status, outcome, and polling singleton constraints", () => {
+    const directory = mkdtempSync(join(tmpdir(), "product-notion-constraints-"));
+    directories.push(directory);
+    const database = openFactoryDatabase(join(directory, "factory.sqlite"));
+    databases.push(database);
+
+    expect(() =>
+      database.$client
+        .prepare(
+          `INSERT INTO notion_trigger_events
+             (page_id, status, edited_at, outcome, created_at)
+           VALUES ('page', 'Prepped', 'edited', 'baseline', 'created')`,
+        )
+        .run(),
+    ).toThrow(/CHECK constraint failed/u);
+    expect(() =>
+      database.$client
+        .prepare(
+          `INSERT INTO notion_trigger_events
+             (page_id, status, edited_at, outcome, created_at)
+           VALUES ('page', 'In QA', 'edited', 'ignored', 'created')`,
+        )
+        .run(),
+    ).toThrow(/CHECK constraint failed/u);
+    expect(() =>
+      database.$client
+        .prepare(
+          `INSERT INTO notion_poll_state (singleton, initialized_at)
+           VALUES (2, 'created')`,
+        )
+        .run(),
+    ).toThrow(/CHECK constraint failed/u);
+  });
 });
 
 function createStore(ids: readonly string[]): TaskStore {

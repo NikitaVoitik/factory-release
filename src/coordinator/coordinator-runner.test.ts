@@ -351,6 +351,118 @@ describe("CoordinatorRunner", () => {
       rmSync(directory, { recursive: true, force: true });
     }
   });
+
+  it("keeps concurrent first polls in baseline mode across database connections", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "product-factory-concurrent-baseline-"));
+    const path = join(directory, "factory.sqlite");
+    const firstDatabase = openFactoryDatabase(path);
+    const secondDatabase = openFactoryDatabase(path);
+    const firstStore = new TaskStore(firstDatabase);
+    const secondStore = new TaskStore(secondDatabase);
+    const firstPoll = deferred<readonly [ReturnType<typeof notionTrigger>]>();
+    const secondPoll = deferred<readonly [ReturnType<typeof notionTrigger>]>();
+    const firstRunner = createPollingRunner(firstStore, () => firstPoll.promise);
+    const secondRunner = createPollingRunner(secondStore, () => secondPoll.promise);
+
+    try {
+      const firstCompletion = firstRunner.pollNotion();
+      const secondCompletion = secondRunner.pollNotion();
+      firstPoll.resolve([notionTrigger("first-page")]);
+      await firstCompletion;
+      secondPoll.resolve([notionTrigger("second-page")]);
+      await secondCompletion;
+
+      expect(firstStore.getQueuedEntries()).toEqual([]);
+      expect(firstStore.getNotionTriggerEvents()).toMatchObject([
+        { pageId: "first-page", outcome: "baseline", taskId: null },
+        { pageId: "second-page", outcome: "baseline", taskId: null },
+      ]);
+    } finally {
+      firstDatabase.$client.close();
+      secondDatabase.$client.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("discards a poll completed after stop and starts cleanly again", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "product-factory-runner-restart-"));
+    const database = openFactoryDatabase(join(directory, "factory.sqlite"));
+    const store = new TaskStore(database);
+
+    const polls = [
+      deferred<readonly [ReturnType<typeof notionTrigger>]>(),
+      deferred<readonly [ReturnType<typeof notionTrigger>]>(),
+    ] as const;
+
+    let calls = 0;
+
+    const runner = createPollingRunner(store, () => polls[calls++].promise);
+
+    try {
+      runner.start();
+      expect(calls).toBe(1);
+      runner.stop();
+      runner.wake();
+      polls[0].resolve([notionTrigger("stopped-page")]);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      expect(store.isNotionPollingInitialized()).toBe(false);
+      expect(store.getNotionTriggerEvents()).toEqual([]);
+
+      runner.start();
+      expect(calls).toBe(2);
+      polls[1].resolve([notionTrigger("restart-page")]);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      expect(store.isNotionPollingInitialized()).toBe(true);
+      expect(store.getQueuedEntries()).toEqual([]);
+      expect(store.getNotionTriggerEvents()).toMatchObject([
+        { pageId: "restart-page", outcome: "baseline" },
+      ]);
+    } finally {
+      runner.stop();
+      database.$client.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("retries a failed first top-level poll as the baseline", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "product-factory-poll-retry-"));
+    const database = openFactoryDatabase(join(directory, "factory.sqlite"));
+    const store = new TaskStore(database);
+    const errors: Error[] = [];
+    let calls = 0;
+
+    const runner = createPollingRunner(
+      store,
+      async () => {
+        calls += 1;
+
+        if (calls === 1) {
+          throw new Error("Notion unavailable");
+        }
+
+        return [notionTrigger("baseline-page")];
+      },
+      errors,
+    );
+
+    try {
+      await runner.pollNotion();
+      expect(store.isNotionPollingInitialized()).toBe(false);
+      await runner.pollNotion();
+
+      expect(store.isNotionPollingInitialized()).toBe(true);
+      expect(store.getQueuedEntries()).toEqual([]);
+      expect(store.getNotionTriggerEvents()).toMatchObject([
+        { pageId: "baseline-page", outcome: "baseline" },
+      ]);
+      expect(errors.map((error) => error.message)).toEqual(["Error: Notion unavailable"]);
+    } finally {
+      database.$client.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
 });
 
 class RecordingLauncher implements WorkerLauncher {
@@ -388,6 +500,53 @@ function createIdSequence(ids: readonly string[]): () => string {
 
     return id;
   };
+}
+
+function createPollingRunner(
+  store: TaskStore,
+  pollInQa: () => Promise<readonly ReturnType<typeof notionTrigger>[]>,
+  errors: Error[] = [],
+): CoordinatorRunner {
+  return new CoordinatorRunner(
+    store,
+    new LocalDispatcher(store, new RecordingLauncher(), new RecordingLauncher()),
+    undefined,
+    (error) => errors.push(error),
+    60_000,
+    { pollInQa },
+    60_000,
+  );
+}
+
+function notionTrigger(pageId: string) {
+  return {
+    pageId,
+    status: "In QA" as const,
+    editedAt: "2026-05-01T11:00:00.000Z",
+    task: {
+      source: "notion" as const,
+      sourceId: pageId,
+      title: pageId,
+      description: "Snapshot",
+      complexity: "S" as const,
+      taskTypes: [],
+    },
+  };
+}
+
+interface Deferred<T> {
+  readonly promise: Promise<T>;
+  readonly resolve: (value: T) => void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+
+  const promise = new Promise<T>((complete) => {
+    resolve = complete;
+  });
+
+  return { promise, resolve } satisfies Deferred<T>;
 }
 
 function qaReport(outcome: "passed" | "failed"): QaReport {

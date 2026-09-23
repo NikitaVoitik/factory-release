@@ -405,10 +405,7 @@ export class TaskStore {
   ): boolean {
     return this.database.transaction(
       () => {
-        if (this.isNotionPollingInitialized()) {
-          return false;
-        }
-
+        const initialized = this.isNotionPollingInitialized();
         const now = this.readClock();
 
         for (const page of pages) {
@@ -418,6 +415,10 @@ export class TaskStore {
             page.valid ? "baseline" : "rejected_snapshot",
             now,
           );
+        }
+
+        if (initialized) {
+          return false;
         }
 
         this.database.insert(notionPollState).values({ singleton: 1, initializedAt: now }).run();

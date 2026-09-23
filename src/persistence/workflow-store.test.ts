@@ -501,6 +501,35 @@ describe("TaskStore", () => {
     }
   });
 
+  it("migrates a populated version 8 database and starts Notion polling uninitialized", () => {
+    const directory = mkdtempSync(join(tmpdir(), "product-factory-v8-migration-test-"));
+    const databasePath = join(directory, "factory.sqlite");
+    createVersionEightDatabase(databasePath);
+    const migrated = openFactoryDatabase(databasePath);
+
+    try {
+      const store = new TaskStore(migrated);
+
+      expect(store.getTask(TASK_ID)).toMatchObject({
+        id: TASK_ID,
+        title: "Task",
+        state: "received",
+        pullRequests: [
+          {
+            repository: "client",
+            branch: "factory/task-1",
+            url: "https://github.com/example-org/client/pull/42",
+          },
+        ],
+      });
+      expect(store.isNotionPollingInitialized()).toBe(false);
+      expect(store.getNotionTriggerEvents()).toEqual([]);
+    } finally {
+      migrated.$client.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it.each([
     ["factory/task-1", "https://github.com/another-org/client/pull/42"],
     ["factory/task-1", "https://example.com/not-a-pull-request"],
@@ -715,6 +744,30 @@ function createVersionSevenDatabase(
          ) VALUES (?, 'M', 'received', 1, ?, ?, 'cli', 'Task', 'Description', '[]', 'Front', ?, ?)`,
       )
       .run(TASK_ID, NOW, NOW, branch, url);
+  } finally {
+    database.close();
+  }
+}
+
+function createVersionEightDatabase(databasePath: string): void {
+  createVersionSevenDatabase(
+    databasePath,
+    "factory/task-1",
+    "https://github.com/example-org/client/pull/42",
+  );
+  const database = new BetterSqlite3(databasePath);
+
+  try {
+    database.pragma("foreign_keys = OFF");
+    database.exec(
+      readFileSync(
+        new URL("./migrations/008_multi_repository_publications.sql", import.meta.url),
+        "utf8",
+      ),
+    );
+    database
+      .prepare("INSERT INTO schema_migrations (version, filename, applied_at) VALUES (8, ?, ?)")
+      .run("008_multi_repository_publications.sql", NOW);
   } finally {
     database.close();
   }
