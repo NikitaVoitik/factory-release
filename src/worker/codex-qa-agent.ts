@@ -26,7 +26,7 @@ import {
   type QaAgentReport,
   type QaRepositoryRevision,
 } from "./qa-report.ts";
-import type { ResolvedRuntime, RuntimePolicy } from "./runtime-supervisor.ts";
+import type { ResolvedRuntime, RuntimePolicy } from "./runtime-policy.ts";
 
 type ReadTextFile = (path: string) => Promise<string>;
 
@@ -128,19 +128,6 @@ export class CodexQaAgent implements QaAgent {
         summary: "QA could not record every prepared repository revision.",
         blockingReason: "Repository inspectability is incomplete.",
       };
-    }
-
-    try {
-      await this.runtimePolicy.verify(runtime);
-    } catch {
-      if (report.outcome === "passed") {
-        return {
-          ...report,
-          outcome: "blocked",
-          summary: "QA checks passed, but the factory could not verify the required runtime.",
-          blockingReason: "The required runtime endpoints were not ready after the QA turn.",
-        };
-      }
     }
 
     return report;
@@ -274,10 +261,10 @@ export function createQaPrompt(
     "",
     "Testing interface:",
     "- Redirect stdout and stderr from every background service into the runtime log directory.",
-    "- Leave required local services running until this QA turn ends.",
+    "- Keep required local services running while performing their checks.",
     ...(input.runtimeSelection.client === "local"
       ? [
-          `- Start the client locally at ${runtime.web.url}; the factory will verify ${runtime.web.readinessUrl}.`,
+          `- Start and verify the client locally at ${runtime.web.url}.`,
           ...(input.runtimeSelection.backend === "staging"
             ? [
                 `- Start the client with NEXT_PUBLIC_API_URL=/api/proxy, BACKEND_URL=${runtime.api.url}, and NEXT_PUBLIC_BACKEND_URL=${runtime.api.url} so browser authentication remains same-origin.`,
@@ -288,9 +275,7 @@ export function createQaPrompt(
           `- Use the supplied staging web URL ${runtime.web.url}; do not start a local replacement.`,
         ]),
     ...(input.runtimeSelection.backend === "local"
-      ? [
-          `- Start the server and parser needed for the API at ${runtime.api.url}; the factory will verify ${runtime.api.readinessUrl}.`,
-        ]
+      ? [`- Start and verify the server and parser needed for the API at ${runtime.api.url}.`]
       : [
           `- Use the supplied staging API URL ${runtime.api.url}; do not start a local replacement.`,
         ]),

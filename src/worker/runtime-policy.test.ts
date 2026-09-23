@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  ProductRuntimePolicy,
-  createProductRuntimeConfiguration,
-  type ReadinessProbe,
-} from "./runtime-supervisor.ts";
+import { ProductRuntimePolicy, createProductRuntimeConfiguration } from "./runtime-policy.ts";
 
 describe("ProductRuntimePolicy", () => {
   it.each([
@@ -31,22 +27,11 @@ describe("ProductRuntimePolicy", () => {
     });
   });
 
-  it("verifies both required endpoints", async () => {
-    const probe = new RecordingProbe();
-    const policy = new ProductRuntimePolicy(configuration(), probe);
-    const runtime = policy.resolve({ client: "local", backend: "staging" });
-
-    await policy.verify(runtime);
-
-    expect(probe.urls).toEqual(["http://127.0.0.1:3001", "https://api.staging.test/ready"]);
-  });
-
   it("builds the standard URL policy without process commands", () => {
     expect(
       createProductRuntimeConfiguration({
         FACTORY_QA_STAGING_WEB_URL: "https://staging.test/",
         FACTORY_QA_STAGING_API_URL: "https://api.staging.test/",
-        FACTORY_QA_API_HEALTH_PATH: "/ready",
       }),
     ).toEqual(configuration());
   });
@@ -58,11 +43,8 @@ describe("ProductRuntimePolicy", () => {
         FACTORY_QA_LOCAL_API_PORT: "43172",
       }).local,
     ).toEqual({
-      web: { url: "http://127.0.0.1:43171", readinessUrl: "http://127.0.0.1:43171" },
-      api: {
-        url: "http://127.0.0.1:43172",
-        readinessUrl: "http://127.0.0.1:43172/health",
-      },
+      web: { url: "http://127.0.0.1:43171" },
+      api: { url: "http://127.0.0.1:43172" },
     });
   });
 
@@ -96,33 +78,20 @@ describe("ProductRuntimePolicy", () => {
       FACTORY_QA_STAGING_WEB_URL: "https://user:password@web.test",
       FACTORY_QA_STAGING_API_URL: "https://api.test",
     },
-    { FACTORY_QA_API_HEALTH_PATH: "/health?full=true" },
-    { FACTORY_QA_API_HEALTH_PATH: "//other.test/health" },
   ])("rejects unsafe runtime URL configuration", (environment) => {
-    expect(() => createProductRuntimeConfiguration(environment)).toThrow(/URL|HEALTH_PATH/u);
+    expect(() => createProductRuntimeConfiguration(environment)).toThrow(/URL/u);
   });
 });
-
-class RecordingProbe implements ReadinessProbe {
-  readonly urls: string[] = [];
-
-  async wait(url: string): Promise<void> {
-    this.urls.push(url);
-  }
-}
 
 function configuration() {
   return {
     local: {
-      web: { url: "http://127.0.0.1:3001", readinessUrl: "http://127.0.0.1:3001" },
-      api: { url: "http://127.0.0.1:3000", readinessUrl: "http://127.0.0.1:3000/ready" },
+      web: { url: "http://127.0.0.1:3001" },
+      api: { url: "http://127.0.0.1:3000" },
     },
     staging: {
-      web: { url: "https://staging.test", readinessUrl: "https://staging.test" },
-      api: {
-        url: "https://api.staging.test",
-        readinessUrl: "https://api.staging.test/ready",
-      },
+      web: { url: "https://staging.test" },
+      api: { url: "https://api.staging.test" },
     },
   };
 }

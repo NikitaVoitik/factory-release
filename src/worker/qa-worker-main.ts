@@ -6,7 +6,7 @@ import { parseCodexMcpConfiguration, parseCodexReasoningEffort } from "./codex-m
 import { finalizeQaArtifacts } from "./qa-artifacts.ts";
 import { CommandQaAgent, readQaWorkerInput, runQaWorker } from "./qa-worker.ts";
 import { stopQaProcessGroupMembers } from "./qa-process-cleanup.ts";
-import { ProductRuntimePolicy, createProductRuntimeConfiguration } from "./runtime-supervisor.ts";
+import { ProductRuntimePolicy, createProductRuntimeConfiguration } from "./runtime-policy.ts";
 
 const executable = process.env.FACTORY_QA_AGENT_EXECUTABLE;
 
