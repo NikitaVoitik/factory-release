@@ -9,7 +9,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import * as v from "valibot";
 import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launcher.ts";
@@ -380,6 +380,52 @@ describe("QA artifacts", () => {
       );
       expect(finalized.deliveryReport.outcome).toBe("blocked");
       await expect(readFile(binaryPath)).rejects.toMatchObject({ code: "ENOENT" });
+    });
+  });
+
+  it("sanitizes derived and chunk-spanning secrets and removes unsafe paths and binaries", async () => {
+    await withTemporaryAttempt(async (artifactDirectory) => {
+      const secret = "sensitive/value+123";
+      const encoded = encodeURIComponent(secret);
+      const base64 = Buffer.from(secret).toString("base64");
+      const logPath = join(artifactDirectory, "runtime-logs", "large.log");
+      const binaryPath = join(artifactDirectory, "video", "capture.webm");
+      const secretDirectory = join(artifactDirectory, "snapshots", `run-${encoded}`);
+      const secretPath = join(secretDirectory, "page.yml");
+      await mkdir(dirname(logPath), { recursive: true });
+      await mkdir(dirname(binaryPath), { recursive: true });
+      await mkdir(secretDirectory, { recursive: true });
+      await writeFile(
+        logPath,
+        `${"x".repeat(65_530)}${secret}\nencoded=${encoded}\nbase64=${base64}\n${"y".repeat(1_000_000)}`,
+      );
+      await writeFile(binaryPath, Buffer.concat([Buffer.from([1, 2, 3]), Buffer.from(secret)]));
+      await writeFile(secretPath, "snapshot");
+      const report = qaReport("passed");
+      const commit = "1234567890abcdef1234567890abcdef12345678";
+
+      const finalized = await finalizeQaArtifacts(
+        qaInput(artifactDirectory),
+        {
+          ...report,
+          repositories: [{ repository: "client", branch: "safe", commit }],
+        },
+        new Date("2026-04-20T10:02:00.000Z"),
+        { SERVICE_SESSION: secret, COMMIT_TOKEN: commit },
+      );
+
+      const sanitizedLog = await readFile(logPath, "utf8");
+      expect(sanitizedLog).not.toContain(secret);
+      expect(sanitizedLog).not.toContain(encoded);
+      expect(sanitizedLog).not.toContain(base64);
+      expect(sanitizedLog.match(/\[REDACTED\]/gu)).toHaveLength(3);
+      expect(finalized.report.repositories[0]?.commit).toBe(commit);
+      expect(finalized.deliveryReport.outcome).toBe("blocked");
+      expect(finalized.deliveryReport.evidencePackage?.warnings).toContain(
+        "One or more artifacts containing protected credentials could not be safely retained.",
+      );
+      await expect(readFile(binaryPath)).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(readFile(secretPath)).rejects.toMatchObject({ code: "ENOENT" });
     });
   });
 });

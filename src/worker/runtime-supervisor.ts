@@ -164,8 +164,16 @@ function optionalUrl(value: string | undefined): string | null {
 
   const url = new URL(value);
 
-  if (!["http:", "https:"].includes(url.protocol) || url.search || url.hash) {
-    throw new Error("Staging runtime URLs must use HTTP(S) without a query or fragment");
+  if (
+    !["http:", "https:"].includes(url.protocol) ||
+    url.search ||
+    url.hash ||
+    url.username ||
+    url.password
+  ) {
+    throw new Error(
+      "Staging runtime URLs must use HTTP(S) without credentials, a query, or a fragment",
+    );
   }
 
   return url.toString().replace(/\/$/u, "");

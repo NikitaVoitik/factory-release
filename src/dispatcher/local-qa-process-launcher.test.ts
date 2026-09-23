@@ -11,7 +11,7 @@ describe("local QA artifact directory", () => {
 });
 
 describe("QA attempt process cleanup", () => {
-  it("terminates the POSIX process group with TERM then KILL escalation", async () => {
+  it("terminates verified group members with TERM then KILL escalation", async () => {
     const signals: Array<[number, NodeJS.Signals]> = [];
     const waits: number[] = [];
 
@@ -21,12 +21,37 @@ describe("QA attempt process cleanup", () => {
       async (milliseconds) => {
         waits.push(milliseconds);
       },
+      async () => [
+        { pid: 42, processGroupId: 42 },
+        { pid: 43, processGroupId: 42 },
+        { pid: 99, processGroupId: 99 },
+      ],
     );
 
     expect(signals).toEqual([
-      [-42, "SIGTERM"],
-      [-42, "SIGKILL"],
+      [42, "SIGTERM"],
+      [43, "SIGTERM"],
+      [42, "SIGKILL"],
+      [43, "SIGKILL"],
     ]);
     expect(waits).toEqual([100]);
+  });
+
+  it("does not signal an unrelated group after the launched group disappears", async () => {
+    const signals: number[] = [];
+    let reads = 0;
+
+    await terminateAttemptProcesses(
+      { pid: 42, exitCode: 0, kill: () => true },
+      (pid) => signals.push(pid),
+      async () => undefined,
+      async () => {
+        reads += 1;
+
+        return reads === 1 ? [{ pid: 43, processGroupId: 42 }] : [{ pid: 99, processGroupId: 42 }];
+      },
+    );
+
+    expect(signals).toEqual([43]);
   });
 });

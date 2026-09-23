@@ -1,6 +1,7 @@
-import { spawn, type ChildProcess, type ChildProcessByStdio } from "node:child_process";
+import { execFile, spawn, type ChildProcess, type ChildProcessByStdio } from "node:child_process";
 import { resolve as resolvePath } from "node:path";
 import type { Writable } from "node:stream";
+import { promisify } from "node:util";
 import * as v from "valibot";
 import { RUNTIME_SELECTION_SCHEMA, type RuntimeSelection } from "../runtime-selection.ts";
 import type { LaunchRequest, WorkerHandle, WorkerLauncher } from "./local-dispatcher.ts";
@@ -32,6 +33,8 @@ export interface QaWorkerProcessInput {
 }
 
 export const QA_PROCESS_GROUP_LEADER_ENV = "FACTORY_QA_PROCESS_GROUP_LEADER";
+
+const execFileAsync = promisify(execFile);
 
 type WorkerChild = ChildProcessByStdio<Writable, null, null>;
 
@@ -164,6 +167,7 @@ export async function terminateAttemptProcesses(
     process.kill(pid, signal),
   wait: (milliseconds: number) => Promise<void> = (milliseconds) =>
     new Promise((resolve) => setTimeout(resolve, milliseconds)),
+  listProcesses: () => Promise<readonly ProcessGroupRow[]> = listPosixProcessGroups,
 ): Promise<void> {
   const pid = child.pid;
 
@@ -171,19 +175,60 @@ export async function terminateAttemptProcesses(
     return;
   }
 
-  const signalGroup = (signal: NodeJS.Signals) => {
-    try {
-      killProcess(-pid, signal);
-    } catch (error) {
-      if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) {
-        throw error;
+  const initialMembers = membersOfGroup(await listProcesses(), pid);
+
+  const signalMembers = (members: readonly number[], signal: NodeJS.Signals) => {
+    const errors: unknown[] = [];
+
+    for (const memberPid of members) {
+      try {
+        killProcess(memberPid, signal);
+      } catch (error) {
+        if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) {
+          errors.push(error);
+        }
       }
     }
+
+    return errors;
   };
 
-  signalGroup("SIGTERM");
+  const errors = signalMembers(initialMembers, "SIGTERM");
   await wait(100);
-  signalGroup("SIGKILL");
+  const remaining = new Set(membersOfGroup(await listProcesses(), pid));
+  errors.push(
+    ...signalMembers(
+      initialMembers.filter((memberPid) => remaining.has(memberPid)),
+      "SIGKILL",
+    ),
+  );
+
+  if (errors.length > 0) {
+    throw new AggregateError(errors, "Failed to clean up QA process group members");
+  }
+}
+
+interface ProcessGroupRow {
+  readonly pid: number;
+  readonly processGroupId: number;
+}
+
+function membersOfGroup(rows: readonly ProcessGroupRow[], processGroupId: number): number[] {
+  return rows.flatMap((row) => (row.processGroupId === processGroupId ? [row.pid] : []));
+}
+
+async function listPosixProcessGroups(): Promise<readonly ProcessGroupRow[]> {
+  const { stdout } = await execFileAsync("ps", ["-axo", "pid=,pgid="]);
+
+  return stdout
+    .trim()
+    .split("\n")
+    .map((line) => line.trim().split(/\s+/u).map(Number))
+    .filter(([pid, processGroupId]) => Number.isInteger(pid) && Number.isInteger(processGroupId))
+    .map(([pid, processGroupId]) => ({
+      pid: pid ?? 0,
+      processGroupId: processGroupId ?? 0,
+    }));
 }
 
 async function waitForSpawn(child: WorkerChild): Promise<void> {

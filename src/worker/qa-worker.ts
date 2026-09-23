@@ -12,7 +12,7 @@ import {
   type QaReport,
 } from "./qa-report.ts";
 import type { FinalizedQaArtifacts } from "./qa-artifacts.ts";
-import { stopQaDescendants } from "./qa-process-cleanup.ts";
+import { stopQaProcessGroupMembers } from "./qa-process-cleanup.ts";
 
 export interface QaAgent {
   run(input: QaWorkerProcessInput): Promise<QaAgentReport>;
@@ -43,7 +43,7 @@ export async function runQaWorker(
   let deliveryReport: QaReport;
 
   try {
-    await (dependencies.quiesce ?? stopQaDescendants)();
+    await (dependencies.quiesce ?? stopQaProcessGroupMembers)();
     const finalized = await dependencies.finalizeArtifacts(input, verdict);
 
     deliveryReport = finalized.deliveryReport;

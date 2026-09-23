@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
+import { createReadStream, createWriteStream } from "node:fs";
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import * as v from "valibot";
 import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launcher.ts";
 import type { Task } from "../task.ts";
@@ -31,6 +34,27 @@ const REPORT_FILES = new Set([
   QA_MANIFEST_FILENAME,
   QA_REPORT_JSON_FILENAME,
   QA_REPORT_MARKDOWN_FILENAME,
+]);
+
+const SANITIZABLE_TEXT_EXTENSIONS = new Set([
+  ".cjs",
+  ".css",
+  ".csv",
+  ".har",
+  ".htm",
+  ".html",
+  ".js",
+  ".json",
+  ".jsonl",
+  ".log",
+  ".md",
+  ".mjs",
+  ".ts",
+  ".tsx",
+  ".txt",
+  ".xml",
+  ".yaml",
+  ".yml",
 ]);
 
 const PLAYWRIGHT_BASE_CONFIG_SCHEMA = v.strictObject({
@@ -239,15 +263,23 @@ export async function finalizeQaArtifacts(
 }
 
 export function knownSensitiveValues(environment: NodeJS.ProcessEnv): readonly string[] {
-  const sensitiveName = /(?:PASSWORD|PASSWD|TOKEN|SECRET|PRIVATE|ACCESS|API_?KEY|CREDENTIAL)/iu;
+  const sensitiveName =
+    /(?:PASSWORD|PASSWD|TOKEN|SECRET|PRIVATE|ACCESS|API_?KEY|CREDENTIAL|AUTH|COOKIE|SESSION)/iu;
+
   const commonValues = new Set(["localhost", "undefined", "password", "changeme", "true", "false"]);
+
+  const values = Object.entries(environment)
+    .filter(([name]) => sensitiveName.test(name))
+    .map(([, value]) => value ?? "")
+    .filter((value) => value.length >= 8 && !commonValues.has(value.toLowerCase()));
 
   return [
     ...new Set(
-      Object.entries(environment)
-        .filter(([name]) => sensitiveName.test(name))
-        .map(([, value]) => value ?? "")
-        .filter((value) => value.length >= 8 && !commonValues.has(value.toLowerCase())),
+      values.flatMap((value) => [
+        value,
+        encodeURIComponent(value),
+        Buffer.from(value).toString("base64"),
+      ]),
     ),
   ].toSorted((left, right) => right.length - left.length);
 }
@@ -263,7 +295,6 @@ export function redactReport(value: QaAgentReport, secrets: readonly string[]): 
     repositories: value.repositories.map((repository) => ({
       ...repository,
       branch: repository.branch === null ? null : redact(repository.branch),
-      commit: redact(repository.commit),
     })),
     checks: value.checks.map((check) => ({
       ...check,
@@ -284,35 +315,154 @@ async function sanitizeArtifactFiles(
     return [];
   }
 
-  const results = await Promise.all(
-    (await listFiles(artifactDirectory)).map(async (path) => {
-      const contents = await readFile(path);
-      const secretInName = secrets.some((secret) => basename(path).includes(secret));
-      const matchingSecrets = secrets.filter((secret) => contents.includes(Buffer.from(secret)));
+  let removedArtifact = false;
+  const patterns = secrets.map((secret) => Buffer.from(secret));
 
-      if (secretInName || (matchingSecrets.length > 0 && contents.includes(0))) {
-        await rm(path);
+  await mapSequential(await listFiles(artifactDirectory), async (path) => {
+    const relativePath = toRelativePath(artifactDirectory, path);
 
-        return true;
-      }
+    if (secrets.some((secret) => relativePath.includes(secret))) {
+      await rm(path);
+      removedArtifact = true;
 
-      if (matchingSecrets.length > 0) {
-        let text = contents.toString("utf8");
+      return;
+    }
 
-        for (const secret of matchingSecrets) {
-          text = text.split(secret).join("[REDACTED]");
-        }
+    if (SANITIZABLE_TEXT_EXTENSIONS.has(extname(path).toLowerCase())) {
+      await rewriteRedactedFile(path, patterns);
+    } else if (await streamContainsPattern(path, patterns)) {
+      await rm(path);
+      removedArtifact = true;
+    }
+  });
 
-        await writeFile(path, text);
-      }
-
-      return false;
-    }),
-  );
-
-  return results.some(Boolean)
+  return removedArtifact
     ? ["One or more artifacts containing protected credentials could not be safely retained."]
     : [];
+}
+
+async function rewriteRedactedFile(path: string, patterns: readonly Buffer[]): Promise<void> {
+  const temporaryPath = `${path}.sanitizing`;
+  let matched = false;
+
+  const transform = createRedactionTransform(patterns, () => {
+    matched = true;
+  });
+
+  try {
+    await pipeline(createReadStream(path), transform, createWriteStream(temporaryPath));
+
+    if (matched) {
+      await rename(temporaryPath, path);
+    } else {
+      await rm(temporaryPath);
+    }
+  } catch (error) {
+    await rm(temporaryPath, { force: true });
+    throw error;
+  }
+}
+
+function createRedactionTransform(patterns: readonly Buffer[], onMatch: () => void): Transform {
+  const overlap = Math.max(...patterns.map((pattern) => pattern.length)) - 1;
+  let pending: Buffer = Buffer.alloc(0);
+
+  return new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      pending = Buffer.concat([pending, chunk]);
+
+      const result = replaceBufferPatterns(
+        pending,
+        patterns,
+        Math.max(0, pending.length - overlap),
+      );
+
+      pending = result.remainder;
+
+      if (result.matched) {
+        onMatch();
+      }
+
+      callback(null, result.output);
+    },
+    flush(callback) {
+      const result = replaceBufferPatterns(pending, patterns, pending.length);
+
+      if (result.matched) {
+        onMatch();
+      }
+
+      callback(null, result.output);
+    },
+  });
+}
+
+interface BufferReplacement {
+  readonly output: Buffer;
+  readonly remainder: Buffer;
+  readonly matched: boolean;
+}
+
+function replaceBufferPatterns(
+  input: Buffer,
+  patterns: readonly Buffer[],
+  processThrough: number,
+): BufferReplacement {
+  const parts: Buffer[] = [];
+  const replacement = Buffer.from("[REDACTED]");
+  let offset = 0;
+  let matched = false;
+
+  while (offset < processThrough) {
+    let matchIndex = -1;
+    let match: Buffer | undefined;
+
+    for (const pattern of patterns) {
+      const index = input.indexOf(pattern, offset);
+
+      if (index >= 0 && (matchIndex < 0 || index < matchIndex)) {
+        matchIndex = index;
+        match = pattern;
+      }
+    }
+
+    if (!match || matchIndex >= processThrough) {
+      break;
+    }
+
+    parts.push(input.subarray(offset, matchIndex), replacement);
+    offset = matchIndex + match.length;
+    matched = true;
+  }
+
+  const end = Math.max(offset, processThrough);
+
+  parts.push(input.subarray(offset, end));
+
+  return { output: Buffer.concat(parts), remainder: input.subarray(end), matched };
+}
+
+async function streamContainsPattern(path: string, patterns: readonly Buffer[]): Promise<boolean> {
+  const overlap = Math.max(...patterns.map((pattern) => pattern.length)) - 1;
+  let pending: Buffer = Buffer.alloc(0);
+  let matched = false;
+
+  const scanner = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      const contents = Buffer.concat([pending, chunk]);
+
+      if (patterns.some((pattern) => contents.includes(pattern))) {
+        matched = true;
+      }
+
+      pending = contents.subarray(Math.max(0, contents.length - overlap));
+      callback();
+    },
+  });
+
+  await pipeline(createReadStream(path), scanner);
+
+  return matched;
 }
 
 async function collectNetworkDiagnostics(artifactDirectory: string): Promise<void> {
@@ -437,21 +587,18 @@ async function createManifest(
     return !REPORT_FILES.has(relativePath) && relativePath !== PLAYWRIGHT_CONFIG_FILENAME;
   });
 
-  const artifactRows = await Promise.all(
-    files.map(async (path) => {
-      const fileStat = await stat(path);
-      const contents = await readFile(path);
+  const artifactRows = await mapSequential(files, async (path): Promise<ArtifactRow> => {
+    const fileStat = await stat(path);
 
-      return {
-        absolutePath: path,
-        kind: artifactKind(artifactDirectory, path),
-        path: toRelativePath(artifactDirectory, path),
-        bytes: fileStat.size,
-        sha256: createHash("sha256").update(contents).digest("hex"),
-        createdAt: fileStat.mtime.toISOString(),
-      };
-    }),
-  );
+    return {
+      absolutePath: path,
+      kind: artifactKind(artifactDirectory, path),
+      path: toRelativePath(artifactDirectory, path),
+      bytes: fileStat.size,
+      sha256: await hashFile(path),
+      createdAt: fileStat.mtime.toISOString(),
+    };
+  });
 
   const deduplicatedRows = await deduplicateArtifactRows(artifactRows);
 
@@ -475,6 +622,33 @@ async function createManifest(
     generatedAt: generatedAt.toISOString(),
     artifacts,
   };
+}
+
+async function hashFile(path: string): Promise<string> {
+  const hash = createHash("sha256");
+
+  await pipeline(createReadStream(path), hash);
+
+  return hash.digest("hex");
+}
+
+async function mapSequential<Input, Output>(
+  values: readonly Input[],
+  map: (value: Input) => Promise<Output>,
+): Promise<Output[]> {
+  const results: Output[] = [];
+
+  await values.reduce(
+    (previous, value) =>
+      previous.then(async () => {
+        results.push(await map(value));
+
+        return undefined;
+      }),
+    Promise.resolve(),
+  );
+
+  return results;
 }
 
 interface ArtifactRow {
