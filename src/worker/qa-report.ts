@@ -270,10 +270,6 @@ function checksFromEvents(events: readonly QaCheckEvent[]): readonly QaCheck[] {
       throw new Error(`QA check ${event.checkId} was completed more than once`);
     }
 
-    if (Date.parse(event.recordedAt) < Date.parse(started.startedAt)) {
-      throw new Error(`QA check ${event.checkId} completed before its start time`);
-    }
-
     started.completed = event;
   }
 
@@ -287,7 +283,10 @@ function checksFromEvents(events: readonly QaCheckEvent[]): readonly QaCheck[] {
           observed: check.completed.observed,
           evidence: check.completed.evidence,
           startedAt: check.startedAt,
-          completedAt: check.completed.recordedAt,
+          completedAt:
+            Date.parse(check.completed.recordedAt) < Date.parse(check.startedAt)
+              ? check.startedAt
+              : check.completed.recordedAt,
         }
       : {
           checkId: check.checkId,

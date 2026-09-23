@@ -51,6 +51,30 @@ describe("ProductRuntimePolicy", () => {
     ).toEqual(configuration());
   });
 
+  it("uses configured local ports", () => {
+    expect(
+      createProductRuntimeConfiguration({
+        FACTORY_QA_LOCAL_WEB_PORT: "43171",
+        FACTORY_QA_LOCAL_API_PORT: "43172",
+      }).local,
+    ).toEqual({
+      web: { url: "http://127.0.0.1:43171", readinessUrl: "http://127.0.0.1:43171" },
+      api: {
+        url: "http://127.0.0.1:43172",
+        readinessUrl: "http://127.0.0.1:43172/health",
+      },
+    });
+  });
+
+  it.each([
+    { FACTORY_QA_LOCAL_WEB_PORT: "0" },
+    { FACTORY_QA_LOCAL_API_PORT: "65536" },
+    { FACTORY_QA_LOCAL_WEB_PORT: "not-a-port" },
+    { FACTORY_QA_LOCAL_WEB_PORT: "43171", FACTORY_QA_LOCAL_API_PORT: "43171" },
+  ])("rejects invalid local ports", (environment) => {
+    expect(() => createProductRuntimeConfiguration(environment)).toThrow(/PORT|ports/u);
+  });
+
   it.each([
     {
       FACTORY_QA_STAGING_WEB_URL: "file:///tmp/app",

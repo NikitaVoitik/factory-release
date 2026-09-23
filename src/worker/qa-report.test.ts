@@ -79,6 +79,40 @@ describe("QA reports", () => {
     });
   });
 
+  it("uses append order when an agent records a completion time before its start time", () => {
+    const report = assembleQaReport(
+      PASSED_VERDICT,
+      journal(
+        {
+          event: "check_started",
+          checkId: "clock-skew",
+          recordedAt: "2026-04-20T10:01:00.000Z",
+          name: "Clock skew",
+          expected: "The completed check is retained.",
+        },
+        {
+          event: "check_completed",
+          checkId: "clock-skew",
+          recordedAt: "2026-04-20T10:00:00.000Z",
+          status: "passed",
+          observed: "The check completed.",
+          evidence: [],
+        },
+      ),
+    );
+
+    expect(report).toMatchObject({
+      outcome: "passed",
+      checks: [
+        {
+          checkId: "clock-skew",
+          startedAt: "2026-04-20T10:01:00.000Z",
+          completedAt: "2026-04-20T10:01:00.000Z",
+        },
+      ],
+    });
+  });
+
   it("blocks missing, conflicting, or unsupported verdicts", () => {
     const passedCheck = journal(
       {

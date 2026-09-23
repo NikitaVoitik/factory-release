@@ -118,6 +118,8 @@ export function createProductRuntimeConfiguration(
 ): RuntimeConfiguration {
   const stagingWebUrl = optionalUrl(environment.FACTORY_QA_STAGING_WEB_URL);
   const stagingApiUrl = optionalUrl(environment.FACTORY_QA_STAGING_API_URL);
+  const localWebPort = localPort(environment.FACTORY_QA_LOCAL_WEB_PORT, 3001);
+  const localApiPort = localPort(environment.FACTORY_QA_LOCAL_API_PORT, 3000);
   const apiHealthPath = environment.FACTORY_QA_API_HEALTH_PATH ?? "/health";
 
   if (
@@ -135,14 +137,21 @@ export function createProductRuntimeConfiguration(
     throw new Error("Staging web and API URLs must be configured together");
   }
 
+  if (localWebPort === localApiPort) {
+    throw new Error("FACTORY_QA_LOCAL_WEB_PORT and FACTORY_QA_LOCAL_API_PORT must differ");
+  }
+
+  const localWebUrl = `http://127.0.0.1:${localWebPort}`;
+  const localApiUrl = `http://127.0.0.1:${localApiPort}`;
+
   const local = {
     web: {
-      url: "http://127.0.0.1:3001",
-      readinessUrl: "http://127.0.0.1:3001",
+      url: localWebUrl,
+      readinessUrl: localWebUrl,
     },
     api: {
-      url: "http://127.0.0.1:3000",
-      readinessUrl: composeHealthUrl("http://127.0.0.1:3000", apiHealthPath),
+      url: localApiUrl,
+      readinessUrl: composeHealthUrl(localApiUrl, apiHealthPath),
     },
   };
 
@@ -155,6 +164,16 @@ export function createProductRuntimeConfiguration(
         },
       }
     : { local };
+}
+
+function localPort(value: string | undefined, fallback: number): number {
+  const port = Number(value ?? fallback);
+
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+    throw new Error("Local QA ports must be integers from 1 through 65535");
+  }
+
+  return port;
 }
 
 function optionalUrl(value: string | undefined): string | null {
