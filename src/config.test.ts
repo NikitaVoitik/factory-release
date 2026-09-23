@@ -55,7 +55,7 @@ describe("createNotionPollingConfig", () => {
     expect(createNotionPollingConfig({})).toEqual({
       token: undefined,
       dataSourceId: undefined,
-      intervalMs: 10_000,
+      intervalMs: 30_000,
     });
   });
 

@@ -63,7 +63,7 @@ export function createNotionPollingConfig(environment: NotionPollingEnvironment 
     );
   }
 
-  const intervalMs = Number(environment.FACTORY_NOTION_POLL_INTERVAL_MS ?? "10000");
+  const intervalMs = Number(environment.FACTORY_NOTION_POLL_INTERVAL_MS ?? "30000");
 
   if (!Number.isInteger(intervalMs) || intervalMs < 100) {
     throw new Error("FACTORY_NOTION_POLL_INTERVAL_MS must be an integer of at least 100");

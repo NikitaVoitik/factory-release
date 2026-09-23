@@ -461,6 +461,7 @@ describe("TaskStore", () => {
           { version: 7, filename: "007_qa_reports.sql" },
           { version: 8, filename: "008_multi_repository_publications.sql" },
           { version: 9, filename: "009_notion_trigger_events.sql" },
+          { version: 10, filename: "010_notion_poll_watermark.sql" },
         ]);
       } finally {
         reopened.$client.close();
@@ -522,7 +523,7 @@ describe("TaskStore", () => {
           },
         ],
       });
-      expect(store.isNotionPollingInitialized()).toBe(false);
+      expect(store.getNotionPollWatermark()).toBeUndefined();
       expect(store.getNotionTriggerEvents()).toEqual([]);
     } finally {
       migrated.$client.close();

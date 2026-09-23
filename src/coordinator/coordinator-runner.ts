@@ -19,6 +19,7 @@ export class CoordinatorRunner {
   private requested = false;
   private lifecycle: "idle" | "running" | "stopped" = "idle";
   private generation = 0;
+  private readonly readClock: () => string;
 
   constructor(
     store: TaskStore,
@@ -28,6 +29,7 @@ export class CoordinatorRunner {
     dispatchIntervalMs = 1_000,
     notionTriggerSource?: NotionTriggerSource,
     notionPollIntervalMs = 1_000,
+    readClock: () => string = () => new Date().toISOString(),
   ) {
     this.store = store;
     this.dispatcher = dispatcher;
@@ -36,6 +38,7 @@ export class CoordinatorRunner {
     this.dispatchIntervalMs = dispatchIntervalMs;
     this.notionTriggerSource = notionTriggerSource;
     this.notionPollIntervalMs = notionPollIntervalMs;
+    this.readClock = readClock;
   }
 
   start(): void {
@@ -138,51 +141,62 @@ export class CoordinatorRunner {
   }
 
   private async performNotionPoll(generation: number): Promise<void> {
-    const baseline = !this.store.isNotionPollingInitialized();
+    const watermark = this.store.getNotionPollWatermark();
+    const pollStartedAt = this.readClock();
+
+    if (!watermark) {
+      if (this.isCurrent(generation)) {
+        this.store.initializeNotionPolling(pollStartedAt);
+      }
+
+      return;
+    }
 
     try {
-      const triggers = await this.notionTriggerSource?.pollInQa();
+      const triggers = await this.notionTriggerSource?.pollInQa(watermark, pollStartedAt);
 
       if (!this.isCurrent(generation)) {
         return;
       }
 
-      if (baseline) {
-        this.store.initializeNotionPolling(
-          (triggers ?? []).map((trigger) => ({
-            pageId: trigger.pageId,
-            editedAt: trigger.editedAt,
-            valid: "task" in trigger,
-          })),
-        );
+      let accepted = false;
+      const source = this.notionTriggerSource;
 
-        for (const trigger of triggers ?? []) {
-          if ("error" in trigger) {
-            this.reportError(trigger.error);
-          }
-        }
-
+      if (!source) {
         return;
       }
 
-      let accepted = false;
-
       for (const trigger of triggers ?? []) {
-        if ("error" in trigger) {
-          this.store.rejectNotionSnapshot(trigger.pageId, trigger.editedAt);
-          this.reportError(trigger.error);
+        if (this.store.hasNotionObservation(trigger.pageId, trigger.status, trigger.editedAt)) {
           continue;
         }
 
-        if (
-          this.store.acceptNotionInQaTrigger(trigger.task, trigger.editedAt).outcome === "accepted"
-        ) {
-          accepted = true;
+        try {
+          // Snapshot reads stay sequential so a burst of new pages does not recreate the rate-limit defect.
+          // oxlint-disable-next-line eslint/no-await-in-loop
+          const task = await source.fetchTask(trigger.pageUrl);
+
+          if (!this.isCurrent(generation)) {
+            return;
+          }
+
+          if (this.store.acceptNotionInQaTrigger(task, trigger.editedAt).outcome === "accepted") {
+            accepted = true;
+          }
+        } catch (error) {
+          this.store.rejectNotionSnapshot(trigger.pageId, trigger.editedAt);
+          this.reportError(
+            new Error(`Could not read Notion page snapshot ${trigger.pageId}: ${String(error)}`),
+          );
         }
       }
 
       if (accepted) {
         this.wake();
+      }
+
+      if (this.isCurrent(generation)) {
+        this.store.advanceNotionPollWatermark(watermark, pollStartedAt);
       }
     } catch (error) {
       if (this.isCurrent(generation)) {

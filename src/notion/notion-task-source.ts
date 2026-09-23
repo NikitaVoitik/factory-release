@@ -18,6 +18,7 @@ const PAGE_PROPERTY_SCHEMA = v.object({
   title: v.optional(v.array(RICH_TEXT_SCHEMA)),
   rich_text: v.optional(v.array(RICH_TEXT_SCHEMA)),
   select: v.optional(v.nullable(v.object({ name: v.string() }))),
+  status: v.optional(v.nullable(v.object({ name: v.string() }))),
   multi_select: v.optional(v.array(v.object({ name: v.string() }))),
   relation: v.optional(v.array(v.object({ id: v.string() }))),
   date: v.optional(v.nullable(v.object({ start: v.string() }))),
@@ -108,28 +109,26 @@ export interface NotionTaskSource {
   fetchTask(pageUrl: string): Promise<TaskInput>;
 }
 
-export interface NotionTrigger {
+export interface NotionObservation {
   readonly pageId: string;
   readonly status: "In QA";
   readonly editedAt: string;
-  readonly task: TaskInput;
+  readonly pageUrl: string;
 }
 
-export interface NotionTriggerSnapshotError {
-  readonly pageId: string;
-  readonly status: "In QA";
-  readonly editedAt: string;
-  readonly error: Error;
-}
-
-export type NotionPollItem = NotionTrigger | NotionTriggerSnapshotError;
-
-export interface NotionTriggerSource {
-  pollInQa(): Promise<readonly NotionPollItem[]>;
+export interface NotionTriggerSource extends NotionTaskSource {
+  pollInQa(editedFrom: string, editedThrough: string): Promise<readonly NotionObservation[]>;
 }
 
 interface NotionInQaQuery {
-  filter: { property: string; status: { equals: string } };
+  filter: {
+    and: readonly [
+      { property: string; status: { equals: string } },
+      { timestamp: "last_edited_time"; last_edited_time: { on_or_after: string } },
+      { timestamp: "last_edited_time"; last_edited_time: { on_or_before: string } },
+    ];
+  };
+  sorts: readonly [{ timestamp: "last_edited_time"; direction: "ascending" }];
   start_cursor?: string;
 }
 
@@ -144,45 +143,34 @@ export class NotionApiTaskSource implements NotionTaskSource {
   private readonly dataSourceId: string | undefined;
   private readonly fetch: typeof fetch;
   private readonly pullRequestBranchSource: PullRequestBranchSource;
+  private readonly readClock: () => number;
+  private nextAllowedRequestAt = 0;
 
   constructor(
     token: string,
     fetchImplementation: typeof fetch = fetch,
     pullRequestBranchSource: PullRequestBranchSource = new GhPullRequestBranchSource(),
     dataSourceId?: string,
+    readClock: () => number = Date.now,
   ) {
     this.token = token;
     this.fetch = fetchImplementation;
     this.pullRequestBranchSource = pullRequestBranchSource;
     this.dataSourceId = dataSourceId;
+    this.readClock = readClock;
   }
 
-  async pollInQa(): Promise<readonly NotionPollItem[]> {
+  async pollInQa(editedFrom: string, editedThrough: string): Promise<readonly NotionObservation[]> {
     if (!this.dataSourceId) {
       throw new Error("NOTION_TASKS_DATA_SOURCE_ID is required for polling");
     }
 
-    const pages = await this.queryInQa();
-
-    return Promise.all(
-      pages.map(async (page): Promise<NotionPollItem> => {
-        try {
-          return {
-            pageId: page.id,
-            status: "In QA",
-            editedAt: page.last_edited_time,
-            task: await this.fetchTask(page.url),
-          };
-        } catch {
-          return {
-            pageId: page.id,
-            status: "In QA",
-            editedAt: page.last_edited_time,
-            error: new Error(`Could not read Notion page snapshot ${page.id}`),
-          };
-        }
-      }),
-    );
+    return (await this.queryInQa(editedFrom, editedThrough)).map((page) => ({
+      pageId: page.id,
+      pageUrl: page.url,
+      status: inQaStatus(page),
+      editedAt: page.last_edited_time,
+    }));
   }
 
   async fetchTask(pageUrl: string): Promise<TaskInput> {
@@ -234,10 +222,25 @@ export class NotionApiTaskSource implements NotionTaskSource {
   }
 
   private async queryInQa(
+    editedFrom: string,
+    editedThrough: string,
     cursor: string | null = null,
   ): Promise<readonly v.InferOutput<typeof QUERY_PAGE_SCHEMA>[]> {
     const body: NotionInQaQuery = {
-      filter: { property: "Status", status: { equals: "In QA" } },
+      filter: {
+        and: [
+          { property: "Status", status: { equals: "In QA" } },
+          {
+            timestamp: "last_edited_time",
+            last_edited_time: { on_or_after: editedFrom },
+          },
+          {
+            timestamp: "last_edited_time",
+            last_edited_time: { on_or_before: editedThrough },
+          },
+        ],
+      },
+      sorts: [{ timestamp: "last_edited_time", direction: "ascending" }],
     };
 
     if (cursor) {
@@ -261,7 +264,10 @@ export class NotionApiTaskSource implements NotionTaskSource {
       throw new Error("Notion returned a paginated query response without a cursor");
     }
 
-    return [...response.results, ...(await this.queryInQa(response.next_cursor))];
+    return [
+      ...response.results,
+      ...(await this.queryInQa(editedFrom, editedThrough, response.next_cursor)),
+    ];
   }
 
   private async renderPageMarkdown(pageId: string): Promise<string> {
@@ -399,6 +405,14 @@ export class NotionApiTaskSource implements NotionTaskSource {
   }
 
   private async request(path: string, init: RequestInit = {}): Promise<string> {
+    const now = this.readClock();
+
+    if (now < this.nextAllowedRequestAt) {
+      throw new Error(
+        `Notion requests are rate limited until ${new Date(this.nextAllowedRequestAt).toISOString()}`,
+      );
+    }
+
     const headers = new Headers(init.headers);
     headers.set("authorization", `Bearer ${this.token}`);
     headers.set("notion-version", NOTION_VERSION);
@@ -410,11 +424,43 @@ export class NotionApiTaskSource implements NotionTaskSource {
     });
 
     if (!response.ok) {
+      if (response.status === 429) {
+        this.nextAllowedRequestAt = retryAfterTime(response.headers.get("retry-after"), now);
+      }
+
       throw new Error(`Notion returned ${response.status} for ${path}`);
     }
 
     return response.text();
   }
+}
+
+function inQaStatus(page: v.InferOutput<typeof QUERY_PAGE_SCHEMA>): "In QA" {
+  const status = page.properties.Status;
+
+  if (status?.type !== "status" || status.status?.name !== "In QA") {
+    throw new Error(`Notion query returned page ${page.id} without exact In QA status`);
+  }
+
+  return "In QA";
+}
+
+function retryAfterTime(value: string | null, now: number): number {
+  if (value) {
+    const seconds = Number(value);
+
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return now + seconds * 1_000;
+    }
+
+    const date = Date.parse(value);
+
+    if (Number.isFinite(date) && date > now) {
+      return date;
+    }
+  }
+
+  return now + 30_000;
 }
 
 export function notionPageId(pageUrl: string): string {

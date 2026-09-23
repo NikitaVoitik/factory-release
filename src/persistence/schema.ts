@@ -192,7 +192,7 @@ export const notionPollState = sqliteTable(
   "notion_poll_state",
   {
     singleton: integer().primaryKey(),
-    initializedAt: text("initialized_at").notNull(),
+    watermarkAt: text("watermark_at").notNull(),
   },
   (table) => [check("notion_poll_state_singleton", sql`${table.singleton} = 1`)],
 );

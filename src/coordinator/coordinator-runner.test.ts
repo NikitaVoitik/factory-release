@@ -236,6 +236,9 @@ describe("CoordinatorRunner", () => {
     });
 
     const runner = new CoordinatorRunner(store, dispatcher, notion, undefined, 1_000, {
+      fetchTask: async () => {
+        throw new Error("Unexpected snapshot fetch");
+      },
       pollInQa: () => {
         pollCalls += 1;
 
@@ -244,7 +247,7 @@ describe("CoordinatorRunner", () => {
     });
 
     try {
-      store.initializeNotionPolling([]);
+      store.initializeNotionPolling("2026-05-01T11:00:00.000Z");
       store.createTask("task", {
         source: "notion",
         sourceId: "page",
@@ -299,6 +302,7 @@ describe("CoordinatorRunner", () => {
 
     const qa = new RecordingLauncher();
     const errors: Error[] = [];
+    let snapshotCalls = 0;
 
     const runner = new CoordinatorRunner(
       store,
@@ -312,33 +316,42 @@ describe("CoordinatorRunner", () => {
             pageId: "bad-page",
             status: "In QA" as const,
             editedAt: "2026-05-01T11:00:00.000Z",
-            error: new Error("Could not read Notion page snapshot bad-page"),
+            pageUrl: "https://notion.so/bad-page",
           },
           {
             pageId: "valid-page",
             status: "In QA" as const,
             editedAt: "2026-05-01T11:00:00.000Z",
-            task: {
-              source: "notion" as const,
-              sourceId: "valid-page",
-              title: "Valid",
-              description: "Valid snapshot",
-              complexity: "S" as const,
-              taskTypes: [],
-            },
+            pageUrl: "https://notion.so/valid-page",
           },
         ],
+        fetchTask: async (url: string) => {
+          snapshotCalls += 1;
+
+          if (url.endsWith("bad-page")) {
+            throw new Error("invalid snapshot");
+          }
+
+          return {
+            source: "notion" as const,
+            sourceId: "valid-page",
+            title: "Valid",
+            description: "Valid snapshot",
+            complexity: "S" as const,
+            taskTypes: [],
+          };
+        },
       },
     );
 
     try {
-      store.initializeNotionPolling([]);
+      store.initializeNotionPolling("2026-05-01T10:00:00.000Z");
       await runner.pollNotion();
       await new Promise<void>((resolve) => setImmediate(resolve));
 
       expect(qa.requests).toHaveLength(1);
       expect(errors.map((error) => error.message)).toEqual([
-        "Could not read Notion page snapshot bad-page",
+        "Could not read Notion page snapshot bad-page: Error: invalid snapshot",
       ]);
       expect(store.getNotionTriggerEvents("bad-page")).toMatchObject([
         { outcome: "rejected_snapshot", taskId: null },
@@ -346,13 +359,16 @@ describe("CoordinatorRunner", () => {
       expect(store.getNotionTriggerEvents("valid-page")).toMatchObject([
         { outcome: "accepted", taskId: "task" },
       ]);
+
+      await runner.pollNotion();
+      expect(snapshotCalls).toBe(2);
     } finally {
       database.$client.close();
       rmSync(directory, { recursive: true, force: true });
     }
   });
 
-  it("keeps concurrent first polls in baseline mode across database connections", async () => {
+  it("initializes the first runner without querying and lets the next runner poll from the cursor", async () => {
     const directory = mkdtempSync(join(tmpdir(), "product-factory-concurrent-baseline-"));
     const path = join(directory, "factory.sqlite");
     const firstDatabase = openFactoryDatabase(path);
@@ -372,10 +388,8 @@ describe("CoordinatorRunner", () => {
       secondPoll.resolve([notionTrigger("second-page")]);
       await secondCompletion;
 
-      expect(firstStore.getQueuedEntries()).toEqual([]);
       expect(firstStore.getNotionTriggerEvents()).toMatchObject([
-        { pageId: "first-page", outcome: "baseline", taskId: null },
-        { pageId: "second-page", outcome: "baseline", taskId: null },
+        { pageId: "second-page", outcome: "accepted" },
       ]);
     } finally {
       firstDatabase.$client.close();
@@ -399,6 +413,7 @@ describe("CoordinatorRunner", () => {
     const runner = createPollingRunner(store, () => polls[calls++].promise);
 
     try {
+      store.initializeNotionPolling("2026-05-01T10:00:00.000Z");
       runner.start();
       expect(calls).toBe(1);
       runner.stop();
@@ -406,7 +421,7 @@ describe("CoordinatorRunner", () => {
       polls[0].resolve([notionTrigger("stopped-page")]);
       await new Promise<void>((resolve) => setImmediate(resolve));
 
-      expect(store.isNotionPollingInitialized()).toBe(false);
+      expect(store.getNotionPollWatermark()).toBe("2026-05-01T10:00:00.000Z");
       expect(store.getNotionTriggerEvents()).toEqual([]);
 
       runner.start();
@@ -414,10 +429,9 @@ describe("CoordinatorRunner", () => {
       polls[1].resolve([notionTrigger("restart-page")]);
       await new Promise<void>((resolve) => setImmediate(resolve));
 
-      expect(store.isNotionPollingInitialized()).toBe(true);
-      expect(store.getQueuedEntries()).toEqual([]);
+      expect(store.getNotionPollWatermark()).toBeDefined();
       expect(store.getNotionTriggerEvents()).toMatchObject([
-        { pageId: "restart-page", outcome: "baseline" },
+        { pageId: "restart-page", outcome: "accepted" },
       ]);
     } finally {
       runner.stop();
@@ -426,7 +440,7 @@ describe("CoordinatorRunner", () => {
     }
   });
 
-  it("retries a failed first top-level poll as the baseline", async () => {
+  it("does not advance the watermark after a failed top-level poll", async () => {
     const directory = mkdtempSync(join(tmpdir(), "product-factory-poll-retry-"));
     const database = openFactoryDatabase(join(directory, "factory.sqlite"));
     const store = new TaskStore(database);
@@ -448,14 +462,14 @@ describe("CoordinatorRunner", () => {
     );
 
     try {
+      store.initializeNotionPolling("2026-05-01T10:00:00.000Z");
       await runner.pollNotion();
-      expect(store.isNotionPollingInitialized()).toBe(false);
+      expect(store.getNotionPollWatermark()).toBe("2026-05-01T10:00:00.000Z");
       await runner.pollNotion();
 
-      expect(store.isNotionPollingInitialized()).toBe(true);
-      expect(store.getQueuedEntries()).toEqual([]);
+      expect(store.getNotionPollWatermark()).not.toBe("2026-05-01T10:00:00.000Z");
       expect(store.getNotionTriggerEvents()).toMatchObject([
-        { pageId: "baseline-page", outcome: "baseline" },
+        { pageId: "baseline-page", outcome: "accepted" },
       ]);
       expect(errors.map((error) => error.message)).toEqual(["Error: Notion unavailable"]);
     } finally {
@@ -513,7 +527,21 @@ function createPollingRunner(
     undefined,
     (error) => errors.push(error),
     60_000,
-    { pollInQa },
+    {
+      pollInQa,
+      fetchTask: async (pageUrl: string) => {
+        const pageId = pageUrl.split("/").at(-1) ?? "page";
+
+        return {
+          source: "notion",
+          sourceId: pageId,
+          title: pageId,
+          description: "Snapshot",
+          complexity: "S",
+          taskTypes: [],
+        };
+      },
+    },
     60_000,
   );
 }
@@ -523,14 +551,7 @@ function notionTrigger(pageId: string) {
     pageId,
     status: "In QA" as const,
     editedAt: "2026-05-01T11:00:00.000Z",
-    task: {
-      source: "notion" as const,
-      sourceId: pageId,
-      title: pageId,
-      description: "Snapshot",
-      complexity: "S" as const,
-      taskTypes: [],
-    },
+    pageUrl: `https://notion.so/${pageId}`,
   };
 }
 

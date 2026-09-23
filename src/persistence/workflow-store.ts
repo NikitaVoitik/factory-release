@@ -389,43 +389,51 @@ export class TaskStore {
     );
   }
 
-  isNotionPollingInitialized(): boolean {
+  getNotionPollWatermark(): string | undefined {
+    return this.database
+      .select({ watermarkAt: notionPollState.watermarkAt })
+      .from(notionPollState)
+      .get()?.watermarkAt;
+  }
+
+  hasNotionObservation(pageId: string, status: "In QA", editedAt: string): boolean {
     return (
-      this.database.select({ singleton: notionPollState.singleton }).from(notionPollState).get() !==
-      undefined
+      this.database
+        .select({ id: notionTriggerEvents.id })
+        .from(notionTriggerEvents)
+        .where(
+          and(
+            eq(notionTriggerEvents.pageId, pageId),
+            eq(notionTriggerEvents.status, status),
+            eq(notionTriggerEvents.editedAt, editedAt),
+          ),
+        )
+        .get() !== undefined
     );
   }
 
-  initializeNotionPolling(
-    pages: readonly {
-      readonly pageId: string;
-      readonly editedAt: string;
-      readonly valid: boolean;
-    }[],
-  ): boolean {
+  initializeNotionPolling(watermarkAt: string): boolean {
     return this.database.transaction(
       () => {
-        const initialized = this.isNotionPollingInitialized();
-        const now = this.readClock();
-
-        for (const page of pages) {
-          this.insertNotionObservation(
-            page.pageId,
-            page.editedAt,
-            page.valid ? "baseline" : "rejected_snapshot",
-            now,
-          );
-        }
-
-        if (initialized) {
+        if (this.getNotionPollWatermark()) {
           return false;
         }
 
-        this.database.insert(notionPollState).values({ singleton: 1, initializedAt: now }).run();
+        this.database.insert(notionPollState).values({ singleton: 1, watermarkAt }).run();
 
         return true;
       },
       { behavior: "immediate" },
+    );
+  }
+
+  advanceNotionPollWatermark(expected: string, watermarkAt: string): boolean {
+    return (
+      this.database
+        .update(notionPollState)
+        .set({ watermarkAt })
+        .where(and(eq(notionPollState.singleton, 1), eq(notionPollState.watermarkAt, expected)))
+        .run().changes === 1
     );
   }
 

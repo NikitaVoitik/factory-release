@@ -120,7 +120,9 @@ describe("NotionApiTaskSource", () => {
       "tasks-source",
     );
 
-    await expect(source.pollInQa()).resolves.toMatchObject([
+    await expect(
+      source.pollInQa("2026-05-01T09:00:00.000Z", "2026-05-01T11:00:00.000Z"),
+    ).resolves.toMatchObject([
       {
         pageId: PAGE_ID,
         status: "In QA",
@@ -128,8 +130,8 @@ describe("NotionApiTaskSource", () => {
       },
     ]);
     expect(queryBodies).toEqual([
-      '{"filter":{"property":"Status","status":{"equals":"In QA"}}}',
-      '{"filter":{"property":"Status","status":{"equals":"In QA"}},"start_cursor":"page 2"}',
+      '{"filter":{"and":[{"property":"Status","status":{"equals":"In QA"}},{"timestamp":"last_edited_time","last_edited_time":{"on_or_after":"2026-05-01T09:00:00.000Z"}},{"timestamp":"last_edited_time","last_edited_time":{"on_or_before":"2026-05-01T11:00:00.000Z"}}]},"sorts":[{"timestamp":"last_edited_time","direction":"ascending"}]}',
+      '{"filter":{"and":[{"property":"Status","status":{"equals":"In QA"}},{"timestamp":"last_edited_time","last_edited_time":{"on_or_after":"2026-05-01T09:00:00.000Z"}},{"timestamp":"last_edited_time","last_edited_time":{"on_or_before":"2026-05-01T11:00:00.000Z"}}]},"sorts":[{"timestamp":"last_edited_time","direction":"ascending"}],"start_cursor":"page 2"}',
     ]);
   });
 
@@ -154,6 +156,79 @@ describe("NotionApiTaskSource", () => {
         },
       },
     });
+  });
+
+  it("suppresses requests until Notion Retry-After expires without retrying", async () => {
+    let now = Date.parse("2026-05-01T10:00:00.000Z");
+    let requests = 0;
+
+    const source = new NotionApiTaskSource(
+      "secret-token",
+      async () => {
+        requests += 1;
+
+        return new Response(null, {
+          status: 429,
+          headers: { "retry-after": "15" },
+        });
+      },
+      new RecordingPullRequestBranchSource("unused"),
+      "tasks-source",
+      () => now,
+    );
+
+    await expect(
+      source.pollInQa("2026-05-01T09:00:00.000Z", "2026-05-01T10:00:00.000Z"),
+    ).rejects.toThrow("Notion returned 429");
+    await expect(
+      source.pollInQa("2026-05-01T09:00:00.000Z", "2026-05-01T10:00:01.000Z"),
+    ).rejects.toThrow("rate limited until 2026-05-01T10:00:15.000Z");
+    expect(requests).toBe(1);
+
+    now += 15_000;
+    await expect(
+      source.pollInQa("2026-05-01T09:00:00.000Z", "2026-05-01T10:00:15.000Z"),
+    ).rejects.toThrow("Notion returned 429");
+    expect(requests).toBe(2);
+  });
+
+  it("honors an HTTP-date Retry-After and falls back conservatively when it is absent", async () => {
+    const now = Date.parse("2026-05-01T10:00:00.000Z");
+    const retryAt = "Fri, 01 May 2026 10:00:20 GMT";
+
+    const dated = new NotionApiTaskSource(
+      "secret-token",
+      async () =>
+        new Response(null, {
+          status: 429,
+          headers: { "retry-after": retryAt },
+        }),
+      new RecordingPullRequestBranchSource("unused"),
+      "tasks-source",
+      () => now,
+    );
+
+    const fallback = new NotionApiTaskSource(
+      "secret-token",
+      async () => new Response(null, { status: 429 }),
+      new RecordingPullRequestBranchSource("unused"),
+      "tasks-source",
+      () => now,
+    );
+
+    await expect(
+      dated.pollInQa("2026-05-01T09:00:00.000Z", "2026-05-01T10:00:00.000Z"),
+    ).rejects.toThrow("Notion returned 429");
+    await expect(
+      dated.pollInQa("2026-05-01T09:00:00.000Z", "2026-05-01T10:00:01.000Z"),
+    ).rejects.toThrow("rate limited until 2026-05-01T10:00:20.000Z");
+
+    await expect(
+      fallback.pollInQa("2026-05-01T09:00:00.000Z", "2026-05-01T10:00:00.000Z"),
+    ).rejects.toThrow("Notion returned 429");
+    await expect(
+      fallback.pollInQa("2026-05-01T09:00:00.000Z", "2026-05-01T10:00:01.000Z"),
+    ).rejects.toThrow("rate limited until 2026-05-01T10:00:30.000Z");
   });
 
   it("continues from the latest linked pull request branch without inspecting its state", async () => {
@@ -481,12 +556,16 @@ function taskPage(pullRequests: readonly { readonly id: string }[]) {
 }
 
 function queryPage(id: string, editedAt: string) {
-  return {
+  const page = {
     ...taskPage([]),
     id,
     last_edited_time: editedAt,
     url: PAGE_URL,
   };
+
+  page.properties.Status = { type: "status", status: { name: "In QA" } };
+
+  return page;
 }
 
 function pullRequestPage(id: string, createdAt: string, url: string) {
