@@ -210,6 +210,8 @@ describe("CodexQaAgent", () => {
     expect(prompt).toContain("Browser video is recorded automatically");
     expect(prompt).toContain("call browser_take_screenshot without a filename");
     expect(prompt).toContain("factory organizes MCP output");
+    expect(prompt).toContain("clean up data you create through the same allowed interface");
+    expect(prompt).not.toContain("the factory handles that");
     expect(prompt).not.toContain("Run the relevant existing tests");
     expect(prompt).toContain("FACTORY_QA_ARTIFACT_DIR");
     expect(prompt).toContain("internal/qa-checks.jsonl");

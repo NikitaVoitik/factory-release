@@ -324,7 +324,7 @@ export function createQaPrompt(
     "Factory-specific boundaries:",
     "- Never modify infrastructure code or configuration.",
     "- Do not update Notion, merge, commit, push, or open pull requests.",
-    "- Do not delete or clean up boards, profiles, or other test data — the factory handles that.",
+    "- Avoid creating persistent test data unless required; clean up data you create through the same allowed interface, and never modify or delete pre-existing user data.",
     "- Do not manually save or export evidence files. Use the configured MCP capture tools and let the factory package their output.",
     "",
     "Your final response must be exactly one JSON object with no Markdown or extra text:",
