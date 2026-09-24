@@ -196,9 +196,11 @@ describe("CodexQaAgent", () => {
     expect(prompt).toContain(
       "Authenticate and create or modify test data through visible UI controls",
     );
-    expect(prompt).toContain(
-      "use PRODUCT_STAGING_QA_EMAIL and PRODUCT_STAGING_QA_PASSWORD from the process environment",
-    );
+    expect(prompt).toContain("Default to the existing test@test.com QA account");
+    expect(prompt).toContain("use the configured AgentMail MCP to create unique inboxes");
+    expect(prompt).toContain("Create as many isolated QA accounts as the check requires");
+    expect(prompt).toContain("test card 4242 4242 4242 4242");
+    expect(prompt).toContain("Never enter test card data into a production or live-mode checkout");
     expect(prompt).toContain("complete a fresh UI sign-in");
     expect(prompt).toContain("Use the configured Playwright MCP tools for all browser interaction");
     expect(prompt).toContain("Exercise the backend directly through API requests");
@@ -250,6 +252,7 @@ describe("CodexQaAgent", () => {
 
     expect(prompt).toContain("do not use the staging QA account");
     expect(prompt).toContain("Create a unique local test account through the visible UI");
+    expect(prompt).toContain("with an AgentMail inbox");
     expect(prompt).not.toContain("use PRODUCT_STAGING_QA_EMAIL and PRODUCT_STAGING_QA_PASSWORD");
   });
 });

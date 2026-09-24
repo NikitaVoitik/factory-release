@@ -259,6 +259,11 @@ export function createQaPrompt(
         : "Missing"
     }`,
     "",
+    "Account and subscription setup:",
+    "- Default to the existing test@test.com QA account using PRODUCT_STAGING_QA_EMAIL and PRODUCT_STAGING_QA_PASSWORD when a shared staging account is appropriate. Never print, commit, or save the credentials in artifacts.",
+    "- When a check needs an isolated account or must exercise signup, login verification, password reset, or another email-based auth flow, use the configured AgentMail MCP to create unique inboxes and read the resulting messages. Create as many isolated QA accounts as the check requires.",
+    "- For subscription checks on local or staging Stripe test mode, use test card 4242 4242 4242 4242 with any future expiration date and any three-digit CVC. Never enter test card data into a production or live-mode checkout.",
+    "",
     "Testing interface:",
     "- Redirect stdout and stderr from every background service into the runtime log directory.",
     "- Keep required local services running while performing their checks.",
@@ -288,10 +293,10 @@ export function createQaPrompt(
           "- Authenticate and create or modify test data through visible UI controls. You may observe browser network requests for diagnostics, but must not issue them yourself.",
           ...(input.runtimeSelection.backend === "staging"
             ? [
-                "- For authenticated browser flows, use PRODUCT_STAGING_QA_EMAIL and PRODUCT_STAGING_QA_PASSWORD from the process environment. Never print, commit, or save their values in artifacts.",
+                "- For authenticated browser flows that do not require account isolation, use the supplied default staging QA account.",
               ]
             : [
-                "- For the isolated local backend, do not use the staging QA account. Create a unique local test account through the visible UI, or use a repository-documented local seed account, and clean up the data you create.",
+                "- For the isolated local backend, do not use the staging QA account. Create a unique local test account through the visible UI with an AgentMail inbox, or use a repository-documented local seed account, and clean up the data you create.",
               ]),
           "- Before task-specific authenticated checks, complete a fresh UI sign-in and confirm the application bootstrap requests finish; do not rely on an existing browser session that has not loaded its user data.",
           "- Use the configured Playwright MCP tools for all browser interaction and evidence. Do not write or run ad hoc browser automation scripts.",
