@@ -4,6 +4,8 @@ import type { TaskStore } from "../persistence/task-store.ts";
 
 type ReportError = (error: Error) => void;
 
+const NOTION_POLL_OVERLAP_MS = 60_000;
+
 export class CoordinatorRunner {
   private readonly store: TaskStore;
   private readonly dispatcher: LocalDispatcher;
@@ -153,7 +155,10 @@ export class CoordinatorRunner {
     }
 
     try {
-      const triggers = await this.notionTriggerSource?.pollTriggers(watermark, pollStartedAt);
+      const triggers = await this.notionTriggerSource?.pollTriggers(
+        notionPollStart(watermark),
+        pollStartedAt,
+      );
 
       if (!this.isCurrent(generation)) {
         return;
@@ -246,4 +251,8 @@ export class CoordinatorRunner {
       this.reportError(new Error(String(error)));
     }
   }
+}
+
+function notionPollStart(watermark: string): string {
+  return new Date(Date.parse(watermark) - NOTION_POLL_OVERLAP_MS).toISOString();
 }

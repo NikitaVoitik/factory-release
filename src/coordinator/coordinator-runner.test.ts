@@ -230,6 +230,7 @@ describe("CoordinatorRunner", () => {
 
     let resolvePoll: ((value: readonly []) => void) | undefined;
     let pollCalls = 0;
+    let pollStart: string | undefined;
 
     const poll = new Promise<readonly []>((resolve) => {
       resolvePoll = resolve;
@@ -239,8 +240,9 @@ describe("CoordinatorRunner", () => {
       fetchTask: async () => {
         throw new Error("Unexpected snapshot fetch");
       },
-      pollTriggers: () => {
+      pollTriggers: (editedFrom) => {
         pollCalls += 1;
+        pollStart = editedFrom;
 
         return poll;
       },
@@ -279,6 +281,7 @@ describe("CoordinatorRunner", () => {
       await runner.runOnce();
 
       expect(pollCalls).toBe(1);
+      expect(pollStart).toBe("2026-05-01T10:59:00.000Z");
       expect(qa.requests).toHaveLength(1);
       expect(notion.updates).toEqual([{ pageId: "page", status: "Prepped" }]);
 
