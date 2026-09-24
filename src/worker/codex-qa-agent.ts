@@ -286,7 +286,13 @@ export function createQaPrompt(
           "- Browser QA is UI-only: do not issue backend API requests for setup, authentication, actions, or assertions.",
           "- Do not use Playwright APIRequestContext, request.newContext, fetch, axios, curl, or direct API URLs as a substitute for UI interaction.",
           "- Authenticate and create or modify test data through visible UI controls. You may observe browser network requests for diagnostics, but must not issue them yourself.",
-          "- For authenticated browser flows, use PRODUCT_STAGING_QA_EMAIL and PRODUCT_STAGING_QA_PASSWORD from the process environment. Never print, commit, or save their values in artifacts.",
+          ...(input.runtimeSelection.backend === "staging"
+            ? [
+                "- For authenticated browser flows, use PRODUCT_STAGING_QA_EMAIL and PRODUCT_STAGING_QA_PASSWORD from the process environment. Never print, commit, or save their values in artifacts.",
+              ]
+            : [
+                "- For the isolated local backend, do not use the staging QA account. Create a unique local test account through the visible UI, or use a repository-documented local seed account, and clean up the data you create.",
+              ]),
           "- Before task-specific authenticated checks, complete a fresh UI sign-in and confirm the application bootstrap requests finish; do not rely on an existing browser session that has not loaded its user data.",
           "- Use the configured Playwright MCP tools for all browser interaction and evidence. Do not write or run ad hoc browser automation scripts.",
           "- In full QA mode, keep direct API checks separate from browser checks; never use them to set up or prove browser behavior.",

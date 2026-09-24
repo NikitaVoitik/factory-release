@@ -238,6 +238,20 @@ describe("CodexQaAgent", () => {
       '{"outcome":"passed","summary":"Concise result summary.","blockingReason":null}',
     );
   });
+
+  it("uses isolated local credentials with a local backend", () => {
+    const prompt = createQaPrompt(
+      {
+        ...qaInput(),
+        runtimeSelection: { client: "local", backend: "local" },
+      },
+      resolvedRuntime(),
+    );
+
+    expect(prompt).toContain("do not use the staging QA account");
+    expect(prompt).toContain("Create a unique local test account through the visible UI");
+    expect(prompt).not.toContain("use PRODUCT_STAGING_QA_EMAIL and PRODUCT_STAGING_QA_PASSWORD");
+  });
 });
 
 const PASSED_JOURNAL = [
