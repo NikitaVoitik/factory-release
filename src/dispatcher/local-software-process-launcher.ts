@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import type { Writable } from "node:stream";
 import * as v from "valibot";
+import { QA_REPORT_SCHEMA } from "../worker/qa-report.ts";
 import type { LaunchRequest, WorkerHandle, WorkerLauncher } from "./local-dispatcher.ts";
 import { sanitizeWorkerEnvironment } from "./worker-environment.ts";
 
@@ -75,6 +76,7 @@ export const WORKER_LAUNCH_REQUEST_SCHEMA = v.object({
     createdAt: v.string(),
     updatedAt: v.string(),
   }),
+  qaReport: v.optional(v.nullable(QA_REPORT_SCHEMA)),
 });
 
 export const SOFTWARE_WORKER_PROCESS_INPUT_SCHEMA = v.object({

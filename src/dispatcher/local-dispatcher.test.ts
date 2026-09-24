@@ -6,6 +6,7 @@ import { openFactoryDatabase, type FactoryDatabase } from "../persistence/databa
 import { TaskStore } from "../persistence/task-store.ts";
 import type { TaskInput } from "../tasks/task-input.ts";
 import type { Complexity } from "../task.ts";
+import type { QaReport } from "../worker/qa-report.ts";
 import {
   LocalDispatcher,
   type LaunchRequest,
@@ -121,6 +122,66 @@ describe("LocalDispatcher", () => {
           {
             attemptId: "qa-attempt-1",
             claim: { id: "qa-queue-1", workType: "qa" },
+          },
+        ]);
+      },
+    );
+  });
+
+  it("passes the latest QA report to automatic software repair", async () => {
+    await withFixture(
+      [
+        "software-queue-1",
+        "software-claim-1",
+        "qa-queue-1",
+        "qa-claim-1",
+        "repair-queue-1",
+        "repair-claim-1",
+      ],
+      async ({ qaLauncher, softwareLauncher, store }) => {
+        store.createTask("task-1", taskInput("S"));
+        const softwareClaim = expectClaim(store.claimNext());
+
+        expectStarted(
+          store.startClaim(
+            softwareClaim.id,
+            softwareClaim.claimId,
+            "software-attempt-1",
+            softwareClaim.taskVersion,
+          ),
+        );
+        expectStarted(
+          store.handleEvent("task-1", 3, {
+            type: "software.prepped",
+            attemptId: "software-attempt-1",
+          }),
+        );
+
+        const qaClaim = expectClaim(store.claimNext());
+
+        expectStarted(
+          store.startClaim(qaClaim.id, qaClaim.claimId, "qa-attempt-1", qaClaim.taskVersion),
+        );
+        expect(store.finishQaAttempt("task-1", "qa-attempt-1", failedQaReport()).accepted).toBe(
+          true,
+        );
+
+        const dispatcher = new LocalDispatcher(
+          store,
+          softwareLauncher,
+          qaLauncher,
+          createIdSequence(["software-attempt-2"]),
+        );
+
+        await dispatcher.dispatchNext();
+
+        expect(softwareLauncher.requests).toMatchObject([
+          {
+            attemptId: "software-attempt-2",
+            qaReport: {
+              outcome: "failed",
+              summary: "Add to Board failed.",
+            },
           },
         ]);
       },
@@ -341,6 +402,28 @@ function taskInput(complexity: Complexity): TaskInput {
     description: "Test task description",
     complexity,
     taskTypes: [],
+  };
+}
+
+function failedQaReport(): QaReport {
+  return {
+    outcome: "failed",
+    summary: "Add to Board failed.",
+    blockingReason: null,
+    checks: [
+      {
+        checkId: "add-to-board",
+        name: "Add preview to board",
+        status: "failed",
+        expected: "The selected file is added.",
+        observed: "The request returned SOURCE_GROUP_NOT_FOUND.",
+        evidence: [],
+        startedAt: NOW,
+        completedAt: NOW,
+      },
+    ],
+    repositories: [],
+    evidencePackage: { status: "unavailable", warnings: [] },
   };
 }
 

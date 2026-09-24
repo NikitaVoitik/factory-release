@@ -83,6 +83,7 @@ export function createSoftwarePrompt(input: SoftwareWorkerProcessInput): string 
   const { task } = input.request;
   const summary = task.summary ?? "Not provided";
   const taskTypes = task.taskTypes.length > 0 ? task.taskTypes.join(", ") : "Not specified";
+  const qaReport = input.request.qaReport;
 
   return [
     "You are the software implementation worker for the factory.",
@@ -111,6 +112,22 @@ export function createSoftwarePrompt(input: SoftwareWorkerProcessInput): string 
     "<task-description>",
     task.description,
     "</task-description>",
+    ...(qaReport
+      ? [
+          "",
+          "Latest independent QA report:",
+          "<qa-report>",
+          `Outcome: ${qaReport.outcome}`,
+          `Summary: ${qaReport.summary}`,
+          `Blocking reason: ${qaReport.blockingReason ?? "None"}`,
+          "Checks:",
+          ...qaReport.checks.map(
+            (check) =>
+              `- [${check.status}] ${check.name}\n  Expected: ${check.expected}\n  Observed: ${check.observed}`,
+          ),
+          "</qa-report>",
+        ]
+      : []),
     "",
     "Factory-specific boundaries:",
     "- Do not modify infrastructure.",

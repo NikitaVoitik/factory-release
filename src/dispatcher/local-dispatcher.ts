@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { type QueueClaim, type TaskStore } from "../persistence/task-store.ts";
 import type { Task } from "../task.ts";
+import type { QaReport } from "../worker/qa-report.ts";
 
 export interface LaunchRequest {
   readonly claim: QueueClaim;
   readonly attemptId: string;
   readonly task: Task;
+  readonly qaReport?: QaReport | null;
 }
 
 export interface WorkerHandle {
@@ -72,7 +74,15 @@ export class LocalDispatcher {
     let worker: WorkerHandle;
 
     try {
-      worker = await launcher.launch({ claim, attemptId, task });
+      worker = await launcher.launch({
+        claim,
+        attemptId,
+        task,
+        qaReport:
+          claim.workType === "software"
+            ? (this.store.getLatestQaReport(task.id)?.report ?? null)
+            : null,
+      });
     } catch (error) {
       const released = this.store.releaseClaim(claim.id, claim.claimId);
 
