@@ -35,7 +35,11 @@ describe("ProductSoftwareWorkspace", () => {
 
     expect(Object.keys(prepared.repositories)).toEqual(SOFTWARE_REPOSITORIES);
     expect(repositories.client.prepareRequests).toEqual([
-      { taskId: "task-1", pullRequestBranch: "latest-client" },
+      {
+        taskId: "task-1",
+        pullRequestBranch: "latest-client",
+        pullRequestUrl: "https://github.com/example-org/client/pull/42",
+      },
     ]);
     expect(repositories.client.baseRequests).toEqual([]);
     expect(repositories.server.baseRequests).toEqual(["task-1"]);
@@ -70,7 +74,11 @@ describe("ProductSoftwareWorkspace", () => {
     );
 
     expect(repositories.client.prepareRequests).toEqual([
-      { taskId: "task-1", pullRequestBranch: "factory/task-1" },
+      {
+        taskId: "task-1",
+        pullRequestBranch: "factory/task-1",
+        pullRequestUrl: "https://github.com/example-org/client/pull/40",
+      },
     ]);
   });
 
@@ -145,12 +153,17 @@ class RecordingRepository implements SourceRepository {
   readonly prepareRequests: {
     readonly taskId: string;
     readonly pullRequestBranch: string | null;
+    readonly pullRequestUrl?: string;
   }[] = [];
 
   constructor(private readonly path: string) {}
 
-  async prepare(taskId: string, pullRequestBranch: string | null): Promise<PreparedRepository> {
-    this.prepareRequests.push({ taskId, pullRequestBranch });
+  async prepare(
+    taskId: string,
+    pullRequestBranch: string | null,
+    pullRequestUrl?: string,
+  ): Promise<PreparedRepository> {
+    this.prepareRequests.push({ taskId, pullRequestBranch, pullRequestUrl });
 
     return { branch: pullRequestBranch ?? "factory/task-1", path: this.path };
   }

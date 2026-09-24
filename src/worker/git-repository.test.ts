@@ -150,6 +150,50 @@ describe("DedicatedGitRepository", () => {
     }
   });
 
+  it("fetches the pull request head when its remote branch was deleted", async () => {
+    const directory = factoryRepository();
+    const commandRunner = new RecordingCommandRunner([5]);
+    const repository = new DedicatedGitRepository(directory, "origin/main", commandRunner);
+
+    try {
+      await expect(
+        repository.prepare("task-1", "feat/deleted", "https://github.com/example-org/client/pull/654"),
+      ).resolves.toEqual({
+        branch: "feat/deleted",
+        path: directory,
+      });
+      expect(commandRunner.calls).toEqual(
+        expect.arrayContaining([
+          [
+            "git",
+            [
+              "-C",
+              directory,
+              "fetch",
+              "origin",
+              "refs/pull/654/head:refs/remotes/origin/pull/654/head",
+            ],
+            "",
+          ],
+          [
+            "git",
+            [
+              "-C",
+              directory,
+              "checkout",
+              "-B",
+              "feat/deleted",
+              "refs/remotes/origin/pull/654/head",
+            ],
+            "",
+          ],
+        ]),
+      );
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("refuses to modify an unmarked repository", async () => {
     const directory = mkdtempSync(join(tmpdir(), "product-unmarked-repository-"));
     mkdirSync(join(directory, ".git"));

@@ -10,7 +10,11 @@ export interface PreparedRepository {
 }
 
 export interface SoftwareRepository {
-  prepare(taskId: string, pullRequestBranch: string | null): Promise<PreparedRepository>;
+  prepare(
+    taskId: string,
+    pullRequestBranch: string | null,
+    pullRequestUrl?: string,
+  ): Promise<PreparedRepository>;
 }
 
 export interface SourceRepository extends SoftwareRepository {
@@ -36,12 +40,16 @@ export class DedicatedGitRepository implements SourceRepository {
     this.commandRunner = commandRunner;
   }
 
-  async prepare(taskId: string, pullRequestBranch: string | null): Promise<PreparedRepository> {
-    return this.prepareBranch(taskId, pullRequestBranch, true);
+  async prepare(
+    taskId: string,
+    pullRequestBranch: string | null,
+    pullRequestUrl?: string,
+  ): Promise<PreparedRepository> {
+    return this.prepareBranch(taskId, pullRequestBranch, pullRequestUrl, true);
   }
 
   async prepareBase(taskId: string): Promise<PreparedRepository> {
-    return this.prepareBranch(taskId, null, false);
+    return this.prepareBranch(taskId, null, undefined, false);
   }
 
   async prepareCleanMain(): Promise<PreparedRepository> {
@@ -58,6 +66,7 @@ export class DedicatedGitRepository implements SourceRepository {
   private async prepareBranch(
     taskId: string,
     pullRequestBranch: string | null,
+    pullRequestUrl: string | undefined,
     continueFactoryBranch: boolean,
   ): Promise<PreparedRepository> {
     await requireFactoryMarker(this.path);
@@ -86,18 +95,31 @@ export class DedicatedGitRepository implements SourceRepository {
         "",
       ));
 
-    if (pullRequestBranch && !branchExists) {
+    let checkoutRef = branchExists ? `origin/${branch}` : this.baseRef;
+
+    if (pullRequestBranch && !branchExists && pullRequestUrl) {
+      const pullRequestNumber = githubPullRequestNumber(pullRequestUrl);
+
+      if (!pullRequestNumber) {
+        throw new Error(`Connected pull request URL is invalid: ${pullRequestUrl}`);
+      }
+
+      const pullRequestRef = `refs/pull/${pullRequestNumber}/head`;
+      const localPullRequestRef = `refs/remotes/origin/pull/${pullRequestNumber}/head`;
+
+      await this.runGit([
+        "-C",
+        this.path,
+        "fetch",
+        "origin",
+        `${pullRequestRef}:${localPullRequestRef}`,
+      ]);
+      checkoutRef = localPullRequestRef;
+    } else if (pullRequestBranch && !branchExists) {
       throw new Error(`Connected pull request branch was not found on origin: ${branch}`);
     }
 
-    await this.runGit([
-      "-C",
-      this.path,
-      "checkout",
-      "-B",
-      branch,
-      branchExists ? `origin/${branch}` : this.baseRef,
-    ]);
+    await this.runGit(["-C", this.path, "checkout", "-B", branch, checkoutRef]);
 
     return { branch, path: this.path };
   }
@@ -142,10 +164,14 @@ export class ProvisionedGitRepository implements SourceRepository {
     this.commandRunner = commandRunner;
   }
 
-  async prepare(taskId: string, pullRequestBranch: string | null): Promise<PreparedRepository> {
+  async prepare(
+    taskId: string,
+    pullRequestBranch: string | null,
+    pullRequestUrl?: string,
+  ): Promise<PreparedRepository> {
     await this.provision();
 
-    return this.repository.prepare(taskId, pullRequestBranch);
+    return this.repository.prepare(taskId, pullRequestBranch, pullRequestUrl);
   }
 
   async prepareBase(taskId: string): Promise<PreparedRepository> {
@@ -190,6 +216,10 @@ export function taskBranch(taskId: string): string {
   }
 
   return `factory/${normalized}`;
+}
+
+function githubPullRequestNumber(url: string): string | null {
+  return /^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/([1-9]\d*)\/?$/u.exec(url)?.[1] ?? null;
 }
 
 export function githubHttpsRemote(remoteUrl: string): string {
