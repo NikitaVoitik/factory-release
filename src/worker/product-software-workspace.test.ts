@@ -9,7 +9,7 @@ import type { OutputCommandRunner } from "./command-runner.ts";
 import type { PreparedRepository, SourceRepository } from "./git-repository.ts";
 
 describe("ProductSoftwareWorkspace", () => {
-  it("prepares every approved repository from its base and records every HEAD", async () => {
+  it("prepares repositories from the latest connected PR branch or their base", async () => {
     const repositories = recordingRepositories();
 
     const runner = new GitStateRunner(
@@ -18,15 +18,60 @@ describe("ProductSoftwareWorkspace", () => {
 
     const workspace = new ProductSoftwareWorkspace(".", repositories, runner);
 
-    const prepared = await workspace.prepare(input());
+    const prepared = await workspace.prepare(
+      input([
+        {
+          repository: "client",
+          branch: "older-client",
+          url: "https://github.com/example-org/client/pull/41",
+        },
+        {
+          repository: "client",
+          branch: "latest-client",
+          url: "https://github.com/example-org/client/pull/42",
+        },
+      ]),
+    );
 
     expect(Object.keys(prepared.repositories)).toEqual(SOFTWARE_REPOSITORIES);
-    expect(SOFTWARE_REPOSITORIES.map((name) => repositories[name].baseRequests)).toEqual(
-      SOFTWARE_REPOSITORIES.map(() => ["task-1"]),
-    );
+    expect(repositories.client.prepareRequests).toEqual([
+      { taskId: "task-1", pullRequestBranch: "latest-client" },
+    ]);
+    expect(repositories.client.baseRequests).toEqual([]);
+    expect(repositories.server.baseRequests).toEqual(["task-1"]);
     expect(SOFTWARE_REPOSITORIES.map((name) => prepared.repositories[name].head)).toEqual(
       SOFTWARE_REPOSITORIES.map(() => "base"),
     );
+  });
+
+  it("continues a factory-published branch before newer reference PRs", async () => {
+    const repositories = recordingRepositories();
+
+    const runner = new GitStateRunner(
+      Object.fromEntries(SOFTWARE_REPOSITORIES.map((name) => [`/workspace/${name}`, ["base", ""]])),
+    );
+
+    const workspace = new ProductSoftwareWorkspace(".", repositories, runner);
+
+    await workspace.prepare(
+      input([
+        {
+          repository: "client",
+          branch: "factory/task-1",
+          url: "https://github.com/example-org/client/pull/40",
+          published: true,
+        },
+        {
+          repository: "client",
+          branch: "newer-reference",
+          url: "https://github.com/example-org/client/pull/42",
+        },
+      ]),
+    );
+
+    expect(repositories.client.prepareRequests).toEqual([
+      { taskId: "task-1", pullRequestBranch: "factory/task-1" },
+    ]);
   });
 
   it("detects HEAD, index, tracked, and untracked changes while ignoring clean repositories", async () => {
@@ -97,11 +142,17 @@ function baseline(name: string): SoftwareRepositoryBaseline {
 
 class RecordingRepository implements SourceRepository {
   readonly baseRequests: string[] = [];
+  readonly prepareRequests: {
+    readonly taskId: string;
+    readonly pullRequestBranch: string | null;
+  }[] = [];
 
   constructor(private readonly path: string) {}
 
-  async prepare(): Promise<PreparedRepository> {
-    throw new Error("Pull request branches are not software workspace inputs");
+  async prepare(taskId: string, pullRequestBranch: string | null): Promise<PreparedRepository> {
+    this.prepareRequests.push({ taskId, pullRequestBranch });
+
+    return { branch: pullRequestBranch ?? "factory/task-1", path: this.path };
   }
 
   async prepareBase(taskId: string): Promise<PreparedRepository> {
@@ -131,7 +182,9 @@ class GitStateRunner implements OutputCommandRunner {
   }
 }
 
-function input(): SoftwareWorkerProcessInput {
+function input(
+  pullRequests: SoftwareWorkerProcessInput["request"]["task"]["pullRequests"] = [],
+): SoftwareWorkerProcessInput {
   return {
     request: {
       attemptId: "attempt-1",
@@ -155,7 +208,7 @@ function input(): SoftwareWorkerProcessInput {
         description: "Change all necessary products.",
         complexity: "S",
         taskTypes: [],
-        pullRequests: [],
+        pullRequests,
         state: "implementing",
         version: 2,
         queueEntry: null,

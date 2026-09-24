@@ -46,7 +46,12 @@ export class ProductSoftwareWorkspace implements SoftwareWorkspace {
 
     const entries = await Promise.all(
       SOFTWARE_REPOSITORIES.map(async (name) => {
-        const repository = await this.repositories[name].prepareBase(input.request.task.id);
+        const pullRequestBranch = startingBranch(name, input.request.task.pullRequests);
+
+        const repository = pullRequestBranch
+          ? await this.repositories[name].prepare(input.request.task.id, pullRequestBranch)
+          : await this.repositories[name].prepareBase(input.request.task.id);
+
         const head = await this.readGit(repository.path, ["rev-parse", "HEAD"]);
 
         return [name, { head, repository }] as const;
@@ -97,6 +102,16 @@ export class ProductSoftwareWorkspace implements SoftwareWorkspace {
 
     return output;
   }
+}
+
+function startingBranch(
+  repository: SoftwareRepositoryName,
+  pullRequests: SoftwareWorkerProcessInput["request"]["task"]["pullRequests"],
+): string | null {
+  const matching = pullRequests.filter((pullRequest) => pullRequest.repository === repository);
+  const published = matching.findLast((pullRequest) => pullRequest.published);
+
+  return published?.branch ?? matching.at(-1)?.branch ?? null;
 }
 
 export function createProductSoftwareWorkspace(

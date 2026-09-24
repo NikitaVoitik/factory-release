@@ -775,7 +775,7 @@ export class TaskStore {
       })
       .from(pullRequests)
       .where(eq(pullRequests.taskId, taskId))
-      .orderBy(asc(pullRequests.repository), desc(pullRequests.kind))
+      .orderBy(asc(pullRequests.repository), desc(pullRequests.kind), asc(pullRequests.id))
       .all();
 
     return {

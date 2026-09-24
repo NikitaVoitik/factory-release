@@ -44,6 +44,7 @@ export const WORKER_LAUNCH_REQUEST_SCHEMA = v.object({
         ]),
         branch: v.string(),
         url: v.string(),
+        published: v.optional(v.boolean()),
       }),
     ),
     state: v.picklist([

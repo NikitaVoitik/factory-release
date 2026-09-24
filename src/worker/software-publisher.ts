@@ -71,6 +71,10 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
     const repositoryName = await this.repositoryName(repository.path);
     const branch = taskBranch(task.id);
 
+    if (repository.branch !== branch) {
+      await this.runGit(repository.path, ["checkout", "-B", branch]);
+    }
+
     await this.runGit(repository.path, ["add", "--all"]);
     const staged = await this.readGit(repository.path, ["diff", "--cached", "--name-only"]);
 

@@ -67,6 +67,26 @@ describe("GitHubSoftwarePublisher", () => {
     expect(runner.commands.some((command) => command.includes("gh pr create"))).toBe(false);
   });
 
+  it("publishes work based on a connected PR through the factory task branch", async () => {
+    const runner = new RecordingRunner({
+      remoteBranch: "",
+      pullRequest: null,
+      createdPullRequest: "https://github.com/example-org/client/pull/7",
+    });
+
+    await new GitHubSoftwarePublisher(runner).publish(
+      [changedRepository("client", "refactor/dialog")],
+      task(),
+    );
+
+    expect(runner.commands).toEqual(
+      expect.arrayContaining([
+        "git -C /repos/client checkout -B factory/task-1",
+        "git -C /repos/client push --set-upstream origin factory/task-1",
+      ]),
+    );
+  });
+
   it("publishes sequentially and reports completed progress before a later failure", async () => {
     const progress: string[] = [];
 
@@ -222,11 +242,14 @@ function repositoryName(args: readonly string[]): string {
   return args[1]?.split("/").at(-1) ?? "client";
 }
 
-function changedRepository(name: ChangedSoftwareRepository["name"]): ChangedSoftwareRepository {
+function changedRepository(
+  name: ChangedSoftwareRepository["name"],
+  branch = "factory/task-1",
+): ChangedSoftwareRepository {
   return {
     name,
     head: "main-head",
-    repository: { path: `/repos/${name}`, branch: "factory/task-1" },
+    repository: { path: `/repos/${name}`, branch },
   };
 }
 
