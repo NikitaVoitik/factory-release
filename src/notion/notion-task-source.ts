@@ -111,24 +111,27 @@ export interface NotionTaskSource {
 
 export interface NotionObservation {
   readonly pageId: string;
-  readonly status: NotionQaTriggerStatus;
+  readonly status: NotionTriggerStatus;
   readonly editedAt: string;
   readonly pageUrl: string;
 }
 
 export interface NotionTriggerSource extends NotionTaskSource {
-  pollQaTriggers(editedFrom: string, editedThrough: string): Promise<readonly NotionObservation[]>;
+  pollTriggers(editedFrom: string, editedThrough: string): Promise<readonly NotionObservation[]>;
 }
 
 export type NotionQaTriggerStatus = "Prepped" | "In QA";
 
-interface NotionQaTriggerQuery {
+export type NotionTriggerStatus = NotionQaTriggerStatus | "QA Failed";
+
+interface NotionTriggerQuery {
   filter: {
     and: readonly [
       {
         or: readonly [
           { property: string; status: { equals: "Prepped" } },
           { property: string; status: { equals: "In QA" } },
+          { property: string; status: { equals: "QA Failed" } },
         ];
       },
       { timestamp: "last_edited_time"; last_edited_time: { on_or_after: string } },
@@ -167,7 +170,7 @@ export class NotionApiTaskSource implements NotionTaskSource {
     this.readClock = readClock;
   }
 
-  async pollQaTriggers(
+  async pollTriggers(
     editedFrom: string,
     editedThrough: string,
   ): Promise<readonly NotionObservation[]> {
@@ -175,10 +178,10 @@ export class NotionApiTaskSource implements NotionTaskSource {
       throw new Error("NOTION_TASKS_DATA_SOURCE_ID is required for polling");
     }
 
-    return (await this.queryQaTriggers(editedFrom, editedThrough)).map((page) => ({
+    return (await this.queryTriggers(editedFrom, editedThrough)).map((page) => ({
       pageId: page.id,
       pageUrl: page.url,
-      status: qaTriggerStatus(page),
+      status: triggerStatus(page),
       editedAt: page.last_edited_time,
     }));
   }
@@ -231,18 +234,19 @@ export class NotionApiTaskSource implements NotionTaskSource {
     return markdown || fallback;
   }
 
-  private async queryQaTriggers(
+  private async queryTriggers(
     editedFrom: string,
     editedThrough: string,
     cursor: string | null = null,
   ): Promise<readonly v.InferOutput<typeof QUERY_PAGE_SCHEMA>[]> {
-    const body: NotionQaTriggerQuery = {
+    const body: NotionTriggerQuery = {
       filter: {
         and: [
           {
             or: [
               { property: "Status", status: { equals: "Prepped" } },
               { property: "Status", status: { equals: "In QA" } },
+              { property: "Status", status: { equals: "QA Failed" } },
             ],
           },
           {
@@ -281,7 +285,7 @@ export class NotionApiTaskSource implements NotionTaskSource {
 
     return [
       ...response.results,
-      ...(await this.queryQaTriggers(editedFrom, editedThrough, response.next_cursor)),
+      ...(await this.queryTriggers(editedFrom, editedThrough, response.next_cursor)),
     ];
   }
 
@@ -450,14 +454,16 @@ export class NotionApiTaskSource implements NotionTaskSource {
   }
 }
 
-function qaTriggerStatus(page: v.InferOutput<typeof QUERY_PAGE_SCHEMA>): NotionQaTriggerStatus {
+function triggerStatus(page: v.InferOutput<typeof QUERY_PAGE_SCHEMA>): NotionTriggerStatus {
   const status = page.properties.Status;
 
   if (
     status?.type !== "status" ||
-    (status.status?.name !== "Prepped" && status.status?.name !== "In QA")
+    (status.status?.name !== "Prepped" &&
+      status.status?.name !== "In QA" &&
+      status.status?.name !== "QA Failed")
   ) {
-    throw new Error(`Notion query returned page ${page.id} without an exact QA trigger status`);
+    throw new Error(`Notion query returned page ${page.id} without an exact trigger status`);
   }
 
   return status.status.name;

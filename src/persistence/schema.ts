@@ -5,7 +5,7 @@ import { TASK_COMPLEXITIES, TASK_SOURCES, type TaskType } from "../tasks/task-in
 import type { AttemptStatus, QueueEntryStatus } from "./types.ts";
 import type { QaReport } from "../worker/qa-report.ts";
 import { SOFTWARE_REPOSITORIES, type SoftwareRepositoryName } from "../tasks/repositories.ts";
-import type { NotionQaTriggerStatus } from "../notion/notion-task-source.ts";
+import type { NotionQaTriggerStatus, NotionTriggerStatus } from "../notion/notion-task-source.ts";
 
 const COMPLEXITIES = TASK_COMPLEXITIES satisfies readonly Complexity[];
 
@@ -173,7 +173,9 @@ export const notionTriggerEvents = sqliteTable(
   {
     id: integer().primaryKey(),
     pageId: text("page_id").notNull(),
-    status: text({ enum: ["Prepped", "In QA"] }).notNull(),
+    status: text({ enum: ["Prepped", "In QA", "QA Failed"] })
+      .$type<NotionTriggerStatus>()
+      .notNull(),
     editedAt: text("edited_at").notNull(),
     taskId: text("task_id").references(() => tasks.id),
     outcome: text({
@@ -182,7 +184,7 @@ export const notionTriggerEvents = sqliteTable(
     createdAt: text("created_at").notNull(),
   },
   (table) => [
-    check("notion_trigger_status", sql`${table.status} IN ('Prepped', 'In QA')`),
+    check("notion_trigger_status", sql`${table.status} IN ('Prepped', 'In QA', 'QA Failed')`),
     check(
       "notion_trigger_outcome",
       sql`${table.outcome} IN ('accepted', 'rejected_active', 'baseline', 'rejected_snapshot')`,

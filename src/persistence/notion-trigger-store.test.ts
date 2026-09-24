@@ -20,17 +20,17 @@ afterEach(() => {
   }
 });
 
-describe("Notion In QA triggers", () => {
+describe("Notion workflow triggers", () => {
   it("creates a new task directly in the QA queue and deduplicates its event", () => {
     const store = createStore(["task-1", "qa-queue-1"]);
     const input = notionInput("Initial snapshot");
 
-    expect(store.acceptNotionQaTrigger(input, "In QA", "2026-05-01T10:00:00.000Z")).toMatchObject({
+    expect(store.acceptNotionTrigger(input, "In QA", "2026-05-01T10:00:00.000Z")).toMatchObject({
       outcome: "accepted",
       task: { id: "task-1", state: "qa_queued", description: "Initial snapshot" },
     });
     expect(store.getQueuedEntries()).toMatchObject([{ taskId: "task-1", workType: "qa" }]);
-    expect(store.acceptNotionQaTrigger(input, "In QA", "2026-05-01T10:00:00.000Z")).toEqual({
+    expect(store.acceptNotionTrigger(input, "In QA", "2026-05-01T10:00:00.000Z")).toEqual({
       outcome: "duplicate",
     });
     expect(store.getNotionTriggerEvents("page-1")).toHaveLength(1);
@@ -45,7 +45,7 @@ describe("Notion In QA triggers", () => {
     const firstStore = new TaskStore(firstDatabase, () => ids.next().value ?? "unexpected-id");
 
     expect(
-      firstStore.acceptNotionQaTrigger(
+      firstStore.acceptNotionTrigger(
         notionInput("Branch QA"),
         "Prepped",
         "2026-05-01T10:00:00.000Z",
@@ -73,10 +73,10 @@ describe("Notion In QA triggers", () => {
     const store = createStore(["task-1", "qa-queue-1"]);
     const editedAt = "2026-05-01T10:00:00.000Z";
 
-    expect(store.acceptNotionQaTrigger(notionInput("Branch QA"), "Prepped", editedAt).outcome).toBe(
+    expect(store.acceptNotionTrigger(notionInput("Branch QA"), "Prepped", editedAt).outcome).toBe(
       "accepted",
     );
-    expect(store.acceptNotionQaTrigger(notionInput("Deployed QA"), "In QA", editedAt).outcome).toBe(
+    expect(store.acceptNotionTrigger(notionInput("Deployed QA"), "In QA", editedAt).outcome).toBe(
       "rejected_active",
     );
     expect(
@@ -89,10 +89,10 @@ describe("Notion In QA triggers", () => {
 
   it("records a changed event as rejected while the task is active", () => {
     const store = createStore(["task-1", "qa-queue-1"]);
-    store.acceptNotionQaTrigger(notionInput("First"), "In QA", "2026-05-01T10:00:00.000Z");
+    store.acceptNotionTrigger(notionInput("First"), "In QA", "2026-05-01T10:00:00.000Z");
 
     expect(
-      store.acceptNotionQaTrigger(notionInput("Changed"), "In QA", "2026-05-01T11:00:00.000Z"),
+      store.acceptNotionTrigger(notionInput("Changed"), "In QA", "2026-05-01T11:00:00.000Z"),
     ).toMatchObject({ outcome: "rejected_active", task: { description: "First" } });
     expect(store.getQueuedEntries()).toHaveLength(1);
     expect(store.getNotionTriggerEvents("page-1").map((event) => event.outcome)).toEqual([
@@ -104,7 +104,7 @@ describe("Notion In QA triggers", () => {
   it("accepts a changed event after the prior QA attempt reaches an idle state", () => {
     const store = createStore(["task-1", "qa-queue-1", "claim-1", "qa-queue-2"]);
 
-    const accepted = store.acceptNotionQaTrigger(
+    const accepted = store.acceptNotionTrigger(
       notionInput("First"),
       "In QA",
       "2026-05-01T10:00:00.000Z",
@@ -126,12 +126,110 @@ describe("Notion In QA triggers", () => {
     expect(store.finishQaAttempt("task-1", "attempt-1", passedReport()).accepted).toBe(true);
 
     expect(
-      store.acceptNotionQaTrigger(notionInput("Changed"), "In QA", "2026-05-01T11:00:00.000Z"),
+      store.acceptNotionTrigger(notionInput("Changed"), "In QA", "2026-05-01T11:00:00.000Z"),
     ).toMatchObject({
       outcome: "accepted",
       task: { state: "qa_queued", description: "Changed" },
     });
     expect(store.getTaskQueueEntries("task-1")).toHaveLength(2);
+  });
+
+  it("queues software when an XS through M task is moved to QA Failed", () => {
+    const store = createStore(["task-1", "qa-queue-1", "qa-claim-1", "software-queue-1"]);
+
+    const initial = store.acceptNotionTrigger(
+      { ...notionInput("Initial"), complexity: "S+" },
+      "In QA",
+      "2026-05-01T10:00:00.000Z",
+    );
+
+    if (initial.outcome !== "accepted") {
+      throw new Error("Expected accepted QA trigger");
+    }
+
+    const claim = store.claimNext();
+
+    if (!claim) {
+      throw new Error("Expected QA claim");
+    }
+
+    expect(
+      store.startClaim(claim.id, claim.claimId, "qa-attempt-1", claim.taskVersion).accepted,
+    ).toBe(true);
+    expect(store.finishQaAttempt("task-1", "qa-attempt-1", passedReport()).accepted).toBe(true);
+
+    expect(
+      store.acceptNotionTrigger(
+        { ...notionInput("Corrected externally"), complexity: "S+" },
+        "QA Failed",
+        "2026-05-01T11:00:00.000Z",
+      ),
+    ).toMatchObject({
+      outcome: "accepted",
+      task: { state: "software_queued", description: "Corrected externally" },
+    });
+    expect(store.getQueuedEntries()).toMatchObject([
+      { taskId: "task-1", workType: "software", notionTriggerStatus: null },
+    ]);
+  });
+
+  it("records L and XL QA Failed triggers without automatically queueing software", () => {
+    const store = createStore(["task-1"]);
+
+    expect(
+      store.acceptNotionTrigger(
+        { ...notionInput("Large task"), complexity: "L" },
+        "QA Failed",
+        "2026-05-01T10:00:00.000Z",
+      ),
+    ).toMatchObject({
+      outcome: "accepted",
+      task: { state: "qa_failed", complexity: "L" },
+    });
+    expect(store.getQueuedEntries()).toEqual([]);
+  });
+
+  it("does not duplicate software already queued by the factory QA failure", () => {
+    const store = createStore(["task-1", "qa-queue-1", "qa-claim-1", "software-queue-1"]);
+
+    const initial = store.acceptNotionTrigger(
+      notionInput("Initial"),
+      "In QA",
+      "2026-05-01T10:00:00.000Z",
+    );
+
+    if (initial.outcome !== "accepted") {
+      throw new Error("Expected accepted QA trigger");
+    }
+
+    const claim = store.claimNext();
+
+    if (!claim) {
+      throw new Error("Expected QA claim");
+    }
+
+    expect(
+      store.startClaim(claim.id, claim.claimId, "qa-attempt-1", claim.taskVersion).accepted,
+    ).toBe(true);
+    expect(
+      store.finishQaAttempt("task-1", "qa-attempt-1", {
+        ...passedReport(),
+        outcome: "failed",
+        summary: "Failed.",
+      }).accepted,
+    ).toBe(true);
+
+    expect(
+      store.acceptNotionTrigger(
+        notionInput("Factory status update"),
+        "QA Failed",
+        "2026-05-01T11:00:00.000Z",
+      ),
+    ).toMatchObject({
+      outcome: "rejected_active",
+      task: { state: "software_queued" },
+    });
+    expect(store.getQueuedEntries()).toHaveLength(1);
   });
 
   it("persists and conditionally advances the polling watermark across restart", () => {

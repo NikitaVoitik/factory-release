@@ -153,7 +153,7 @@ export class CoordinatorRunner {
     }
 
     try {
-      const triggers = await this.notionTriggerSource?.pollQaTriggers(watermark, pollStartedAt);
+      const triggers = await this.notionTriggerSource?.pollTriggers(watermark, pollStartedAt);
 
       if (!this.isCurrent(generation)) {
         return;
@@ -181,7 +181,7 @@ export class CoordinatorRunner {
           }
 
           if (
-            this.store.acceptNotionQaTrigger(task, trigger.status, trigger.editedAt).outcome ===
+            this.store.acceptNotionTrigger(task, trigger.status, trigger.editedAt).outcome ===
             "accepted"
           ) {
             accepted = true;
