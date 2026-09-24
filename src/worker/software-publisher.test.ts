@@ -34,6 +34,9 @@ describe("GitHubSoftwarePublisher", () => {
     expect(runner.commands).toEqual(
       expect.arrayContaining([
         expect.stringContaining(
+          "env CI=true PNPM_CONFIG_OFFLINE=true PNPM_CONFIG_STRICT_DEP_BUILDS=false git -C /repos/client hook run --ignore-missing pre-commit",
+        ),
+        expect.stringContaining(
           "git -C /repos/client commit --no-verify --message task-1: Repair board",
         ),
         expect.stringContaining("git -C /repos/client push --set-upstream origin factory/task-1"),
@@ -120,6 +123,20 @@ describe("GitHubSoftwarePublisher", () => {
       new GitHubSoftwarePublisher(runner).publish([changedRepository("client")], task()),
     ).rejects.toThrow("Failed to create a pull request");
   });
+
+  it("rejects publication when repository-declared validation fails", async () => {
+    const runner = new RecordingRunner({
+      remoteBranch: "",
+      pullRequest: null,
+      createdPullRequest: "url",
+      validation: false,
+    });
+
+    await expect(
+      new GitHubSoftwarePublisher(runner).publish([changedRepository("client")], task()),
+    ).rejects.toThrow("Repository-declared pre-commit validation failed");
+    expect(runner.commands.some((command) => command.includes(" commit "))).toBe(false);
+  });
 });
 
 it("selects PR bases from repository policy", () => {
@@ -145,6 +162,7 @@ class RecordingRunner implements OutputCommandRunner {
       readonly status?: string;
       readonly head?: string;
       readonly staged?: string;
+      readonly validation?: boolean;
     },
     private readonly failPush = Number.POSITIVE_INFINITY,
   ) {}
@@ -156,6 +174,10 @@ class RecordingRunner implements OutputCommandRunner {
       this.pushes += 1;
 
       return this.pushes !== this.failPush;
+    }
+
+    if (executable === "env") {
+      return this.outputs.validation ?? true;
     }
 
     return true;

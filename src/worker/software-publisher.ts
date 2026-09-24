@@ -75,6 +75,10 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
     const staged = await this.readGit(repository.path, ["diff", "--cached", "--name-only"]);
 
     if (staged) {
+      await this.runGit(repository.path, ["diff", "--cached", "--check"]);
+      await this.runRepositoryValidation(repository.path);
+      await this.runGit(repository.path, ["add", "--all"]);
+      await this.runGit(repository.path, ["diff", "--cached", "--check"]);
       await this.runGit(repository.path, [
         "commit",
         "--no-verify",
@@ -144,6 +148,29 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
       branch,
       url: pullRequestUrl,
     };
+  }
+
+  private async runRepositoryValidation(repositoryPath: string): Promise<void> {
+    const succeeded = await this.commandRunner.run(
+      "env",
+      [
+        "CI=true",
+        "PNPM_CONFIG_OFFLINE=true",
+        "PNPM_CONFIG_STRICT_DEP_BUILDS=false",
+        "git",
+        "-C",
+        repositoryPath,
+        "hook",
+        "run",
+        "--ignore-missing",
+        "pre-commit",
+      ],
+      "",
+    );
+
+    if (!succeeded) {
+      throw new Error("Repository-declared pre-commit validation failed");
+    }
   }
 
   private async repositoryName(repositoryPath: string): Promise<string> {

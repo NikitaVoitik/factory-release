@@ -34,6 +34,14 @@ describe("worker process environments", () => {
   });
 
   it("runs software workers as non-interactive CI processes", () => {
-    expect(softwareWorkerEnvironment({ CI: "false" }).CI).toBe("true");
+    expect(
+      softwareWorkerEnvironment({
+        CI: "false",
+        PNPM_CONFIG_STRICT_DEP_BUILDS: "true",
+      }),
+    ).toMatchObject({
+      CI: "true",
+      PNPM_CONFIG_STRICT_DEP_BUILDS: "false",
+    });
   });
 });

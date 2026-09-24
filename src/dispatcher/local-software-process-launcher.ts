@@ -168,6 +168,7 @@ export function softwareWorkerEnvironment(environment: NodeJS.ProcessEnv): NodeJ
   return {
     ...sanitizeWorkerEnvironment(environment),
     CI: "true",
+    PNPM_CONFIG_STRICT_DEP_BUILDS: "false",
   };
 }
 
