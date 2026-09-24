@@ -77,6 +77,7 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
     if (staged) {
       await this.runGit(repository.path, [
         "commit",
+        "--no-verify",
         "--message",
         commitMessage(task.id, task.title),
       ]);

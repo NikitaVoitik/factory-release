@@ -33,7 +33,9 @@ describe("GitHubSoftwarePublisher", () => {
     });
     expect(runner.commands).toEqual(
       expect.arrayContaining([
-        expect.stringContaining("git -C /repos/client commit --message task-1: Repair board"),
+        expect.stringContaining(
+          "git -C /repos/client commit --no-verify --message task-1: Repair board",
+        ),
         expect.stringContaining("git -C /repos/client push --set-upstream origin factory/task-1"),
         expect.stringContaining("gh pr create --repo example-org/client"),
         expect.stringContaining("--base staging"),
