@@ -111,12 +111,33 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
 }
 
 export function qaRuntimeSelection(
-  request: { readonly claim: { readonly notionTriggerStatus?: "Prepped" | "In QA" | null } },
+  request: {
+    readonly claim: { readonly notionTriggerStatus?: "Prepped" | "In QA" | null };
+    readonly task: {
+      readonly pullRequests: readonly {
+        readonly repository: string;
+      }[];
+    };
+  },
   configured: RuntimeSelection,
 ): RuntimeSelection {
-  return request.claim.notionTriggerStatus === "In QA"
-    ? { client: "staging", backend: "staging" }
-    : configured;
+  if (request.claim.notionTriggerStatus === "In QA") {
+    return { client: "staging", backend: "staging" };
+  }
+
+  const repositories = new Set(
+    request.task.pullRequests.map((pullRequest) => pullRequest.repository),
+  );
+
+  if (
+    repositories.has("server") ||
+    repositories.has("parser") ||
+    repositories.has("social-data-package")
+  ) {
+    return { client: "local", backend: "local" };
+  }
+
+  return repositories.has("client") ? { client: "local", backend: "staging" } : configured;
 }
 
 export function qaWorkerEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {

@@ -12,8 +12,18 @@ interface MutableChild {
   kill(): boolean;
 }
 
-function requestWithNotionStatus(status?: "Prepped" | "In QA") {
-  return { claim: { notionTriggerStatus: status } };
+function requestWithNotionStatus(
+  status?: "Prepped" | "In QA",
+  repositories: readonly string[] = [],
+) {
+  return {
+    claim: { notionTriggerStatus: status },
+    task: {
+      pullRequests: repositories.map((repository) => ({
+        repository,
+      })),
+    },
+  };
 }
 
 describe("local QA artifact directory", () => {
@@ -25,14 +35,32 @@ describe("local QA artifact directory", () => {
 });
 
 describe("QA runtime selection", () => {
-  it("forces deployed In QA work to staging and retains configured branch runtime otherwise", () => {
+  it("forces deployed In QA work to staging", () => {
     const configured = { client: "local", backend: "staging" } as const;
 
-    expect(qaRuntimeSelection(requestWithNotionStatus("In QA"), configured)).toEqual({
+    expect(
+      qaRuntimeSelection(requestWithNotionStatus("In QA", ["client", "server"]), configured),
+    ).toEqual({
       client: "staging",
       backend: "staging",
     });
-    expect(qaRuntimeSelection(requestWithNotionStatus("Prepped"), configured)).toBe(configured);
+  });
+
+  it("selects the local branch runtime from connected repositories", () => {
+    const configured = { client: "staging", backend: "staging" } as const;
+
+    expect(qaRuntimeSelection(requestWithNotionStatus("Prepped", ["client"]), configured)).toEqual({
+      client: "local",
+      backend: "staging",
+    });
+    expect(qaRuntimeSelection(requestWithNotionStatus("Prepped", ["server"]), configured)).toEqual({
+      client: "local",
+      backend: "local",
+    });
+    expect(qaRuntimeSelection(requestWithNotionStatus(undefined, ["parser"]), configured)).toEqual({
+      client: "local",
+      backend: "local",
+    });
     expect(qaRuntimeSelection(requestWithNotionStatus(), configured)).toBe(configured);
   });
 });
