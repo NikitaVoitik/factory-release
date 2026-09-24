@@ -2,6 +2,7 @@ import { fileURLToPath } from "node:url";
 import { config as loadDotenv } from "dotenv";
 import { createCoordinatorServer } from "./coordinator-server.ts";
 import {
+  failActiveAttemptOnWorkerExit,
   LocalDispatcher,
   type WorkerHandle,
   type WorkerLauncher,
@@ -73,6 +74,10 @@ const dispatcher =
               process.execPath,
               [fileURLToPath(new URL("../worker/software-worker-main.ts", import.meta.url))],
               coordinatorUrl,
+              process.env,
+              (_exit, request) => {
+                failActiveAttemptOnWorkerExit(store, request);
+              },
             )
           : new UnsupportedWorkerLauncher("software"),
         qaWorkspaceRoot || qaAgentExecutable
@@ -81,6 +86,10 @@ const dispatcher =
               [fileURLToPath(new URL("../worker/qa-worker-main.ts", import.meta.url))],
               coordinatorUrl,
               qaRuntimeSelection,
+              process.env,
+              (_exit, request) => {
+                failActiveAttemptOnWorkerExit(store, request);
+              },
             )
           : new UnsupportedWorkerLauncher("QA"),
       )

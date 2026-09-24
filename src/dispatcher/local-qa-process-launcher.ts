@@ -8,7 +8,7 @@ import type { LaunchRequest, WorkerHandle, WorkerLauncher } from "./local-dispat
 import { sanitizeWorkerEnvironment } from "./worker-environment.ts";
 import {
   WORKER_LAUNCH_REQUEST_SCHEMA,
-  type WorkerExit,
+  type WorkerExitHandler,
 } from "./local-software-process-launcher.ts";
 
 export const QA_WORKER_PROCESS_INPUT_SCHEMA = v.object({
@@ -44,7 +44,7 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
   private readonly runtimeSelection: RuntimeSelection;
   private readonly environment: NodeJS.ProcessEnv;
   private readonly artifactRoot: string;
-  private readonly onExit: (exit: WorkerExit) => void;
+  private readonly onExit: WorkerExitHandler;
   private active = false;
 
   constructor(
@@ -53,7 +53,7 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
     coordinatorUrl: string,
     runtimeSelection: RuntimeSelection,
     environment: NodeJS.ProcessEnv = process.env,
-    onExit: (exit: WorkerExit) => void = () => undefined,
+    onExit: WorkerExitHandler = () => undefined,
   ) {
     this.executable = executable;
     this.args = args;
@@ -85,7 +85,7 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
       });
       child.once("exit", (code, signal) => {
         this.active = false;
-        this.onExit({ code, signal });
+        this.onExit({ code, signal }, request);
       });
       await waitForSpawn(child);
     } catch (error) {

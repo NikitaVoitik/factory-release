@@ -8,6 +8,7 @@ import type { TaskInput } from "../tasks/task-input.ts";
 import type { Complexity } from "../task.ts";
 import type { QaReport } from "../worker/qa-report.ts";
 import {
+  failActiveAttemptOnWorkerExit,
   LocalDispatcher,
   type LaunchRequest,
   type WorkerHandle,
@@ -74,6 +75,36 @@ describe("LocalDispatcher", () => {
             workType: "software",
           },
         ]);
+      },
+    );
+  });
+
+  it("fails an attempt when its worker exits before delivering a result", async () => {
+    await withFixture(
+      ["software-queue-1", "claim-1"],
+      async ({ qaLauncher, softwareLauncher, store }) => {
+        store.createTask("task-1", taskInput("S"));
+
+        const dispatcher = new LocalDispatcher(
+          store,
+          softwareLauncher,
+          qaLauncher,
+          createIdSequence(["software-attempt-1"]),
+        );
+
+        await dispatcher.dispatchNext();
+        const request = softwareLauncher.requests[0];
+
+        if (!request) {
+          throw new Error("Expected a software launch request");
+        }
+
+        expect(failActiveAttemptOnWorkerExit(store, request)).toBe(true);
+        expect(store.getTask("task-1")?.state).toBe("blocked");
+        expect(store.getAttempts("task-1")).toMatchObject([
+          { id: "software-attempt-1", status: "failed" },
+        ]);
+        expect(failActiveAttemptOnWorkerExit(store, request)).toBe(false);
       },
     );
   });

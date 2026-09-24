@@ -19,6 +19,16 @@ export interface WorkerLauncher {
   launch(request: LaunchRequest): Promise<WorkerHandle>;
 }
 
+export function failActiveAttemptOnWorkerExit(store: TaskStore, request: LaunchRequest): boolean {
+  const activeAttempt = store.getTask(request.task.id)?.activeAttempt;
+
+  if (activeAttempt?.id !== request.attemptId) {
+    return false;
+  }
+
+  return store.failAttempt(request.task.id, request.attemptId, request.claim.workType).accepted;
+}
+
 export type DispatchResult =
   | {
       readonly type: "queue_empty";

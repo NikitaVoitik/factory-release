@@ -102,6 +102,8 @@ export interface WorkerExit {
   readonly signal: NodeJS.Signals | null;
 }
 
+export type WorkerExitHandler = (exit: WorkerExit, request: LaunchRequest) => void;
+
 type WorkerChild = ChildProcessByStdio<Writable, null, null>;
 
 export class LocalSoftwareProcessLauncher implements WorkerLauncher {
@@ -109,7 +111,7 @@ export class LocalSoftwareProcessLauncher implements WorkerLauncher {
   private readonly args: readonly string[];
   private readonly coordinatorUrl: string;
   private readonly environment: NodeJS.ProcessEnv;
-  private readonly onExit: (exit: WorkerExit) => void;
+  private readonly onExit: WorkerExitHandler;
   private active = false;
 
   constructor(
@@ -117,7 +119,7 @@ export class LocalSoftwareProcessLauncher implements WorkerLauncher {
     args: readonly string[],
     coordinatorUrl: string,
     environment: NodeJS.ProcessEnv = process.env,
-    onExit: (exit: WorkerExit) => void = () => undefined,
+    onExit: WorkerExitHandler = () => undefined,
   ) {
     this.executable = executable;
     this.args = args;
@@ -142,7 +144,7 @@ export class LocalSoftwareProcessLauncher implements WorkerLauncher {
       });
       child.once("exit", (code, signal) => {
         this.active = false;
-        this.onExit({ code, signal });
+        this.onExit({ code, signal }, request);
       });
       await waitForSpawn(child);
     } catch (error) {
