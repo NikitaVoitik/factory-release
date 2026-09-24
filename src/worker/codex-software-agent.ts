@@ -115,6 +115,7 @@ export function createSoftwarePrompt(input: SoftwareWorkerProcessInput): string 
     "- Do not modify infrastructure.",
     "- Do not commit, push, merge branches, open pull requests, or update Notion.",
     "- The factory owns publication.",
+    "- Before finishing, make the repository pre-commit hook pass, including any generated metadata the clean workspace requires.",
     "- Leave the completed and validated changes in the working tree.",
   ].join("\n");
 }

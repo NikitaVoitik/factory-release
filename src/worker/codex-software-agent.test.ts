@@ -65,6 +65,9 @@ it("runs Codex from the shared non-Git workspace and publishes changed repositor
   expect(calls[0]?.input).toContain(
     "client: https://github.com/example-org/client/pull/4 (feature/existing)",
   );
+  expect(calls[0]?.input).toContain(
+    "make the repository pre-commit hook pass, including any generated metadata",
+  );
 });
 
 it("renders an explicit empty retained-PR context", () => {
