@@ -32,4 +32,8 @@ describe("worker process environments", () => {
     expect(qaWorkerEnvironment({})[QA_PROCESS_GROUP_LEADER_ENV]).toBe("1");
     expect(softwareWorkerEnvironment({})[QA_PROCESS_GROUP_LEADER_ENV]).toBeUndefined();
   });
+
+  it("runs software workers as non-interactive CI processes", () => {
+    expect(softwareWorkerEnvironment({ CI: "false" }).CI).toBe("true");
+  });
 });

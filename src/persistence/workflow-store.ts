@@ -141,7 +141,9 @@ export type QaAttemptResult = QaReport;
 
 type StartEvent = Extract<TaskEvent, { readonly type: "software.started" | "qa.started" }>;
 
-type PersistedEvent = StoreEvent | StartEvent;
+type QueueEvent = Extract<TaskEvent, { readonly type: "software.queued" | "qa.queued" }>;
+
+type PersistedEvent = StoreEvent | StartEvent | QueueEvent;
 
 type CreateId = () => string;
 
@@ -470,6 +472,46 @@ export class TaskStore {
 
   handleEvent(taskId: string, expectedVersion: number, event: StoreEvent): TaskUpdateResult {
     return this.database.transaction(() => this.applyEvent(taskId, expectedVersion, event));
+  }
+
+  retrySoftware(taskId: string): TaskUpdateResult {
+    return this.database.transaction(
+      () => {
+        const task = this.getTask(taskId);
+
+        if (!task) {
+          return { accepted: false, reason: "task_not_found" };
+        }
+
+        if (task.state !== "blocked") {
+          return { accepted: false, reason: "invalid_transition" };
+        }
+
+        const queueEntryId = this.createId();
+        this.database
+          .insert(queueEntries)
+          .values({
+            id: queueEntryId,
+            taskId,
+            workType: "software",
+            status: "queued",
+            createdAt: this.readClock(),
+          })
+          .run();
+
+        const retried = this.applyEvent(taskId, task.version, {
+          type: "software.queued",
+          queueEntryId,
+        });
+
+        if (!retried.accepted) {
+          throw new Error(`Software retry transition was rejected: ${retried.reason}`);
+        }
+
+        return retried;
+      },
+      { behavior: "immediate" },
+    );
   }
 
   finishSoftwareAttempt(
@@ -933,7 +975,7 @@ export class TaskStore {
       task.state,
       transitioned.task.state,
       queueEntryIdFor(event, task),
-      event.attemptId,
+      "attemptId" in event ? event.attemptId : null,
     );
 
     return {
@@ -1013,6 +1055,10 @@ export class TaskStore {
 
   private recordEventSideEffects(taskId: string, event: PersistedEvent): void {
     const now = this.readClock();
+
+    if (event.type === "software.queued" || event.type === "qa.queued") {
+      return;
+    }
 
     if (event.type === "software.started" || event.type === "qa.started") {
       this.database

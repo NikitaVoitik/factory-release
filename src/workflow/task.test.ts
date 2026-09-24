@@ -155,6 +155,26 @@ describe("task progress", () => {
     });
   });
 
+  it("allows a blocked software task to be retried", () => {
+    const blocked = apply(buildImplementingTask("M"), {
+      type: "software.failed",
+      attemptId: SOFTWARE_ATTEMPT_ID,
+    }).task;
+
+    expect(
+      apply(blocked, {
+        type: "software.queued",
+        queueEntryId: SOFTWARE_QUEUE_ID,
+      }),
+    ).toMatchObject({
+      task: {
+        state: "software_queued",
+        queueEntry: { id: SOFTWARE_QUEUE_ID, workType: "software" },
+      },
+      nextAction: { type: "none" },
+    });
+  });
+
   it("blocks the task when QA cannot conclude", () => {
     expect(
       apply(buildInQaTask("M"), {

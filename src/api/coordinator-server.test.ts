@@ -543,7 +543,7 @@ describe("coordinator task API", () => {
 
   it("rejects an invalid worker result and records software failure", async () => {
     await withServer(
-      ["software-queue-1", "claim-1"],
+      ["software-queue-1", "claim-1", "software-retry-queue"],
       ["task-1"],
       async ({ apiUrl }) => {
         await fetch(
@@ -587,6 +587,31 @@ describe("coordinator task API", () => {
         });
         expect(missingTask.status).toBe(404);
         await expect(missingTask.json()).resolves.toEqual({ error: "task_not_found" });
+
+        const retried = await fetch(`${apiUrl}/tasks/task-1/software-retry`, {
+          method: "POST",
+        });
+
+        const duplicateRetry = await fetch(`${apiUrl}/tasks/task-1/software-retry`, {
+          method: "POST",
+        });
+
+        const missingRetry = await fetch(`${apiUrl}/tasks/missing/software-retry`, {
+          method: "POST",
+        });
+
+        expect(retried.status).toBe(200);
+        await expect(retried.json()).resolves.toMatchObject({
+          task: {
+            id: "task-1",
+            state: "software_queued",
+            queueEntry: { id: "software-retry-queue", workType: "software" },
+          },
+        });
+        expect(duplicateRetry.status).toBe(409);
+        await expect(duplicateRetry.json()).resolves.toEqual({ error: "invalid_transition" });
+        expect(missingRetry.status).toBe(404);
+        await expect(missingRetry.json()).resolves.toEqual({ error: "task_not_found" });
       },
       ["software-attempt-1"],
     );

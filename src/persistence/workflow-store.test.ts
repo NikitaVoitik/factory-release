@@ -267,6 +267,36 @@ describe("TaskStore", () => {
     });
   });
 
+  it("queues a new software attempt when a blocked task is retried", () => {
+    withStore(["software-queue-1", "claim-1", "software-retry-queue"], ({ store }) => {
+      store.createTask(TASK_ID, taskInput("S"));
+      startNext(store, 2, "software-attempt-1");
+      expectStored(
+        store.handleEvent(TASK_ID, 3, {
+          type: "software.failed",
+          attemptId: "software-attempt-1",
+        }),
+      );
+
+      expect(store.retrySoftware(TASK_ID)).toMatchObject({
+        accepted: true,
+        task: {
+          state: "software_queued",
+          version: 5,
+          queueEntry: { id: "software-retry-queue", workType: "software" },
+        },
+      });
+      expect(store.getQueuedEntries()).toMatchObject([
+        {
+          id: "software-retry-queue",
+          taskId: TASK_ID,
+          workType: "software",
+          status: "queued",
+        },
+      ]);
+    });
+  });
+
   it.each([
     { eventType: "qa.passed", expectedState: "qa_passed", attemptStatus: "succeeded" },
     { eventType: "qa.blocked", expectedState: "blocked", attemptStatus: "blocked" },

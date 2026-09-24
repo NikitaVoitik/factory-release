@@ -2,7 +2,7 @@ import { validateAttempt } from "./attempt.ts";
 import type { Task, TransitionResult } from "./types.ts";
 
 export function queueSoftware(task: Task, queueEntryId: string): TransitionResult {
-  if (task.state !== "received" && task.state !== "qa_failed") {
+  if (task.state !== "received" && task.state !== "qa_failed" && task.state !== "blocked") {
     return { accepted: false, reason: "invalid_transition" };
   }
 

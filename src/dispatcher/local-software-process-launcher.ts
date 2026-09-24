@@ -165,7 +165,10 @@ export class LocalSoftwareProcessLauncher implements WorkerLauncher {
 }
 
 export function softwareWorkerEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return sanitizeWorkerEnvironment(environment);
+  return {
+    ...sanitizeWorkerEnvironment(environment),
+    CI: "true",
+  };
 }
 
 class SpawnedWorker implements WorkerHandle {

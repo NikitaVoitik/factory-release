@@ -71,6 +71,24 @@ async function handleRequest(
       return;
     }
 
+    const softwareRetryTaskId = softwareRetryTaskIdFromPath(url.pathname);
+
+    if (request.method === "POST" && softwareRetryTaskId !== null) {
+      const result = store.retrySoftware(softwareRetryTaskId);
+
+      if (!result.accepted) {
+        const status = result.reason === "task_not_found" ? 404 : 409;
+        sendJson(response, status, { error: result.reason });
+
+        return;
+      }
+
+      sendJson(response, 200, { task: result.task });
+      stateChanged();
+
+      return;
+    }
+
     const softwareResult = softwareResultFromPath(url.pathname);
 
     if (request.method === "POST" && softwareResult) {
@@ -302,6 +320,12 @@ function taskIdFromPath(pathname: string): string | null {
 
 function qaReportTaskIdFromPath(pathname: string): string | null {
   const match = /^\/tasks\/([^/]+)\/qa-report$/u.exec(pathname);
+
+  return match?.[1] ? decodeURIComponent(match[1]) : null;
+}
+
+function softwareRetryTaskIdFromPath(pathname: string): string | null {
+  const match = /^\/tasks\/([^/]+)\/software-retry$/u.exec(pathname);
 
   return match?.[1] ? decodeURIComponent(match[1]) : null;
 }
