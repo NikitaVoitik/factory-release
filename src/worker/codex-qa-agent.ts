@@ -310,6 +310,8 @@ export function createQaPrompt(
     '- Before a check, append: {"event":"check_started","checkId":"stable-id","recordedAt":"ISO-8601 timestamp","name":"concise name","expected":"expected behavior"}',
     '- Immediately after it, append: {"event":"check_completed","checkId":"same-id","recordedAt":"ISO-8601 timestamp","status":"passed|failed|blocked","observed":"what happened","evidence":["relative/path"]}',
     "- Leave the evidence array empty. The factory associates captured files with checks and assigns stable evidence IDs after the run.",
+    "- Keep a logical check open while trying reasonable setup alternatives; record only its final result, not superseded preliminary blockers.",
+    "- Do not create failed or blocked checks for diagnostics deterministically confirmed as unrelated on clean origin/main.",
     "- Do not rewrite or delete earlier journal lines. Do not export, move, rename, or recreate Playwright evidence.",
     "",
     "Task description:",

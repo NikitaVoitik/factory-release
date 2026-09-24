@@ -219,6 +219,10 @@ describe("CodexQaAgent", () => {
     expect(prompt).toContain('"event":"check_started"');
     expect(prompt).toContain('"event":"check_completed"');
     expect(prompt).toContain("Leave the evidence array empty");
+    expect(prompt).toContain("record only its final result, not superseded preliminary blockers");
+    expect(prompt).toContain(
+      "Do not create failed or blocked checks for diagnostics deterministically confirmed as unrelated",
+    );
     expect(prompt).toContain("Do not rewrite or delete earlier journal lines");
     expect(prompt).not.toContain("Parser URL:");
     expect(prompt).toContain(
