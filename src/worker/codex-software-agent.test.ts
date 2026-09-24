@@ -66,6 +66,9 @@ it("runs Codex from the shared non-Git workspace and publishes changed repositor
     "client: https://github.com/example-org/client/pull/4 (feature/existing)",
   );
   expect(calls[0]?.input).toContain(
+    "The current task description is authoritative; use linked pull requests as context",
+  );
+  expect(calls[0]?.input).toContain(
     "make the repository pre-commit hook pass, including any generated metadata",
   );
 });
