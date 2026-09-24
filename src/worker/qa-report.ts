@@ -226,9 +226,24 @@ function parseQaCheckJournal(serializedJournal: string | null): readonly QaCheck
     return [];
   }
 
-  const events = serializedJournal
-    .split("\n")
-    .flatMap((line) => (line.trim() ? [v.parse(QA_CHECK_EVENT_SCHEMA, JSON.parse(line))] : []));
+  const seen = new Set<string>();
+
+  const events = serializedJournal.split("\n").flatMap((line) => {
+    if (!line.trim()) {
+      return [];
+    }
+
+    const event = v.parse(QA_CHECK_EVENT_SCHEMA, JSON.parse(line));
+    const eventKey = JSON.stringify(event);
+
+    if (seen.has(eventKey)) {
+      return [];
+    }
+
+    seen.add(eventKey);
+
+    return [event];
+  });
 
   return checksFromEvents(events);
 }

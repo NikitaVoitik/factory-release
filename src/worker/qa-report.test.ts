@@ -172,6 +172,32 @@ describe("QA reports", () => {
     ).toBe("blocked");
   });
 
+  it("treats exact duplicate journal events as idempotent", () => {
+    const started = {
+      event: "check_started",
+      checkId: "duplicate",
+      recordedAt: "2026-04-20T10:00:00.000Z",
+      name: "Duplicate check",
+      expected: "It works.",
+    } as const;
+
+    const completed = {
+      event: "check_completed",
+      checkId: "duplicate",
+      recordedAt: "2026-04-20T10:01:00.000Z",
+      status: "passed",
+      observed: "It worked.",
+      evidence: [],
+    } as const;
+
+    expect(
+      assembleQaReport(PASSED_VERDICT, journal(started, started, completed, completed)),
+    ).toMatchObject({
+      outcome: "passed",
+      checks: [{ checkId: "duplicate", status: "passed" }],
+    });
+  });
+
   it("rejects invalid journal ordering and unsafe evidence paths", () => {
     expect(() =>
       assembleQaReport(
