@@ -246,7 +246,7 @@ export class TaskStore {
 
   acceptNotionTrigger(
     input: TaskInput,
-    status: NotionTriggerStatus,
+    status: NotionQaTriggerStatus,
     editedAt: string,
   ): NotionTriggerResult {
     if (input.source !== "notion" || !input.sourceId) {
@@ -363,64 +363,26 @@ export class TaskStore {
         }
 
         const before = this.requireTask(taskId);
-        const softwareRepair = status === "QA Failed";
-
-        if (softwareRepair && ["L", "XL"].includes(before.complexity)) {
-          if (before.state !== "qa_failed") {
-            const version = before.version + 1;
-            this.updateTask(taskId, "qa_failed", version);
-            this.insertTransition(
-              taskId,
-              version,
-              "notion.qa_failed",
-              before.state,
-              "qa_failed",
-              null,
-              null,
-            );
-          }
-
-          this.database
-            .insert(notionTriggerEvents)
-            .values({
-              pageId,
-              status,
-              editedAt,
-              taskId,
-              outcome: "accepted",
-              createdAt: now,
-            })
-            .run();
-
-          return { outcome: "accepted", task: this.requireTask(taskId) };
-        }
-
         const queueEntryId = this.createId();
         const version = before.version + 1;
-        const workType = softwareRepair ? "software" : "qa";
-        const nextState = softwareRepair ? "software_queued" : "qa_queued";
         this.database
           .insert(queueEntries)
           .values({
             id: queueEntryId,
             taskId,
-            workType,
+            workType: "qa",
             status: "queued",
             createdAt: now,
-            notionTriggerStatus: softwareRepair ? null : status,
+            notionTriggerStatus: status,
           })
           .run();
-        this.updateTask(taskId, nextState, version);
+        this.updateTask(taskId, "qa_queued", version);
         this.insertTransition(
           taskId,
           version,
-          softwareRepair
-            ? "notion.qa_failed"
-            : status === "In QA"
-              ? "notion.in_qa"
-              : "notion.prepped",
+          status === "In QA" ? "notion.in_qa" : "notion.prepped",
           before.state,
-          nextState,
+          "qa_queued",
           queueEntryId,
           null,
         );
@@ -449,7 +411,7 @@ export class TaskStore {
       .get()?.watermarkAt;
   }
 
-  hasNotionObservation(pageId: string, status: NotionTriggerStatus, editedAt: string): boolean {
+  hasNotionObservation(pageId: string, status: NotionQaTriggerStatus, editedAt: string): boolean {
     return (
       this.database
         .select({ id: notionTriggerEvents.id })
@@ -490,13 +452,13 @@ export class TaskStore {
     );
   }
 
-  rejectNotionSnapshot(pageId: string, status: NotionTriggerStatus, editedAt: string): void {
+  rejectNotionSnapshot(pageId: string, status: NotionQaTriggerStatus, editedAt: string): void {
     this.insertNotionObservation(pageId, status, editedAt, "rejected_snapshot", this.readClock());
   }
 
   private insertNotionObservation(
     pageId: string,
-    status: NotionTriggerStatus,
+    status: NotionQaTriggerStatus,
     editedAt: string,
     outcome: "baseline" | "rejected_snapshot",
     createdAt: string,
