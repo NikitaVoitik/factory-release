@@ -78,6 +78,9 @@ const dispatcher =
               (_exit, request) => {
                 failActiveAttemptOnWorkerExit(store, request);
               },
+              process.env.FACTORY_SOFTWARE_LOG_ROOT ??
+                process.env.FACTORY_QA_ARTIFACT_ROOT ??
+                "artifacts",
             )
           : new UnsupportedWorkerLauncher("software"),
         qaWorkspaceRoot || qaAgentExecutable

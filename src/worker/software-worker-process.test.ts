@@ -1,5 +1,8 @@
 import { createServer } from "node:http";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { LaunchRequest } from "../dispatcher/local-dispatcher.ts";
@@ -26,6 +29,7 @@ describe("local software worker process", () => {
     }
 
     const exit = deferred<WorkerExit>();
+    const logRoot = mkdtempSync(join(tmpdir(), "product-software-logs-"));
 
     const launcher = new LocalSoftwareProcessLauncher(
       process.execPath,
@@ -36,7 +40,7 @@ describe("local software worker process", () => {
         FACTORY_SOFTWARE_AGENT_EXECUTABLE: process.execPath,
         FACTORY_SOFTWARE_AGENT_ARGS: JSON.stringify([
           "-e",
-          `process.stdin.resume(); process.stdin.on("end", () => console.log(${JSON.stringify(
+          `process.stdin.resume(); process.stdin.on("end", () => { console.error("durable diagnostic"); console.log(${JSON.stringify(
             JSON.stringify({
               publications: [
                 {
@@ -46,10 +50,11 @@ describe("local software worker process", () => {
                 },
               ],
             }),
-          )}))`,
+          )}); })`,
         ]),
       },
       exit.resolve,
+      logRoot,
     );
 
     try {
@@ -63,7 +68,14 @@ describe("local software worker process", () => {
       await worker.start();
       await expect(exit.promise).resolves.toEqual({ code: 0, signal: null });
       expect(resultPaths).toEqual(["/tasks/task-1/software-attempts/attempt-1/prepped"]);
+      expect(
+        readFileSync(
+          join(logRoot, "task-task-1", "attempt-attempt-1", "software-worker.log"),
+          "utf8",
+        ),
+      ).toContain("durable diagnostic");
     } finally {
+      rmSync(logRoot, { recursive: true, force: true });
       await new Promise<void>((resolve, reject) => {
         callbackServer.close((error) => {
           if (error) {

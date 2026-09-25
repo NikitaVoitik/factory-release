@@ -201,6 +201,10 @@ describe("CodexQaAgent", () => {
     expect(prompt).toContain("Create as many isolated QA accounts as the check requires");
     expect(prompt).toContain("test card 4242 4242 4242 4242");
     expect(prompt).toContain("Never enter test card data into a production or live-mode checkout");
+    expect(prompt).toContain(
+      "Render CLI is available for read-only service, deploy, and log diagnostics",
+    );
+    expect(prompt).toContain("never deploy, restart, mutate environment variables");
     expect(prompt).toContain("complete a fresh UI sign-in");
     expect(prompt).toContain("Use the configured Playwright MCP tools for all browser interaction");
     expect(prompt).toContain("Exercise the backend directly through API requests");

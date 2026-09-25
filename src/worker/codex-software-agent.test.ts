@@ -118,34 +118,40 @@ it("includes the latest independent QA findings in repair prompts", () => {
   );
 });
 
-it.each([false, true])("does not publish when execution result is %s", async (executionResult) => {
-  const agent = new CodexSoftwareAgent(
-    {
-      async prepare() {
-        return preparedWorkspace();
+it.each([
+  [false, "exited without a successful result"],
+  [true, "completed without changing a repository"],
+] as const)(
+  "reports why execution result %s cannot be published",
+  async (executionResult, message) => {
+    const agent = new CodexSoftwareAgent(
+      {
+        async prepare() {
+          return preparedWorkspace();
+        },
+        async changed() {
+          return [];
+        },
       },
-      async changed() {
-        return [];
+      {
+        async publish() {
+          throw new Error("unexpected publication");
+        },
       },
-    },
-    {
-      async publish() {
-        throw new Error("unexpected publication");
+      "codex",
+      undefined,
+      undefined,
+      undefined,
+      {
+        async run() {
+          return executionResult;
+        },
       },
-    },
-    "codex",
-    undefined,
-    undefined,
-    undefined,
-    {
-      async run() {
-        return executionResult;
-      },
-    },
-  );
+    );
 
-  await expect(agent.run(workerInput())).resolves.toBeNull();
-});
+    await expect(agent.run(workerInput())).rejects.toThrow(message);
+  },
+);
 
 function preparedWorkspace() {
   return {

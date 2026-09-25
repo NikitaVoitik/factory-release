@@ -34,6 +34,7 @@ it("delivers the complete software result to the prepped callback", async () => 
 
 it("delivers agent failures to the failed callback", async () => {
   const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(null));
+  const reportError = vi.fn<(error: Error) => void>();
 
   await runSoftwareWorker(input(), {
     agent: {
@@ -42,12 +43,14 @@ it("delivers agent failures to the failed callback", async () => {
       },
     },
     fetch,
+    reportError,
   });
 
   expect(fetch).toHaveBeenCalledWith(
     "http://coordinator/failed",
     expect.objectContaining({ body: "null" }),
   );
+  expect(reportError).toHaveBeenCalledWith(expect.objectContaining({ message: "agent failed" }));
 });
 
 it("rejects a coordinator error", async () => {

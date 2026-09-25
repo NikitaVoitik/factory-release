@@ -87,7 +87,7 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
         "commit",
         "--no-verify",
         "--message",
-        commitMessage(task.id, task.title),
+        taskTitle(task.id, task.title),
       ]);
     }
 
@@ -121,6 +121,16 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
     );
 
     if (existingUrl) {
+      if (
+        !(await this.commandRunner.run(
+          "gh",
+          ["pr", "edit", existingUrl, "--title", taskTitle(task.id, task.title)],
+          "",
+        ))
+      ) {
+        throw new Error(`Failed to update the pull request title: ${existingUrl}`);
+      }
+
       return { repository: changed.name, branch, url: existingUrl };
     }
 
@@ -136,7 +146,7 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
         "--base",
         pullRequestBase(changed.name),
         "--title",
-        task.title,
+        taskTitle(task.id, task.title),
         "--body",
         task.description,
       ],
@@ -229,7 +239,7 @@ export function githubRepositoryName(remoteUrl: string): string | null {
   return match?.[1] ?? null;
 }
 
-function commitMessage(taskId: string, title: string): string {
+function taskTitle(taskId: string, title: string): string {
   const singleLineTitle = title.replace(/\s+/gu, " ").trim();
 
   return `${taskId}: ${singleLineTitle}`;

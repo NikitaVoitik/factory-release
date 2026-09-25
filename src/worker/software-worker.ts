@@ -14,6 +14,7 @@ export interface SoftwareAgent {
 export interface SoftwareWorkerDependencies {
   readonly agent: SoftwareAgent;
   readonly fetch: typeof fetch;
+  readonly reportError?: (error: Error) => void;
 }
 
 export async function runSoftwareWorker(
@@ -24,7 +25,10 @@ export async function runSoftwareWorker(
 
   try {
     publication = await dependencies.agent.run(input);
-  } catch {
+  } catch (error) {
+    const failure = error instanceof Error ? error : new Error(String(error));
+
+    (dependencies.reportError ?? console.error)(failure);
     publication = null;
   }
 

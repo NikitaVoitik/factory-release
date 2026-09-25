@@ -63,13 +63,13 @@ export class CodexSoftwareAgent implements SoftwareAgent {
     args.push("-");
 
     if (!(await this.commandRunner.run(this.executable, args, createSoftwarePrompt(input)))) {
-      return null;
+      throw new Error("Codex software agent exited without a successful result");
     }
 
     const changed = await this.workspace.changed(prepared);
 
     if (changed.length === 0) {
-      return null;
+      throw new Error("Codex software agent completed without changing a repository");
     }
 
     return this.publisher.publish(

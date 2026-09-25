@@ -42,6 +42,7 @@ describe("GitHubSoftwarePublisher", () => {
         expect.stringContaining("git -C /repos/client push --set-upstream origin factory/task-1"),
         expect.stringContaining("gh pr create --repo example-org/client"),
         expect.stringContaining("--base staging"),
+        expect.stringContaining("--title task-1: Repair board"),
       ]),
     );
     expect(published).toEqual(["client"]);
@@ -62,6 +63,9 @@ describe("GitHubSoftwarePublisher", () => {
       expect.arrayContaining([
         expect.stringContaining("merge --strategy=ours --no-edit origin/factory/task-1"),
         expect.stringContaining("push --set-upstream origin factory/task-1"),
+        expect.stringContaining(
+          "gh pr edit https://github.com/example-org/admin_pannel/pull/9 --title task-1: Repair board",
+        ),
       ]),
     );
     expect(runner.commands.some((command) => command.includes("gh pr create"))).toBe(false);

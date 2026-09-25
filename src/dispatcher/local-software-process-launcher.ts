@@ -1,5 +1,6 @@
-import { spawn, type ChildProcessByStdio } from "node:child_process";
-import type { Writable } from "node:stream";
+import { spawn, type ChildProcess } from "node:child_process";
+import { closeSync, mkdirSync, openSync, writeSync } from "node:fs";
+import { dirname, resolve as resolvePath } from "node:path";
 import * as v from "valibot";
 import { QA_REPORT_SCHEMA } from "../worker/qa-report.ts";
 import type { LaunchRequest, WorkerHandle, WorkerLauncher } from "./local-dispatcher.ts";
@@ -104,7 +105,7 @@ export interface WorkerExit {
 
 export type WorkerExitHandler = (exit: WorkerExit, request: LaunchRequest) => void;
 
-type WorkerChild = ChildProcessByStdio<Writable, null, null>;
+type WorkerChild = ChildProcess;
 
 export class LocalSoftwareProcessLauncher implements WorkerLauncher {
   private readonly executable: string;
@@ -112,6 +113,7 @@ export class LocalSoftwareProcessLauncher implements WorkerLauncher {
   private readonly coordinatorUrl: string;
   private readonly environment: NodeJS.ProcessEnv;
   private readonly onExit: WorkerExitHandler;
+  private readonly logRoot: string | undefined;
   private active = false;
 
   constructor(
@@ -120,12 +122,14 @@ export class LocalSoftwareProcessLauncher implements WorkerLauncher {
     coordinatorUrl: string,
     environment: NodeJS.ProcessEnv = process.env,
     onExit: WorkerExitHandler = () => undefined,
+    logRoot?: string,
   ) {
     this.executable = executable;
     this.args = args;
     this.coordinatorUrl = coordinatorUrl.replace(/\/$/u, "");
     this.environment = environment;
     this.onExit = onExit;
+    this.logRoot = logRoot ? resolvePath(logRoot) : undefined;
   }
 
   async launch(request: LaunchRequest): Promise<WorkerHandle> {
@@ -137,11 +141,32 @@ export class LocalSoftwareProcessLauncher implements WorkerLauncher {
 
     let child: WorkerChild;
 
+    const logPath = this.logRoot
+      ? softwareWorkerLogPath(this.logRoot, request.task.id, request.attemptId)
+      : undefined;
+
+    let logDescriptor: number | undefined;
+
     try {
-      child = spawn(this.executable, this.args, {
-        env: softwareWorkerEnvironment(this.environment),
-        stdio: ["pipe", "inherit", "inherit"],
-      });
+      if (logPath) {
+        mkdirSync(dirname(logPath), { recursive: true, mode: 0o700 });
+        logDescriptor = openSync(logPath, "a", 0o600);
+        writeSync(
+          logDescriptor,
+          `\n[${new Date().toISOString()}] Software attempt ${request.attemptId} started\n`,
+        );
+      }
+
+      child =
+        logDescriptor === undefined
+          ? spawn(this.executable, this.args, {
+              env: softwareWorkerEnvironment(this.environment),
+              stdio: ["pipe", "inherit", "inherit"],
+            })
+          : spawn(this.executable, this.args, {
+              env: softwareWorkerEnvironment(this.environment),
+              stdio: ["pipe", logDescriptor, logDescriptor],
+            });
       child.once("exit", (code, signal) => {
         this.active = false;
         this.onExit({ code, signal }, request);
@@ -150,6 +175,10 @@ export class LocalSoftwareProcessLauncher implements WorkerLauncher {
     } catch (error) {
       this.active = false;
       throw error;
+    } finally {
+      if (logDescriptor !== undefined) {
+        closeSync(logDescriptor);
+      }
     }
 
     const taskId = encodeURIComponent(request.task.id);
@@ -167,6 +196,15 @@ export class LocalSoftwareProcessLauncher implements WorkerLauncher {
 
     return new SpawnedWorker(child, input);
   }
+}
+
+export function softwareWorkerLogPath(logRoot: string, taskId: string, attemptId: string): string {
+  return resolvePath(
+    logRoot,
+    `task-${encodeURIComponent(taskId)}`,
+    `attempt-${encodeURIComponent(attemptId)}`,
+    "software-worker.log",
+  );
 }
 
 export function softwareWorkerEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -187,8 +225,12 @@ class SpawnedWorker implements WorkerHandle {
   }
 
   async start(): Promise<void> {
+    if (!this.child.stdin) {
+      throw new Error("Software worker stdin is unavailable");
+    }
+
     await new Promise<void>((resolve, reject) => {
-      this.child.stdin.end(JSON.stringify(this.input), (error?: Error | null) => {
+      this.child.stdin?.end(JSON.stringify(this.input), (error?: Error | null) => {
         if (error) {
           reject(error);
 

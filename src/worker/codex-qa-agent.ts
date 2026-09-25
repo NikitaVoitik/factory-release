@@ -263,6 +263,7 @@ export function createQaPrompt(
     "- Default to the existing test@test.com QA account using PRODUCT_STAGING_QA_EMAIL and PRODUCT_STAGING_QA_PASSWORD when a shared staging account is appropriate. Never print, commit, or save the credentials in artifacts.",
     "- When a check needs an isolated account or must exercise signup, login verification, password reset, or another email-based auth flow, use the configured AgentMail MCP to create unique inboxes and read the resulting messages. Create as many isolated QA accounts as the check requires.",
     "- For subscription checks on local or staging Stripe test mode, use test card 4242 4242 4242 4242 with any future expiration date and any three-digit CVC. Never enter test card data into a production or live-mode checkout.",
+    "- The Render CLI is available for read-only service, deploy, and log diagnostics. Use non-interactive structured output when relevant; never deploy, restart, mutate environment variables, or otherwise change Render resources.",
     "",
     "Testing interface:",
     "- Redirect stdout and stderr from every background service into the runtime log directory.",
