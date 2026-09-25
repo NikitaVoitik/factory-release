@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launcher.ts";
+import type {
+  QaAgentInput,
+  QaWorkerProcessInput,
+} from "../dispatcher/local-qa-process-launcher.ts";
 import type { OutputCommandRunner } from "./command-runner.ts";
 import type { FinalizedQaArtifacts } from "./qa-artifacts.ts";
 import type { QaAgentReport, QaReport } from "./qa-report.ts";
@@ -17,7 +20,10 @@ describe("QA worker", () => {
 
     expect(fetchMock).toHaveBeenCalledWith(`http://coordinator.test/${outcome}`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        authorization: "Bearer worker-token",
+        "content-type": "application/json",
+      },
       body: JSON.stringify(qaReport(outcome)),
     });
   });
@@ -37,7 +43,10 @@ describe("QA worker", () => {
 
     expect(fetchMock).toHaveBeenCalledWith("http://coordinator.test/blocked", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        authorization: "Bearer worker-token",
+        "content-type": "application/json",
+      },
       body: JSON.stringify({
         outcome: "blocked",
         summary: "The QA agent failed before producing a valid report.",
@@ -57,6 +66,24 @@ describe("QA worker", () => {
         finalizeArtifacts: passthroughFinalizer,
       }),
     ).rejects.toThrow("Coordinator rejected QA worker result with status 409");
+  });
+
+  it("keeps the result credential out of the agent input", async () => {
+    let received: QaAgentInput | null = null;
+
+    await runQaWorker(qaInput(), {
+      agent: {
+        run: async (input) => {
+          received = input;
+
+          return qaAgentReport("passed");
+        },
+      },
+      fetch: vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 200 })),
+      finalizeArtifacts: passthroughFinalizer,
+    });
+
+    expect(received).not.toHaveProperty("authorization");
   });
 
   it("parses command outcomes and treats invalid output as blocked", async () => {
@@ -97,7 +124,10 @@ describe("QA worker", () => {
 
     expect(fetchMock).toHaveBeenCalledWith("http://coordinator.test/blocked", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        authorization: "Bearer worker-token",
+        "content-type": "application/json",
+      },
       body: JSON.stringify(blockedForEvidence),
     });
   });
@@ -152,7 +182,10 @@ describe("QA worker", () => {
       expect(finalizeArtifacts).not.toHaveBeenCalled();
       expect(fetchMock).toHaveBeenCalledWith("http://coordinator.test/blocked", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          authorization: "Bearer worker-token",
+          "content-type": "application/json",
+        },
         body: JSON.stringify({
           outcome: "blocked",
           summary:
@@ -211,7 +244,10 @@ describe("QA worker", () => {
 
       expect(fetchMock).toHaveBeenCalledWith(`http://coordinator.test/${outcome}`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          authorization: "Bearer worker-token",
+          "content-type": "application/json",
+        },
         body: JSON.stringify({
           ...qaAgentReport(outcome),
           evidencePackage: evidencePackage("incomplete"),
@@ -297,6 +333,7 @@ class RecordingOutputCommandRunner implements OutputCommandRunner {
 
 function qaInput(): QaWorkerProcessInput {
   return {
+    authorization: { bearerToken: "worker-token" },
     runtimeSelection: {
       client: "local",
       backend: "staging",

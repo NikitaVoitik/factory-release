@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { digestAttemptCredential } from "../attempt-credential.ts";
 import type { TaskInput } from "../tasks/task-input.ts";
 import type { Complexity } from "../task.ts";
 import type { QaReport } from "../worker/qa-report.ts";
@@ -12,6 +13,10 @@ import { TaskStore } from "./task-store.ts";
 const TASK_ID = "task-1";
 
 const NOW = "2026-04-20T10:00:00.000Z";
+
+const CREDENTIAL = "attempt-token";
+
+const CREDENTIAL_DIGEST = digestAttemptCredential(CREDENTIAL);
 
 describe("TaskStore", () => {
   it("receives a task and durably queues software work", () => {
@@ -392,17 +397,27 @@ describe("TaskStore", () => {
         claimId: "claim-2",
         status: "claimed",
       });
-      expect(store.startClaim("software-queue-1", "wrong-claim", "software-attempt-1", 2)).toEqual({
+      expect(
+        store.startClaim(
+          "software-queue-1",
+          "wrong-claim",
+          "software-attempt-1",
+          2,
+          CREDENTIAL_DIGEST,
+        ),
+      ).toEqual({
         accepted: false,
         reason: "queue_claim_mismatch",
       });
-      expect(store.startClaim("software-queue-1", "claim-2", "software-attempt-1", 1)).toEqual({
+      expect(
+        store.startClaim("software-queue-1", "claim-2", "software-attempt-1", 1, CREDENTIAL_DIGEST),
+      ).toEqual({
         accepted: false,
         reason: "version_mismatch",
       });
 
       const implementing = expectStored(
-        store.startClaim("software-queue-1", "claim-2", "software-attempt-1", 2),
+        store.startClaim("software-queue-1", "claim-2", "software-attempt-1", 2, CREDENTIAL_DIGEST),
       );
 
       expect(implementing).toMatchObject({
@@ -424,6 +439,42 @@ describe("TaskStore", () => {
           consumedAt: NOW,
         },
       ]);
+    });
+  });
+
+  it("authenticates a credential only for its own task, attempt, and work type", () => {
+    withStore(["software-queue-1", "software-queue-2", "claim-1", "claim-2"], ({ store }) => {
+      store.createTask("task-1", taskInput("S"));
+      store.createTask("task-2", taskInput("S"));
+
+      const firstClaim = expectClaim(store.claimNext());
+      expectStored(
+        store.startClaim(
+          firstClaim.id,
+          firstClaim.claimId,
+          "attempt-1",
+          firstClaim.taskVersion,
+          digestAttemptCredential("token-1"),
+        ),
+      );
+
+      const secondClaim = expectClaim(store.claimNext());
+      expectStored(
+        store.startClaim(
+          secondClaim.id,
+          secondClaim.claimId,
+          "attempt-2",
+          secondClaim.taskVersion,
+          digestAttemptCredential("token-2"),
+        ),
+      );
+
+      expect(store.authenticateAttempt("task-1", "attempt-1", "software", "token-1")).toBe(true);
+      expect(store.authenticateAttempt("task-2", "attempt-2", "software", "token-1")).toBe(false);
+      expect(store.authenticateAttempt("task-1", "attempt-1", "qa", "token-1")).toBe(false);
+      expect(store.authenticateAttempt("task-1", "attempt-1", "software", "wrong-token")).toBe(
+        false,
+      );
     });
   });
 
@@ -497,6 +548,7 @@ describe("TaskStore", () => {
           { version: 11, filename: "011_notion_qa_status_semantics.sql" },
           { version: 12, filename: "012_notion_qa_failed_trigger.sql" },
           { version: 13, filename: "013_task_external_id.sql" },
+          { version: 14, filename: "014_attempt_credentials.sql" },
         ]);
       } finally {
         reopened.$client.close();
@@ -584,7 +636,7 @@ describe("TaskStore", () => {
     }
   });
 
-  it("migrates existing consumed queue entries without breaking their references", () => {
+  it("retires a pre-auth running attempt without breaking its queue reference", () => {
     const directory = mkdtempSync(join(tmpdir(), "product-factory-migration-test-"));
     const databasePath = join(directory, "factory.sqlite");
     const legacy = new BetterSqlite3(databasePath);
@@ -634,15 +686,179 @@ describe("TaskStore", () => {
         {
           id: "software-attempt-1",
           queueEntryId: "software-queue-1",
-          status: "running",
+          status: "failed",
         },
       ]);
+      expect(store.getTask(TASK_ID)).toMatchObject({
+        version: 4,
+        state: "blocked",
+        activeAttempt: null,
+      });
+      expect(store.getTaskHistory(TASK_ID).at(-1)).toMatchObject({
+        eventType: "software.failed",
+        attemptId: "software-attempt-1",
+      });
+      expect(store.authenticateAttempt(TASK_ID, "software-attempt-1", "software", CREDENTIAL)).toBe(
+        false,
+      );
       expect(
         migrated.$client.prepare<[], { table: string }>("PRAGMA foreign_key_check").all(),
       ).toEqual([]);
       expect(foreignKeysEnabled(migrated)).toBe(1);
     } finally {
       migrated.$client.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("retires version-13 software and QA attempts while preserving linked records", () => {
+    const directory = mkdtempSync(join(tmpdir(), "product-factory-migration-test-"));
+    const databasePath = join(directory, "factory.sqlite");
+    createVersionThirteenDatabaseWithActiveAttempts(databasePath);
+
+    try {
+      const migrated = openFactoryDatabase(databasePath);
+
+      try {
+        const store = new TaskStore(migrated);
+
+        expect(store.getTask(TASK_ID)).toMatchObject({
+          state: "blocked",
+          version: 4,
+          activeAttempt: null,
+        });
+        expect(store.getAttempts(TASK_ID)).toMatchObject([
+          { id: "software-attempt-1", status: "failed" },
+        ]);
+        expect(store.getTaskHistory(TASK_ID).at(-1)).toMatchObject({
+          eventType: "software.failed",
+          attemptId: "software-attempt-1",
+        });
+        expect(store.getTask("qa-task")).toMatchObject({
+          state: "blocked",
+          version: 7,
+          activeAttempt: null,
+        });
+        expect(store.getAttempts("qa-task")).toMatchObject([
+          { id: "previous-qa-attempt", status: "succeeded" },
+          { id: "qa-attempt-1", status: "blocked" },
+        ]);
+        expect(store.getTaskHistory("qa-task").at(-1)).toMatchObject({
+          eventType: "qa.blocked",
+          attemptId: "qa-attempt-1",
+        });
+        expect(migrated.$client.prepare("SELECT attempt_id FROM qa_reports").all()).toEqual([
+          { attempt_id: "previous-qa-attempt" },
+        ]);
+        expect(
+          migrated.$client
+            .prepare("SELECT attempt_id FROM pull_requests WHERE attempt_id IS NOT NULL")
+            .all(),
+        ).toEqual([{ attempt_id: "software-attempt-1" }]);
+        expect(migrated.$client.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+      } finally {
+        migrated.$client.close();
+      }
+
+      const reopened = openFactoryDatabase(databasePath);
+
+      try {
+        const store = new TaskStore(reopened);
+
+        expect(
+          store.getTaskHistory(TASK_ID).filter((entry) => entry.eventType === "software.failed"),
+        ).toHaveLength(1);
+        expect(
+          store.getTaskHistory("qa-task").filter((entry) => entry.eventType === "qa.blocked"),
+        ).toHaveLength(1);
+        expect(store.retrySoftware(TASK_ID).accepted).toBe(true);
+      } finally {
+        reopened.$client.close();
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses to silently leave an inconsistent pre-auth attempt running", () => {
+    const directory = mkdtempSync(join(tmpdir(), "product-factory-migration-test-"));
+    const databasePath = join(directory, "factory.sqlite");
+    createVersionThirteenDatabaseWithActiveAttempts(databasePath);
+    const legacy = new BetterSqlite3(databasePath);
+
+    try {
+      legacy.exec(`UPDATE tasks SET state = 'received' WHERE id = '${TASK_ID}'`);
+    } finally {
+      legacy.close();
+    }
+
+    try {
+      expect(() => openFactoryDatabase(databasePath)).toThrow(
+        "Could not retire pre-auth attempt software-attempt-1: invalid_transition",
+      );
+
+      const inspected = new BetterSqlite3(databasePath);
+
+      try {
+        expect(inspected.prepare("SELECT state FROM tasks WHERE id = 'qa-task'").get()).toEqual({
+          state: "in_qa",
+        });
+        expect(
+          inspected.prepare("SELECT status FROM attempts WHERE id = 'qa-attempt-1'").get(),
+        ).toEqual({ status: "running" });
+        expect(
+          inspected
+            .prepare("SELECT event_type FROM transitions WHERE attempt_id = 'qa-attempt-1'")
+            .all(),
+        ).toEqual([]);
+      } finally {
+        inspected.close();
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps authenticated running attempts active across database opens", () => {
+    const directory = mkdtempSync(join(tmpdir(), "product-factory-reopen-test-"));
+    const databasePath = join(directory, "factory.sqlite");
+    const first = openFactoryDatabase(databasePath);
+
+    try {
+      const store = new TaskStore(
+        first,
+        createIdSequence(["software-queue-1", "claim-1"]),
+        () => NOW,
+      );
+
+      store.createTask(TASK_ID, taskInput("M"));
+      const claim = expectClaim(store.claimNext());
+
+      expectStored(
+        store.startClaim(claim.id, claim.claimId, "software-attempt-1", 2, CREDENTIAL_DIGEST),
+      );
+    } finally {
+      first.$client.close();
+    }
+
+    try {
+      const reopened = openFactoryDatabase(databasePath);
+
+      try {
+        const store = new TaskStore(reopened);
+
+        expect(store.getTask(TASK_ID)).toMatchObject({
+          state: "implementing",
+          activeAttempt: { id: "software-attempt-1" },
+        });
+        expect(
+          store.authenticateAttempt(TASK_ID, "software-attempt-1", "software", CREDENTIAL),
+        ).toBe(true);
+        expect(store.getTaskHistory(TASK_ID)).toHaveLength(3);
+      } finally {
+        reopened.$client.close();
+      }
+    } finally {
       rmSync(directory, { recursive: true, force: true });
     }
   });
@@ -809,6 +1025,58 @@ function createVersionEightDatabase(databasePath: string): void {
   }
 }
 
+function createVersionThirteenDatabaseWithActiveAttempts(databasePath: string): void {
+  createVersionEightDatabase(databasePath);
+  const database = new BetterSqlite3(databasePath);
+
+  const migrations = [
+    "009_notion_trigger_events.sql",
+    "010_notion_poll_watermark.sql",
+    "011_notion_qa_status_semantics.sql",
+    "012_notion_qa_failed_trigger.sql",
+    "013_task_external_id.sql",
+  ];
+
+  try {
+    database.pragma("foreign_keys = OFF");
+
+    for (const [index, filename] of migrations.entries()) {
+      database.exec(readFileSync(new URL(`./migrations/${filename}`, import.meta.url), "utf8"));
+      database
+        .prepare("INSERT INTO schema_migrations (version, filename, applied_at) VALUES (?, ?, ?)")
+        .run(index + 9, filename, NOW);
+    }
+
+    database.pragma("foreign_keys = ON");
+    database.exec(`
+      UPDATE tasks SET state = 'implementing', version = 3 WHERE id = '${TASK_ID}';
+      INSERT INTO tasks (
+        id, complexity, state, version, created_at, updated_at,
+        source, title, description, task_types
+      ) VALUES ('qa-task', 'M', 'in_qa', 6, '${NOW}', '${NOW}', 'cli', 'QA task', 'Test', '[]');
+      INSERT INTO queue_entries (
+        id, task_id, work_type, status, claim_id, created_at, claimed_at, consumed_at
+      ) VALUES
+        ('software-queue-1', '${TASK_ID}', 'software', 'consumed', 'claim-1', '${NOW}', '${NOW}', '${NOW}'),
+        ('qa-queue-1', 'qa-task', 'qa', 'consumed', 'claim-2', '${NOW}', '${NOW}', '${NOW}'),
+        ('prior-queue', 'qa-task', 'qa', 'consumed', 'claim-3', '${NOW}', '${NOW}', '${NOW}');
+      INSERT INTO attempts (
+        id, task_id, queue_entry_id, work_type, status, started_at, finished_at
+      ) VALUES
+        ('software-attempt-1', '${TASK_ID}', 'software-queue-1', 'software', 'running', '${NOW}', NULL),
+        ('qa-attempt-1', 'qa-task', 'qa-queue-1', 'qa', 'running', '${NOW}', NULL),
+        ('previous-qa-attempt', 'qa-task', 'prior-queue', 'qa', 'succeeded', '${NOW}', '${NOW}');
+      INSERT INTO qa_reports (attempt_id, task_id, report_json, created_at)
+        VALUES ('previous-qa-attempt', 'qa-task', '{}', '${NOW}');
+      INSERT INTO pull_requests (task_id, attempt_id, kind, repository, branch, url, created_at)
+        VALUES ('${TASK_ID}', 'software-attempt-1', 'publication', 'client',
+          'factory/task-1', 'https://github.com/example-org/client/pull/43', '${NOW}');
+    `);
+  } finally {
+    database.close();
+  }
+}
+
 function createIdSequence(ids: readonly string[]): () => string {
   let index = 0;
 
@@ -866,7 +1134,9 @@ function qaReport(outcome: "passed" | "failed" | "blocked"): QaReport {
 function startNext(store: TaskStore, version: number, attemptId: string) {
   const claim = expectClaim(store.claimNext());
 
-  return expectStored(store.startClaim(claim.id, claim.claimId, attemptId, version));
+  return expectStored(
+    store.startClaim(claim.id, claim.claimId, attemptId, version, CREDENTIAL_DIGEST),
+  );
 }
 
 function expectClaim(claim: ReturnType<TaskStore["claimNext"]>) {

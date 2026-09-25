@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { digestAttemptCredential } from "../attempt-credential.ts";
 import { openFactoryDatabase, type FactoryDatabase } from "../persistence/database.ts";
 import { TaskStore } from "../persistence/task-store.ts";
 import type { TaskInput } from "../tasks/task-input.ts";
@@ -11,6 +12,7 @@ import {
   failActiveAttemptOnWorkerExit,
   LocalDispatcher,
   type LaunchRequest,
+  type WorkerAuthorization,
   type WorkerHandle,
   type WorkerLauncher,
 } from "./local-dispatcher.ts";
@@ -36,7 +38,7 @@ describe("LocalDispatcher", () => {
   it("launches software work and records its running attempt", async () => {
     await withFixture(
       ["software-queue-1", "claim-1"],
-      async ({ qaLauncher, softwareLauncher, store }) => {
+      async ({ database, qaLauncher, softwareLauncher, store }) => {
         store.createTask("task-1", taskInput("M"));
 
         const dispatcher = new LocalDispatcher(
@@ -44,6 +46,7 @@ describe("LocalDispatcher", () => {
           softwareLauncher,
           qaLauncher,
           createIdSequence(["software-attempt-1"]),
+          () => "software-token",
         );
 
         const result = await dispatcher.dispatchNext();
@@ -68,6 +71,7 @@ describe("LocalDispatcher", () => {
           },
         ]);
         expect(qaLauncher.requests).toEqual([]);
+        expect(softwareLauncher.authorizations).toEqual([{ bearerToken: "software-token" }]);
         expect(store.getAttempts("task-1")).toMatchObject([
           {
             id: "software-attempt-1",
@@ -75,6 +79,17 @@ describe("LocalDispatcher", () => {
             workType: "software",
           },
         ]);
+        expect(store.getAttempts("task-1")[0]).not.toHaveProperty("credentialDigest");
+        expect(
+          database.$client
+            .prepare<[string], { credential_digest: string }>(
+              "SELECT credential_digest FROM attempts WHERE id = ?",
+            )
+            .get("software-attempt-1"),
+        ).toEqual({
+          credential_digest: digestAttemptCredential("software-token"),
+        });
+        expect(database.$client.serialize().includes("software-token")).toBe(false);
       },
     );
   });
@@ -121,6 +136,7 @@ describe("LocalDispatcher", () => {
             softwareClaim.claimId,
             "software-attempt-1",
             softwareClaim.taskVersion,
+            "0000000000000000000000000000000000000000000000000000000000000000",
           ),
         );
         expectStarted(
@@ -179,6 +195,7 @@ describe("LocalDispatcher", () => {
             softwareClaim.claimId,
             "software-attempt-1",
             softwareClaim.taskVersion,
+            "0".repeat(64),
           ),
         );
         expectStarted(
@@ -191,7 +208,13 @@ describe("LocalDispatcher", () => {
         const qaClaim = expectClaim(store.claimNext());
 
         expectStarted(
-          store.startClaim(qaClaim.id, qaClaim.claimId, "qa-attempt-1", qaClaim.taskVersion),
+          store.startClaim(
+            qaClaim.id,
+            qaClaim.claimId,
+            "qa-attempt-1",
+            qaClaim.taskVersion,
+            "0".repeat(64),
+          ),
         );
         expect(store.finishQaAttempt("task-1", "qa-attempt-1", failedQaReport()).accepted).toBe(
           true,
@@ -352,14 +375,16 @@ type LaunchObserver = (request: LaunchRequest) => void;
 
 class RecordingLauncher implements WorkerLauncher {
   readonly requests: LaunchRequest[] = [];
+  readonly authorizations: WorkerAuthorization[] = [];
   abortCount = 0;
   failure: Error | null = null;
   startFailure: Error | null = null;
   beforeFailure: LaunchObserver | null = null;
   afterLaunch: LaunchObserver | null = null;
 
-  async launch(request: LaunchRequest): Promise<WorkerHandle> {
+  async launch(request: LaunchRequest, authorization: WorkerAuthorization): Promise<WorkerHandle> {
     this.requests.push(request);
+    this.authorizations.push(authorization);
 
     if (this.failure) {
       this.beforeFailure?.(request);

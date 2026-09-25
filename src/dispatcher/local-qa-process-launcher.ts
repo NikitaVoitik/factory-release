@@ -4,7 +4,12 @@ import type { Writable } from "node:stream";
 import { text } from "node:stream/consumers";
 import * as v from "valibot";
 import { RUNTIME_SELECTION_SCHEMA, type RuntimeSelection } from "../runtime-selection.ts";
-import type { LaunchRequest, WorkerHandle, WorkerLauncher } from "./local-dispatcher.ts";
+import type {
+  LaunchRequest,
+  WorkerAuthorization,
+  WorkerHandle,
+  WorkerLauncher,
+} from "./local-dispatcher.ts";
 import { sanitizeWorkerEnvironment } from "./worker-environment.ts";
 import {
   WORKER_LAUNCH_REQUEST_SCHEMA,
@@ -13,6 +18,9 @@ import {
 
 export const QA_WORKER_PROCESS_INPUT_SCHEMA = v.object({
   request: WORKER_LAUNCH_REQUEST_SCHEMA,
+  authorization: v.object({
+    bearerToken: v.pipe(v.string(), v.nonEmpty()),
+  }),
   runtimeSelection: RUNTIME_SELECTION_SCHEMA,
   artifactDirectory: v.string(),
   resultUrls: v.object({
@@ -24,6 +32,7 @@ export const QA_WORKER_PROCESS_INPUT_SCHEMA = v.object({
 
 export interface QaWorkerProcessInput {
   readonly request: LaunchRequest;
+  readonly authorization: WorkerAuthorization;
   readonly runtimeSelection: RuntimeSelection;
   readonly artifactDirectory: string;
   readonly resultUrls: {
@@ -34,6 +43,8 @@ export interface QaWorkerProcessInput {
 }
 
 export const QA_PROCESS_GROUP_LEADER_ENV = "FACTORY_QA_PROCESS_GROUP_LEADER";
+
+export type QaAgentInput = Omit<QaWorkerProcessInput, "authorization">;
 
 type WorkerChild = ChildProcessByStdio<Writable, null, null>;
 
@@ -64,7 +75,7 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
     this.onExit = onExit;
   }
 
-  async launch(request: LaunchRequest): Promise<WorkerHandle> {
+  async launch(request: LaunchRequest, authorization: WorkerAuthorization): Promise<WorkerHandle> {
     if (process.platform === "win32") {
       throw new Error("Local QA workers require a POSIX operating system");
     }
@@ -99,6 +110,7 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
 
     return new SpawnedQaWorker(child, {
       request,
+      authorization,
       runtimeSelection: qaRuntimeSelection(request, this.runtimeSelection),
       artifactDirectory: qaArtifactDirectory(this.artifactRoot, request.task.id, request.attemptId),
       resultUrls: {

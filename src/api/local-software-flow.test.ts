@@ -8,6 +8,7 @@ import { runCli } from "../cli/run-cli.ts";
 import {
   LocalDispatcher,
   type LaunchRequest,
+  type WorkerAuthorization,
   type WorkerHandle,
   type WorkerLauncher,
 } from "../dispatcher/local-dispatcher.ts";
@@ -219,12 +220,12 @@ describe("local software and QA flow", () => {
 class DelegatingLauncher implements WorkerLauncher {
   delegate: WorkerLauncher | null = null;
 
-  async launch(request: LaunchRequest): Promise<WorkerHandle> {
+  async launch(request: LaunchRequest, authorization: WorkerAuthorization): Promise<WorkerHandle> {
     if (!this.delegate) {
       throw new Error("Software launcher is not configured");
     }
 
-    return this.delegate.launch(request);
+    return this.delegate.launch(request, authorization);
   }
 }
 

@@ -264,7 +264,13 @@ describe("CoordinatorRunner", () => {
         throw new Error("Expected software claim");
       }
 
-      store.startClaim(claim.id, claim.claimId, "software-attempt", claim.taskVersion);
+      store.startClaim(
+        claim.id,
+        claim.claimId,
+        "software-attempt",
+        claim.taskVersion,
+        "0".repeat(64),
+      );
       store.finishSoftwareAttempt("task", "software-attempt", {
         outcome: "prepped",
         publications: [

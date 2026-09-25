@@ -14,9 +14,11 @@ import {
 describe("local software worker process", () => {
   it("waits for the durable start signal and reports a successful agent", async () => {
     const resultPaths: string[] = [];
+    const authorizationHeaders: Array<string | undefined> = [];
 
     const callbackServer = createServer((request, response) => {
       resultPaths.push(request.url ?? "");
+      authorizationHeaders.push(request.headers.authorization);
       response.writeHead(200).end();
     });
 
@@ -58,10 +60,11 @@ describe("local software worker process", () => {
     );
 
     try {
-      const worker = await launcher.launch(launchRequest());
+      const authorization = { bearerToken: "worker-token" };
+      const worker = await launcher.launch(launchRequest(), authorization);
 
       expect(resultPaths).toEqual([]);
-      await expect(launcher.launch(launchRequest())).rejects.toThrow(
+      await expect(launcher.launch(launchRequest(), authorization)).rejects.toThrow(
         "The local software worker is already running",
       );
 
@@ -74,6 +77,7 @@ describe("local software worker process", () => {
           "utf8",
         ),
       ).toContain("durable diagnostic");
+      expect(authorizationHeaders).toEqual(["Bearer worker-token"]);
     } finally {
       rmSync(logRoot, { recursive: true, force: true });
       await new Promise<void>((resolve, reject) => {

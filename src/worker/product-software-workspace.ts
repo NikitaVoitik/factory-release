@@ -1,6 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import type { SoftwareWorkerProcessInput } from "../dispatcher/local-software-process-launcher.ts";
+import type { SoftwareAgentInput } from "../dispatcher/local-software-process-launcher.ts";
 import { SOFTWARE_REPOSITORIES, type SoftwareRepositoryName } from "../tasks/repositories.ts";
 import { SpawnCommandRunner, type OutputCommandRunner } from "./command-runner.ts";
 import {
@@ -20,7 +20,7 @@ export interface PreparedSoftwareWorkspace {
 }
 
 export interface SoftwareWorkspace {
-  prepare(input: SoftwareWorkerProcessInput): Promise<PreparedSoftwareWorkspace>;
+  prepare(input: SoftwareAgentInput): Promise<PreparedSoftwareWorkspace>;
   changed(workspace: PreparedSoftwareWorkspace): Promise<readonly SoftwareRepositoryName[]>;
 }
 
@@ -41,7 +41,7 @@ export class ProductSoftwareWorkspace implements SoftwareWorkspace {
     this.commandRunner = commandRunner;
   }
 
-  async prepare(input: SoftwareWorkerProcessInput): Promise<PreparedSoftwareWorkspace> {
+  async prepare(input: SoftwareAgentInput): Promise<PreparedSoftwareWorkspace> {
     await mkdir(this.path, { recursive: true });
 
     const entries = await Promise.all(
@@ -110,7 +110,7 @@ export class ProductSoftwareWorkspace implements SoftwareWorkspace {
 
 function startingPullRequest(
   repository: SoftwareRepositoryName,
-  pullRequests: SoftwareWorkerProcessInput["request"]["task"]["pullRequests"],
+  pullRequests: SoftwareAgentInput["request"]["task"]["pullRequests"],
 ): (typeof pullRequests)[number] | null {
   const matching = pullRequests.filter((pullRequest) => pullRequest.repository === repository);
   const published = matching.findLast((pullRequest) => pullRequest.published);

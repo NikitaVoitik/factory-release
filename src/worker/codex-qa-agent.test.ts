@@ -364,6 +364,7 @@ function resolvedRuntime() {
 
 function qaInput(): QaWorkerProcessInput {
   return {
+    authorization: { bearerToken: "worker-token" },
     runtimeSelection: {
       client: "local",
       backend: "staging",

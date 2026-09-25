@@ -3,7 +3,12 @@ import { closeSync, mkdirSync, openSync, writeSync } from "node:fs";
 import { dirname, resolve as resolvePath } from "node:path";
 import * as v from "valibot";
 import { QA_REPORT_SCHEMA } from "../worker/qa-report.ts";
-import type { LaunchRequest, WorkerHandle, WorkerLauncher } from "./local-dispatcher.ts";
+import type {
+  LaunchRequest,
+  WorkerAuthorization,
+  WorkerHandle,
+  WorkerLauncher,
+} from "./local-dispatcher.ts";
 import { sanitizeWorkerEnvironment } from "./worker-environment.ts";
 
 export const WORKER_LAUNCH_REQUEST_SCHEMA = v.object({
@@ -83,6 +88,9 @@ export const WORKER_LAUNCH_REQUEST_SCHEMA = v.object({
 
 export const SOFTWARE_WORKER_PROCESS_INPUT_SCHEMA = v.object({
   request: WORKER_LAUNCH_REQUEST_SCHEMA,
+  authorization: v.object({
+    bearerToken: v.pipe(v.string(), v.nonEmpty()),
+  }),
   resultUrls: v.object({
     failed: v.string(),
     prepped: v.string(),
@@ -92,12 +100,15 @@ export const SOFTWARE_WORKER_PROCESS_INPUT_SCHEMA = v.object({
 
 export interface SoftwareWorkerProcessInput {
   readonly request: LaunchRequest;
+  readonly authorization: WorkerAuthorization;
   readonly resultUrls: {
     readonly failed: string;
     readonly prepped: string;
     readonly publication?: string;
   };
 }
+
+export type SoftwareAgentInput = Omit<SoftwareWorkerProcessInput, "authorization">;
 
 export interface WorkerExit {
   readonly code: number | null;
@@ -133,7 +144,7 @@ export class LocalSoftwareProcessLauncher implements WorkerLauncher {
     this.logRoot = logRoot ? resolvePath(logRoot) : undefined;
   }
 
-  async launch(request: LaunchRequest): Promise<WorkerHandle> {
+  async launch(request: LaunchRequest, authorization: WorkerAuthorization): Promise<WorkerHandle> {
     if (this.active) {
       throw new Error("The local software worker is already running");
     }
@@ -188,6 +199,7 @@ export class LocalSoftwareProcessLauncher implements WorkerLauncher {
 
     const input: SoftwareWorkerProcessInput = {
       request,
+      authorization,
       resultUrls: {
         failed: `${resultBase}/failed`,
         prepped: `${resultBase}/prepped`,

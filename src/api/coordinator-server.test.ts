@@ -7,6 +7,7 @@ import { runCli } from "../cli/run-cli.ts";
 import {
   LocalDispatcher,
   type LaunchRequest,
+  type WorkerAuthorization,
   type WorkerHandle,
   type WorkerLauncher,
 } from "../dispatcher/local-dispatcher.ts";
@@ -187,8 +188,8 @@ describe("coordinator task API", () => {
       await expect(missingTask.json()).resolves.toEqual({ error: "task_not_found" });
       expect(missingQaReport.status).toBe(404);
       await expect(missingQaReport.json()).resolves.toEqual({ error: "qa_report_not_found" });
-      expect(invalidQaReport.status).toBe(400);
-      await expect(invalidQaReport.json()).resolves.toEqual({ error: "invalid_qa_report" });
+      expect(invalidQaReport.status).toBe(401);
+      await expect(invalidQaReport.json()).resolves.toEqual({ error: "worker_unauthorized" });
       expect(getCollection.status).toBe(404);
       expect(postItem.status).toBe(404);
       expect(postOtherRoute.status).toBe(404);
@@ -431,24 +432,78 @@ describe("coordinator task API", () => {
             },
           },
         ]);
+        expect(softwareLauncher.authorizations).toEqual([{ bearerToken: "worker-token-1" }]);
+
+        const unauthorizedPublication = await fetch(
+          `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/prepped`,
+          jsonRequest({
+            publications: [
+              {
+                repository: "client",
+                branch: "factory/task-1",
+                url: "https://github.com/example-org/client/pull/42",
+              },
+            ],
+          }),
+        );
+
+        const incorrectCredential = await fetch(
+          `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/prepped`,
+          workerJsonRequest(
+            {
+              publications: [
+                {
+                  repository: "client",
+                  branch: "factory/task-1",
+                  url: "https://github.com/example-org/client/pull/42",
+                },
+              ],
+            },
+            "wrong-token",
+          ),
+        );
+
+        const malformedCredential = await fetch(
+          `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/prepped`,
+          {
+            method: "POST",
+            headers: { authorization: "Basic worker-token-1", "content-type": "application/json" },
+            body: "{}",
+          },
+        );
+
+        expect(unauthorizedPublication.status).toBe(401);
+        expect(unauthorizedPublication.headers.get("www-authenticate")).toBe("Bearer");
+        await expect(unauthorizedPublication.json()).resolves.toEqual({
+          error: "worker_unauthorized",
+        });
+        expect(incorrectCredential.status).toBe(401);
+        expect(malformedCredential.status).toBe(401);
+        expect(store.getTask("task-1")).toMatchObject({
+          state: "implementing",
+          activeAttempt: { id: "software-attempt-1" },
+        });
 
         const missingPublication = await fetch(
           `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/prepped`,
-          { method: "POST" },
+          authorizedPost("worker-token-1"),
         );
 
         const malformedPublication = await fetch(
           `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/prepped`,
           {
             method: "POST",
-            headers: { "content-type": "application/json" },
+            headers: {
+              authorization: "Bearer worker-token-1",
+              "content-type": "application/json",
+            },
             body: "{",
           },
         );
 
         const invalidPublication = await fetch(
           `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/prepped`,
-          jsonRequest({
+          workerJsonRequest({
             publications: [{ repository: "client", branch: "", url: "not a URL" }],
           }),
         );
@@ -462,12 +517,33 @@ describe("coordinator task API", () => {
 
         const invalidProgress = await fetch(
           `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/publications`,
-          jsonRequest({ repository: "unknown", branch: "factory/task-1", url: "not a URL" }),
+          workerJsonRequest({ repository: "unknown", branch: "factory/task-1", url: "not a URL" }),
+        );
+
+        const unauthorizedProgress = await fetch(
+          `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/publications`,
+          jsonRequest({
+            repository: "client",
+            branch: "factory/task-1",
+            url: "https://github.com/example-org/client/pull/42",
+          }),
+        );
+
+        const wrongCredentialProgress = await fetch(
+          `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/publications`,
+          workerJsonRequest(
+            {
+              repository: "client",
+              branch: "factory/task-1",
+              url: "https://github.com/example-org/client/pull/42",
+            },
+            "wrong-token",
+          ),
         );
 
         const mismatchedProgress = await fetch(
           `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/publications`,
-          jsonRequest({
+          workerJsonRequest({
             repository: "client",
             branch: "factory/task-1",
             url: "https://github.com/example-org/server/pull/42",
@@ -476,7 +552,7 @@ describe("coordinator task API", () => {
 
         const wrongBranchProgress = await fetch(
           `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/publications`,
-          jsonRequest({
+          workerJsonRequest({
             repository: "client",
             branch: "factory/another-task",
             url: "https://github.com/example-org/client/pull/42",
@@ -485,7 +561,7 @@ describe("coordinator task API", () => {
 
         const publicationProgress = await fetch(
           `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/publications`,
-          jsonRequest({
+          workerJsonRequest({
             repository: "client",
             branch: "factory/task-1",
             url: "https://github.com/example-org/client/pull/42",
@@ -494,7 +570,7 @@ describe("coordinator task API", () => {
 
         const wrongProgressAttempt = await fetch(
           `${apiUrl}/tasks/task-1/software-attempts/wrong-attempt/publications`,
-          jsonRequest({
+          workerJsonRequest({
             repository: "server",
             branch: "factory/task-1",
             url: "https://github.com/example-org/server/pull/43",
@@ -502,14 +578,16 @@ describe("coordinator task API", () => {
         );
 
         expect(invalidProgress.status).toBe(400);
+        expect(unauthorizedProgress.status).toBe(401);
+        expect(wrongCredentialProgress.status).toBe(401);
         expect(mismatchedProgress.status).toBe(400);
         expect(wrongBranchProgress.status).toBe(400);
         expect(publicationProgress.status).toBe(200);
-        expect(wrongProgressAttempt.status).toBe(409);
+        expect(wrongProgressAttempt.status).toBe(401);
 
         const prepared = await fetch(
           `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/prepped`,
-          jsonRequest({
+          workerJsonRequest({
             publications: [
               {
                 repository: "client",
@@ -539,6 +617,31 @@ describe("coordinator task API", () => {
         expect(store.getAttempts("task-1")).toMatchObject([
           { id: "software-attempt-1", status: "succeeded" },
         ]);
+
+        const duplicate = await fetch(
+          `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/prepped`,
+          workerJsonRequest({
+            publications: [
+              {
+                repository: "client",
+                branch: "factory/task-1",
+                url: "https://github.com/example-org/client/pull/42",
+              },
+            ],
+          }),
+        );
+
+        const latePublication = await fetch(
+          `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/publications`,
+          workerJsonRequest({
+            repository: "client",
+            branch: "factory/task-1",
+            url: "https://github.com/example-org/client/pull/42",
+          }),
+        );
+
+        expect(duplicate.status).toBe(409);
+        expect(latePublication.status).toBe(409);
       },
       ["software-attempt-1"],
     );
@@ -561,7 +664,7 @@ describe("coordinator task API", () => {
 
         const wrongAttempt = await fetch(
           `${apiUrl}/tasks/task-1/software-attempts/wrong-attempt/prepped`,
-          jsonRequest({
+          workerJsonRequest({
             publications: [
               {
                 repository: "client",
@@ -574,22 +677,22 @@ describe("coordinator task API", () => {
 
         const failed = await fetch(
           `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/failed`,
-          { method: "POST" },
+          authorizedPost("worker-token-1"),
         );
 
         const missingTask = await fetch(
           `${apiUrl}/tasks/missing/software-attempts/software-attempt-1/failed`,
-          { method: "POST" },
+          authorizedPost("worker-token-1"),
         );
 
-        expect(wrongAttempt.status).toBe(409);
-        await expect(wrongAttempt.json()).resolves.toEqual({ error: "attempt_mismatch" });
+        expect(wrongAttempt.status).toBe(401);
+        await expect(wrongAttempt.json()).resolves.toEqual({ error: "worker_unauthorized" });
         expect(failed.status).toBe(200);
         await expect(failed.json()).resolves.toMatchObject({
           task: { id: "task-1", state: "blocked" },
         });
-        expect(missingTask.status).toBe(404);
-        await expect(missingTask.json()).resolves.toEqual({ error: "task_not_found" });
+        expect(missingTask.status).toBe(401);
+        await expect(missingTask.json()).resolves.toEqual({ error: "worker_unauthorized" });
 
         const retried = await fetch(`${apiUrl}/tasks/task-1/software-retry`, {
           method: "POST",
@@ -645,6 +748,7 @@ async function withServer(
     softwareLauncher,
     new RecordingLauncher(),
     createIdSequence(attemptIds),
+    createCredentialSequence(attemptIds.length),
   );
 
   const server = createCoordinatorServer(
@@ -685,9 +789,11 @@ async function withServer(
 
 class RecordingLauncher implements WorkerLauncher {
   readonly requests: LaunchRequest[] = [];
+  readonly authorizations: WorkerAuthorization[] = [];
 
-  async launch(request: LaunchRequest): Promise<WorkerHandle> {
+  async launch(request: LaunchRequest, authorization: WorkerAuthorization): Promise<WorkerHandle> {
     this.requests.push(request);
+    this.authorizations.push(authorization);
 
     return {
       abort: () => undefined,
@@ -726,6 +832,30 @@ function jsonRequest(body: JsonRequestBody): RequestInit {
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   };
+}
+
+function workerJsonRequest(body: JsonRequestBody, credential = "worker-token-1"): RequestInit {
+  return {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${credential}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify(body),
+  };
+}
+
+function authorizedPost(credential: string): RequestInit {
+  return {
+    method: "POST",
+    headers: { authorization: `Bearer ${credential}` },
+  };
+}
+
+function createCredentialSequence(count: number): () => string {
+  return createIdSequence(
+    Array.from({ length: count }, (_, index) => `worker-token-${String(index + 1)}`),
+  );
 }
 
 function createIdSequence(ids: readonly string[]): () => string {

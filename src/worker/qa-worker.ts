@@ -3,6 +3,7 @@ import { text } from "node:stream/consumers";
 import * as v from "valibot";
 import {
   QA_WORKER_PROCESS_INPUT_SCHEMA,
+  type QaAgentInput,
   type QaWorkerProcessInput,
 } from "../dispatcher/local-qa-process-launcher.ts";
 import { SpawnCommandRunner, type OutputCommandRunner } from "./command-runner.ts";
@@ -16,7 +17,7 @@ import type { FinalizedQaArtifacts } from "./qa-artifacts.ts";
 import { stopQaProcessGroupMembers } from "./qa-process-cleanup.ts";
 
 export interface QaAgent {
-  run(input: QaWorkerProcessInput): Promise<QaAgentReport>;
+  run(input: QaAgentInput): Promise<QaAgentReport>;
 }
 
 export interface QaWorkerDependencies {
@@ -37,7 +38,8 @@ export async function runQaWorker(
   let verdict: QaAgentReport;
 
   try {
-    verdict = await dependencies.agent.run(input);
+    const { authorization: _authorization, ...agentInput } = input;
+    verdict = await dependencies.agent.run(agentInput);
   } catch {
     verdict = createBlockedQaReport("The QA agent failed before producing a valid report.");
   }
@@ -93,7 +95,10 @@ export async function runQaWorker(
 
   const response = await dependencies.fetch(input.resultUrls[deliveryReport.outcome], {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: {
+      authorization: `Bearer ${input.authorization.bearerToken}`,
+      "content-type": "application/json",
+    },
     body: JSON.stringify(deliveryReport),
   });
 
@@ -121,7 +126,7 @@ export class CommandQaAgent implements QaAgent {
     this.commandRunner = commandRunner;
   }
 
-  async run(input: QaWorkerProcessInput): Promise<QaAgentReport> {
+  async run(input: QaAgentInput): Promise<QaAgentReport> {
     const output = await this.commandRunner.read(this.executable, this.args, JSON.stringify(input));
 
     try {

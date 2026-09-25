@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
-import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launcher.ts";
+import type { QaAgentInput } from "../dispatcher/local-qa-process-launcher.ts";
 import {
   appendCodexMcpArguments,
   appendCodexReasoningEffortArgument,
@@ -73,7 +73,7 @@ export class CodexQaAgent implements QaAgent {
     this.prepareArtifacts = prepareArtifacts;
   }
 
-  async run(input: QaWorkerProcessInput): Promise<QaAgentReport> {
+  async run(input: QaAgentInput): Promise<QaAgentReport> {
     const prepared = await this.workspaceResolver.prepare(input);
     const runtime = this.runtimePolicy.resolve(input.runtimeSelection);
 
@@ -205,7 +205,7 @@ function appendFactoryPlaywrightMcpArguments(
 }
 
 export function createQaPrompt(
-  input: QaWorkerProcessInput,
+  input: QaAgentInput,
   runtime: ResolvedRuntime,
   prepared?: PreparedQaWorkspaces,
 ): string {

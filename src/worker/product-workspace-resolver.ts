@@ -1,5 +1,5 @@
 import { dirname, join } from "node:path";
-import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launcher.ts";
+import type { QaAgentInput } from "../dispatcher/local-qa-process-launcher.ts";
 import { SpawnCommandRunner, type OutputCommandRunner } from "./command-runner.ts";
 import {
   ProvisionedGitRepository,
@@ -18,7 +18,7 @@ export interface PreparedQaWorkspaces {
 }
 
 export interface QaWorkspaceResolver {
-  prepare(input?: QaWorkerProcessInput): Promise<PreparedQaWorkspaces>;
+  prepare(input?: QaAgentInput): Promise<PreparedQaWorkspaces>;
 }
 
 type RepositorySet = Readonly<Record<ProductRepository, QaSourceRepository>>;

@@ -2,13 +2,14 @@ import { text } from "node:stream/consumers";
 import * as v from "valibot";
 import {
   SOFTWARE_WORKER_PROCESS_INPUT_SCHEMA,
+  type SoftwareAgentInput,
   type SoftwareWorkerProcessInput,
 } from "../dispatcher/local-software-process-launcher.ts";
 import { SpawnCommandRunner, type OutputCommandRunner } from "./command-runner.ts";
 import type { PublishedSoftware } from "./software-publisher.ts";
 
 export interface SoftwareAgent {
-  run(input: SoftwareWorkerProcessInput): Promise<PublishedSoftware | null>;
+  run(input: SoftwareAgentInput): Promise<PublishedSoftware | null>;
 }
 
 export interface SoftwareWorkerDependencies {
@@ -24,7 +25,8 @@ export async function runSoftwareWorker(
   let publication: PublishedSoftware | null = null;
 
   try {
-    publication = await dependencies.agent.run(input);
+    const { authorization: _authorization, ...agentInput } = input;
+    publication = await dependencies.agent.run(agentInput);
   } catch (error) {
     const failure = error instanceof Error ? error : new Error(String(error));
 
@@ -36,7 +38,10 @@ export async function runSoftwareWorker(
 
   const response = await dependencies.fetch(resultUrl, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: {
+      authorization: `Bearer ${input.authorization.bearerToken}`,
+      "content-type": "application/json",
+    },
     body: JSON.stringify(publication),
   });
 
@@ -60,7 +65,7 @@ export class CommandSoftwareAgent implements SoftwareAgent {
     this.commandRunner = commandRunner;
   }
 
-  async run(input: SoftwareWorkerProcessInput): Promise<PublishedSoftware | null> {
+  async run(input: SoftwareAgentInput): Promise<PublishedSoftware | null> {
     const output = await this.commandRunner.read(
       this.executable,
       this.args,

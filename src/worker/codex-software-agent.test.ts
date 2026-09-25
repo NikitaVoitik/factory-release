@@ -263,6 +263,7 @@ function baseline(name: string) {
 
 function workerInput(): SoftwareWorkerProcessInput {
   return {
+    authorization: { bearerToken: "worker-token" },
     request: {
       attemptId: "attempt-1",
       claim: {

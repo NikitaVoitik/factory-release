@@ -92,6 +92,20 @@ async function handleRequest(
     const softwareResult = softwareResultFromPath(url.pathname);
 
     if (request.method === "POST" && softwareResult) {
+      if (
+        !authenticateWorkerRequest(
+          request,
+          store,
+          softwareResult.taskId,
+          softwareResult.attemptId,
+          "software",
+        )
+      ) {
+        sendUnauthorized(response);
+
+        return;
+      }
+
       const attemptResult =
         softwareResult.outcome === "prepped"
           ? await decodeSoftwarePublication(request, softwareResult.taskId)
@@ -125,6 +139,20 @@ async function handleRequest(
     const publicationResult = softwarePublicationFromPath(url.pathname);
 
     if (request.method === "POST" && publicationResult) {
+      if (
+        !authenticateWorkerRequest(
+          request,
+          store,
+          publicationResult.taskId,
+          publicationResult.attemptId,
+          "software",
+        )
+      ) {
+        sendUnauthorized(response);
+
+        return;
+      }
+
       const publication = await decodePublication(request, publicationResult.taskId);
 
       if (!publication) {
@@ -161,6 +189,12 @@ async function handleRequest(
     const qaResult = qaResultFromPath(url.pathname);
 
     if (request.method === "POST" && qaResult) {
+      if (!authenticateWorkerRequest(request, store, qaResult.taskId, qaResult.attemptId, "qa")) {
+        sendUnauthorized(response);
+
+        return;
+      }
+
       const report = await decodeQaReportBody(request);
 
       if (!report || report.outcome !== qaResult.outcome) {
@@ -220,6 +254,24 @@ async function handleRequest(
   } catch {
     sendJson(response, 500, { error: "internal_error" });
   }
+}
+
+function authenticateWorkerRequest(
+  request: IncomingMessage,
+  store: TaskStore,
+  taskId: string,
+  attemptId: string,
+  workType: "software" | "qa",
+): boolean {
+  const authorization = request.headers.authorization;
+  const match = authorization ? /^Bearer ([^\s]+)$/iu.exec(authorization) : null;
+
+  return match ? store.authenticateAttempt(taskId, attemptId, workType, match[1] ?? "") : false;
+}
+
+function sendUnauthorized(response: ServerResponse): void {
+  response.setHeader("www-authenticate", "Bearer");
+  sendJson(response, 401, { error: "worker_unauthorized" });
 }
 
 async function importNotionTask(

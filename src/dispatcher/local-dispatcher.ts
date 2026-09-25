@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { createAttemptCredential, digestAttemptCredential } from "../attempt-credential.ts";
 import { type QueueClaim, type TaskStore } from "../persistence/task-store.ts";
 import type { Task } from "../task.ts";
 import type { QaReport } from "../worker/qa-report.ts";
@@ -15,8 +16,12 @@ export interface WorkerHandle {
   abort(): void;
 }
 
+export interface WorkerAuthorization {
+  readonly bearerToken: string;
+}
+
 export interface WorkerLauncher {
-  launch(request: LaunchRequest): Promise<WorkerHandle>;
+  launch(request: LaunchRequest, authorization: WorkerAuthorization): Promise<WorkerHandle>;
 }
 
 export function failActiveAttemptOnWorkerExit(store: TaskStore, request: LaunchRequest): boolean {
@@ -42,22 +47,27 @@ export type DispatchResult =
 
 type CreateId = () => string;
 
+type CreateCredential = () => string;
+
 export class LocalDispatcher {
   private readonly store: TaskStore;
   private readonly softwareLauncher: WorkerLauncher;
   private readonly qaLauncher: WorkerLauncher;
   private readonly createId: CreateId;
+  private readonly createCredential: CreateCredential;
 
   constructor(
     store: TaskStore,
     softwareLauncher: WorkerLauncher,
     qaLauncher: WorkerLauncher,
     createId: CreateId = randomUUID,
+    createCredential: CreateCredential = createAttemptCredential,
   ) {
     this.store = store;
     this.softwareLauncher = softwareLauncher;
     this.qaLauncher = qaLauncher;
     this.createId = createId;
+    this.createCredential = createCredential;
   }
 
   async dispatchNext(): Promise<DispatchResult> {
@@ -82,17 +92,21 @@ export class LocalDispatcher {
     }
 
     let worker: WorkerHandle;
+    const bearerToken = this.createCredential();
 
     try {
-      worker = await launcher.launch({
-        claim,
-        attemptId,
-        task,
-        qaReport:
-          claim.workType === "software"
-            ? (this.store.getLatestQaReport(task.id)?.report ?? null)
-            : null,
-      });
+      worker = await launcher.launch(
+        {
+          claim,
+          attemptId,
+          task,
+          qaReport:
+            claim.workType === "software"
+              ? (this.store.getLatestQaReport(task.id)?.report ?? null)
+              : null,
+        },
+        { bearerToken },
+      );
     } catch (error) {
       const released = this.store.releaseClaim(claim.id, claim.claimId);
 
@@ -105,7 +119,13 @@ export class LocalDispatcher {
       throw error;
     }
 
-    const started = this.store.startClaim(claim.id, claim.claimId, attemptId, claim.taskVersion);
+    const started = this.store.startClaim(
+      claim.id,
+      claim.claimId,
+      attemptId,
+      claim.taskVersion,
+      digestAttemptCredential(bearerToken),
+    );
 
     if (!started.accepted) {
       worker.abort();

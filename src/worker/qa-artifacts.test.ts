@@ -447,6 +447,7 @@ async function withTemporaryAttempt(
 
 function qaInput(artifactDirectory: string): QaWorkerProcessInput {
   return {
+    authorization: { bearerToken: "worker-token" },
     runtimeSelection: {
       client: "local",
       backend: "staging",

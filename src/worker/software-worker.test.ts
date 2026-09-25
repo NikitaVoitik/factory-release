@@ -1,10 +1,13 @@
 import { expect, it, vi } from "vitest";
+import type {
+  SoftwareAgentInput,
+  SoftwareWorkerProcessInput,
+} from "../dispatcher/local-software-process-launcher.ts";
 import {
   CommandSoftwareAgent,
   parseSoftwareWorkerInput,
   runSoftwareWorker,
 } from "./software-worker.ts";
-import type { SoftwareWorkerProcessInput } from "../dispatcher/local-software-process-launcher.ts";
 
 it("delivers the complete software result to the prepped callback", async () => {
   const publication = {
@@ -18,10 +21,15 @@ it("delivers the complete software result to the prepped callback", async () => 
   };
 
   const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(null));
+  let agentInput: SoftwareAgentInput | undefined;
 
   await runSoftwareWorker(input(), {
     agent: {
-      run: vi.fn<() => Promise<typeof publication>>().mockResolvedValue(publication),
+      async run(received) {
+        agentInput = received;
+
+        return publication;
+      },
     },
     fetch,
   });
@@ -30,6 +38,10 @@ it("delivers the complete software result to the prepped callback", async () => 
     "http://coordinator/prepped",
     expect.objectContaining({ body: JSON.stringify(publication) }),
   );
+  expect(new Headers(fetch.mock.calls[0]?.[1]?.headers).get("authorization")).toBe(
+    "Bearer worker-token",
+  );
+  expect(agentInput).not.toHaveProperty("authorization");
 });
 
 it("delivers agent failures to the failed callback", async () => {
@@ -51,6 +63,26 @@ it("delivers agent failures to the failed callback", async () => {
     expect.objectContaining({ body: "null" }),
   );
   expect(reportError).toHaveBeenCalledWith(expect.objectContaining({ message: "agent failed" }));
+});
+
+it("reports non-Error agent failures and sends an authenticated failure result", async () => {
+  const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(null));
+  const reportError = vi.fn<(error: Error) => void>();
+
+  await runSoftwareWorker(input(), {
+    agent: {
+      async run() {
+        throw "agent failed";
+      },
+    },
+    fetch,
+    reportError,
+  });
+
+  expect(reportError).toHaveBeenCalledWith(expect.objectContaining({ message: "agent failed" }));
+  expect(new Headers(fetch.mock.calls[0]?.[1]?.headers).get("authorization")).toBe(
+    "Bearer worker-token",
+  );
 });
 
 it("rejects a coordinator error", async () => {
@@ -101,6 +133,7 @@ it("parses command-agent publications and rejects invalid output", async () => {
 
 function input(): SoftwareWorkerProcessInput {
   return {
+    authorization: { bearerToken: "worker-token" },
     request: {
       attemptId: "attempt-1",
       claim: {

@@ -3,6 +3,7 @@ import { drizzle, type BetterSQLite3Database } from "drizzle-orm/better-sqlite3"
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import * as schema from "./schema.ts";
+import { TaskStore } from "./workflow-store.ts";
 
 const MIGRATIONS_DIRECTORY = fileURLToPath(new URL("./migrations", import.meta.url));
 
@@ -20,6 +21,7 @@ const MIGRATIONS = [
   { version: 11, filename: "011_notion_qa_status_semantics.sql" },
   { version: 12, filename: "012_notion_qa_failed_trigger.sql" },
   { version: 13, filename: "013_task_external_id.sql" },
+  { version: 14, filename: "014_attempt_credentials.sql" },
 ] as const;
 
 export type FactoryDatabase = BetterSQLite3Database<typeof schema> & {
@@ -34,12 +36,15 @@ export function openFactoryDatabase(path: string): FactoryDatabase {
 
   try {
     migrate(database);
+    const storeDatabase = drizzle(database, { schema });
+    // Repeat on every open: a crash after migration but before retirement must not strand work.
+    new TaskStore(storeDatabase).retirePreAuthAttempts();
+
+    return storeDatabase;
   } catch (error) {
     database.close();
     throw error;
   }
-
-  return drizzle(database, { schema });
 }
 
 function migrate(database: Database.Database): void {
@@ -68,6 +73,17 @@ function migrate(database: Database.Database): void {
 
     try {
       const applyMigration = database.transaction(() => {
+        // Another coordinator may have applied it since the initial snapshot.
+        const alreadyApplied = database
+          .prepare<[number], { version: number }>(
+            "SELECT version FROM schema_migrations WHERE version = ?",
+          )
+          .get(version);
+
+        if (alreadyApplied) {
+          return;
+        }
+
         database.exec(sql);
         database
           .prepare<[number, string, string]>(
@@ -76,7 +92,7 @@ function migrate(database: Database.Database): void {
           .run(version, filename, new Date().toISOString());
       });
 
-      applyMigration();
+      applyMigration.immediate();
     } finally {
       database.pragma("foreign_keys = ON");
     }

@@ -1,5 +1,6 @@
 import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
+import { verifyAttemptCredential } from "../attempt-credential.ts";
 import {
   initializeTask,
   transitionTask,
@@ -143,7 +144,9 @@ export type SoftwareAttemptResult =
 
 export type QaAttemptResult = QaReport;
 
-type StartEvent = Extract<TaskEvent, { readonly type: "software.started" | "qa.started" }>;
+type StartEvent = Extract<TaskEvent, { readonly type: "software.started" | "qa.started" }> & {
+  readonly credentialDigest: string;
+};
 
 type QueueEvent = Extract<TaskEvent, { readonly type: "software.queued" | "qa.queued" }>;
 
@@ -676,20 +679,55 @@ export class TaskStore {
   }
 
   failAttempt(taskId: string, attemptId: string, workType: WorkType): TaskUpdateResult {
-    return this.database.transaction(() => {
-      const task = this.getTask(taskId);
+    return this.database.transaction(() =>
+      this.failAttemptInTransaction(taskId, attemptId, workType),
+    );
+  }
 
-      if (!task) {
-        return { accepted: false, reason: "task_not_found" };
-      }
+  retirePreAuthAttempts(): void {
+    this.database.transaction(
+      () => {
+        // Migration 014 assigns this unusable digest to attempts launched before authentication.
+        const legacy = this.database
+          .select({ id: attempts.id, taskId: attempts.taskId, workType: attempts.workType })
+          .from(attempts)
+          .where(and(eq(attempts.status, "running"), eq(attempts.credentialDigest, "0".repeat(64))))
+          .orderBy(asc(attempts.taskId), asc(attempts.id))
+          .all();
 
-      const event: StoreEvent =
-        workType === "software"
-          ? { type: "software.failed", attemptId }
-          : { type: "qa.blocked", attemptId };
+        for (const attempt of legacy) {
+          const result = this.failAttemptInTransaction(
+            attempt.taskId,
+            attempt.id,
+            attempt.workType,
+          );
 
-      return this.applyEvent(taskId, task.version, event);
-    });
+          if (!result.accepted) {
+            throw new Error(`Could not retire pre-auth attempt ${attempt.id}: ${result.reason}`);
+          }
+        }
+      },
+      { behavior: "immediate" },
+    );
+  }
+
+  private failAttemptInTransaction(
+    taskId: string,
+    attemptId: string,
+    workType: WorkType,
+  ): TaskUpdateResult {
+    const task = this.getTask(taskId);
+
+    if (!task) {
+      return { accepted: false, reason: "task_not_found" };
+    }
+
+    const event: StoreEvent =
+      workType === "software"
+        ? { type: "software.failed", attemptId }
+        : { type: "qa.blocked", attemptId };
+
+    return this.applyEvent(taskId, task.version, event);
   }
 
   claimNext(): QueueClaim | null {
@@ -760,6 +798,7 @@ export class TaskStore {
     claimId: string,
     attemptId: string,
     expectedVersion: number,
+    credentialDigest: string,
   ): TaskUpdateResult {
     return this.database.transaction(
       (): TaskUpdateResult => {
@@ -781,8 +820,8 @@ export class TaskStore {
 
         const event: StartEvent =
           entry.workType === "software"
-            ? { type: "software.started", queueEntryId, attemptId }
-            : { type: "qa.started", queueEntryId, attemptId };
+            ? { type: "software.started", queueEntryId, attemptId, credentialDigest }
+            : { type: "qa.started", queueEntryId, attemptId, credentialDigest };
 
         return this.applyEvent(entry.taskId, expectedVersion, event);
       },
@@ -930,11 +969,40 @@ export class TaskStore {
 
   getAttempts(taskId: string): readonly AttemptRecord[] {
     return this.database
-      .select()
+      .select({
+        id: attempts.id,
+        taskId: attempts.taskId,
+        queueEntryId: attempts.queueEntryId,
+        workType: attempts.workType,
+        status: attempts.status,
+        startedAt: attempts.startedAt,
+        finishedAt: attempts.finishedAt,
+      })
       .from(attempts)
       .where(eq(attempts.taskId, taskId))
       .orderBy(asc(attempts.startedAt), asc(attempts.id))
       .all();
+  }
+
+  authenticateAttempt(
+    taskId: string,
+    attemptId: string,
+    workType: WorkType,
+    credential: string,
+  ): boolean {
+    const attempt = this.database
+      .select({ credentialDigest: attempts.credentialDigest })
+      .from(attempts)
+      .where(
+        and(
+          eq(attempts.id, attemptId),
+          eq(attempts.taskId, taskId),
+          eq(attempts.workType, workType),
+        ),
+      )
+      .get();
+
+    return attempt ? verifyAttemptCredential(credential, attempt.credentialDigest) : false;
   }
 
   getLatestQaReport(taskId: string): QaReportRecord | null {
@@ -1126,6 +1194,7 @@ export class TaskStore {
           queueEntryId: event.queueEntryId,
           workType: event.type === "software.started" ? "software" : "qa",
           status: "running",
+          credentialDigest: event.credentialDigest,
           startedAt: now,
         })
         .run();

@@ -1,7 +1,7 @@
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import * as v from "valibot";
-import type { SoftwareWorkerProcessInput } from "../dispatcher/local-software-process-launcher.ts";
+import type { SoftwareAgentInput } from "../dispatcher/local-software-process-launcher.ts";
 import { SOFTWARE_REPOSITORIES, type SoftwareRepositoryName } from "../tasks/repositories.ts";
 import type { SoftwareAgent } from "./software-worker.ts";
 import { SpawnCommandRunner, type CommandRunner } from "./command-runner.ts";
@@ -46,7 +46,7 @@ export class CodexSoftwareAgent implements SoftwareAgent {
     this.commandRunner = commandRunner;
   }
 
-  async run(input: SoftwareWorkerProcessInput): Promise<PublishedSoftware | null> {
+  async run(input: SoftwareAgentInput): Promise<PublishedSoftware | null> {
     const prepared = await this.workspace.prepare(input);
 
     const resultPath = join(
@@ -121,7 +121,7 @@ export class CodexSoftwareAgent implements SoftwareAgent {
   }
 }
 
-export function createSoftwarePrompt(input: SoftwareWorkerProcessInput): string {
+export function createSoftwarePrompt(input: SoftwareAgentInput): string {
   const { task } = input.request;
   const summary = task.summary ?? "Not provided";
   const taskTypes = task.taskTypes.length > 0 ? task.taskTypes.join(", ") : "Not specified";

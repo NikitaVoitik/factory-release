@@ -120,9 +120,10 @@ describe("Notion workflow triggers", () => {
       throw new Error("Expected QA claim");
     }
 
-    expect(store.startClaim(claim.id, claim.claimId, "attempt-1", claim.taskVersion).accepted).toBe(
-      true,
-    );
+    expect(
+      store.startClaim(claim.id, claim.claimId, "attempt-1", claim.taskVersion, "0".repeat(64))
+        .accepted,
+    ).toBe(true);
     expect(store.finishQaAttempt("task-1", "attempt-1", passedReport()).accepted).toBe(true);
 
     expect(
@@ -154,7 +155,8 @@ describe("Notion workflow triggers", () => {
     }
 
     expect(
-      store.startClaim(claim.id, claim.claimId, "qa-attempt-1", claim.taskVersion).accepted,
+      store.startClaim(claim.id, claim.claimId, "qa-attempt-1", claim.taskVersion, "0".repeat(64))
+        .accepted,
     ).toBe(true);
     expect(store.finishQaAttempt("task-1", "qa-attempt-1", passedReport()).accepted).toBe(true);
 
@@ -209,7 +211,8 @@ describe("Notion workflow triggers", () => {
     }
 
     expect(
-      store.startClaim(claim.id, claim.claimId, "qa-attempt-1", claim.taskVersion).accepted,
+      store.startClaim(claim.id, claim.claimId, "qa-attempt-1", claim.taskVersion, "0".repeat(64))
+        .accepted,
     ).toBe(true);
     expect(
       store.finishQaAttempt("task-1", "qa-attempt-1", {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { SoftwareWorkerProcessInput } from "../dispatcher/local-software-process-launcher.ts";
+import type { SoftwareAgentInput } from "../dispatcher/local-software-process-launcher.ts";
 import { SOFTWARE_REPOSITORIES } from "../tasks/repositories.ts";
 import {
   ProductSoftwareWorkspace,
@@ -196,8 +196,8 @@ class GitStateRunner implements OutputCommandRunner {
 }
 
 function input(
-  pullRequests: SoftwareWorkerProcessInput["request"]["task"]["pullRequests"] = [],
-): SoftwareWorkerProcessInput {
+  pullRequests: SoftwareAgentInput["request"]["task"]["pullRequests"] = [],
+): SoftwareAgentInput {
   return {
     request: {
       attemptId: "attempt-1",

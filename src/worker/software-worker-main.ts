@@ -40,7 +40,10 @@ const agent = workspaceRoot
 
         const response = await fetch(input.resultUrls.publication, {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: {
+            authorization: `Bearer ${input.authorization.bearerToken}`,
+            "content-type": "application/json",
+          },
           body: JSON.stringify(publication),
         });
 
