@@ -131,8 +131,8 @@ describe("NotionApiTaskSource", () => {
       },
     ]);
     expect(queryBodies).toEqual([
-      '{"filter":{"and":[{"or":[{"property":"Status","status":{"equals":"Prepped"}},{"property":"Status","status":{"equals":"In QA"}}]},{"timestamp":"last_edited_time","last_edited_time":{"on_or_after":"2026-05-01T09:00:00.000Z"}},{"timestamp":"last_edited_time","last_edited_time":{"on_or_before":"2026-05-01T11:00:00.000Z"}}]},"sorts":[{"timestamp":"last_edited_time","direction":"ascending"}]}',
-      '{"filter":{"and":[{"or":[{"property":"Status","status":{"equals":"Prepped"}},{"property":"Status","status":{"equals":"In QA"}}]},{"timestamp":"last_edited_time","last_edited_time":{"on_or_after":"2026-05-01T09:00:00.000Z"}},{"timestamp":"last_edited_time","last_edited_time":{"on_or_before":"2026-05-01T11:00:00.000Z"}}]},"sorts":[{"timestamp":"last_edited_time","direction":"ascending"}],"start_cursor":"page 2"}',
+      '{"filter":{"and":[{"or":[{"property":"Status","status":{"equals":"Prepped"}},{"property":"Status","status":{"equals":"In QA"}},{"property":"Status","status":{"equals":"QA Failed"}}]},{"timestamp":"last_edited_time","last_edited_time":{"on_or_after":"2026-05-01T09:00:00.000Z"}},{"timestamp":"last_edited_time","last_edited_time":{"on_or_before":"2026-05-01T11:00:00.000Z"}}]},"sorts":[{"timestamp":"last_edited_time","direction":"ascending"}]}',
+      '{"filter":{"and":[{"or":[{"property":"Status","status":{"equals":"Prepped"}},{"property":"Status","status":{"equals":"In QA"}},{"property":"Status","status":{"equals":"QA Failed"}}]},{"timestamp":"last_edited_time","last_edited_time":{"on_or_after":"2026-05-01T09:00:00.000Z"}},{"timestamp":"last_edited_time","last_edited_time":{"on_or_before":"2026-05-01T11:00:00.000Z"}}]},"sorts":[{"timestamp":"last_edited_time","direction":"ascending"}],"start_cursor":"page 2"}',
     ]);
   });
 

@@ -117,7 +117,7 @@ export interface NotionTaskSource {
 
 export interface NotionObservation {
   readonly pageId: string;
-  readonly status: NotionQaTriggerStatus;
+  readonly status: NotionTriggerStatus;
   readonly editedAt: string;
   readonly pageUrl: string;
 }
@@ -137,6 +137,7 @@ interface NotionTriggerQuery {
         or: readonly [
           { property: string; status: { equals: "Prepped" } },
           { property: string; status: { equals: "In QA" } },
+          { property: string; status: { equals: "QA Failed" } },
         ];
       },
       { timestamp: "last_edited_time"; last_edited_time: { on_or_after: string } },
@@ -252,6 +253,7 @@ export class NotionApiTaskSource implements NotionTaskSource {
             or: [
               { property: "Status", status: { equals: "Prepped" } },
               { property: "Status", status: { equals: "In QA" } },
+              { property: "Status", status: { equals: "QA Failed" } },
             ],
           },
           {
@@ -459,12 +461,14 @@ export class NotionApiTaskSource implements NotionTaskSource {
   }
 }
 
-function triggerStatus(page: v.InferOutput<typeof QUERY_PAGE_SCHEMA>): NotionQaTriggerStatus {
+function triggerStatus(page: v.InferOutput<typeof QUERY_PAGE_SCHEMA>): NotionTriggerStatus {
   const status = page.properties.Status;
 
   if (
     status?.type !== "status" ||
-    (status.status?.name !== "Prepped" && status.status?.name !== "In QA")
+    (status.status?.name !== "Prepped" &&
+      status.status?.name !== "In QA" &&
+      status.status?.name !== "QA Failed")
   ) {
     throw new Error(`Notion query returned page ${page.id} without an exact trigger status`);
   }
