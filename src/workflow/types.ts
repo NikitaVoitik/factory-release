@@ -30,6 +30,7 @@ export interface Task {
   readonly id: string;
   readonly source: TaskSource;
   readonly sourceId: string | null;
+  readonly externalId: string | null;
   readonly title: string;
   readonly summary: string | null;
   readonly description: string;

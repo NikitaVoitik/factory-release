@@ -118,6 +118,7 @@ function input(): SoftwareWorkerProcessInput {
         id: "task-1",
         source: "cli",
         sourceId: null,
+        externalId: null,
         title: "Repair",
         summary: null,
         description: "Repair it",

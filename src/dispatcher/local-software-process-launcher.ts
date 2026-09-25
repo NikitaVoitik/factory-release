@@ -24,6 +24,7 @@ export const WORKER_LAUNCH_REQUEST_SCHEMA = v.object({
     id: v.string(),
     source: v.picklist(["notion", "cli"]),
     sourceId: v.nullable(v.string()),
+    externalId: v.nullable(v.string()),
     title: v.string(),
     summary: v.nullable(v.string()),
     description: v.string(),

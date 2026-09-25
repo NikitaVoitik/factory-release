@@ -28,6 +28,7 @@ export function initializeTask(
       id,
       source: input.source,
       sourceId: input.sourceId ?? null,
+      externalId: input.externalId ?? null,
       title: input.title,
       summary: input.summary ?? null,
       description: input.description,

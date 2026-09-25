@@ -42,6 +42,7 @@ export const tasks = sqliteTable(
     id: text().primaryKey(),
     source: text({ enum: TASK_SOURCES }).notNull(),
     sourceId: text("source_id"),
+    externalId: text("external_id"),
     title: text().notNull(),
     summary: text(),
     description: text().notNull(),

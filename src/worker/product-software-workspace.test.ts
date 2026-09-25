@@ -216,6 +216,7 @@ function input(
         id: "task-1",
         source: "cli",
         sourceId: null,
+        externalId: null,
         title: "Change products",
         summary: null,
         description: "Change all necessary products.",

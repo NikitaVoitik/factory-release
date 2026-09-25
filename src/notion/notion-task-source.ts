@@ -23,6 +23,12 @@ const PAGE_PROPERTY_SCHEMA = v.object({
   relation: v.optional(v.array(v.object({ id: v.string() }))),
   date: v.optional(v.nullable(v.object({ start: v.string() }))),
   url: v.optional(v.nullable(v.string())),
+  unique_id: v.optional(
+    v.object({
+      prefix: v.nullable(v.string()),
+      number: v.number(),
+    }),
+  ),
   has_more: v.optional(v.boolean()),
 });
 
@@ -203,6 +209,7 @@ export class NotionApiTaskSource implements NotionTaskSource {
     const input = {
       source: "notion",
       sourceId: page.id,
+      externalId: uniqueId(page, "Task ID"),
       title: pageTitle,
       summary,
       description,
@@ -516,6 +523,16 @@ function title(page: NotionPage, name: string): string {
   }
 
   return requiredText(value.title, name);
+}
+
+function uniqueId(page: NotionPage, name: string): string {
+  const value = property(page, name);
+
+  if (value.type !== "unique_id" || !value.unique_id?.prefix) {
+    throw new Error(`Notion ${name} property must be a prefixed unique ID`);
+  }
+
+  return `${value.unique_id.prefix}-${value.unique_id.number}`;
 }
 
 function optionalRichText(page: NotionPage, name: string): string | undefined {

@@ -66,6 +66,7 @@ describe("NotionApiTaskSource", () => {
     await expect(source.fetchTask(PAGE_URL)).resolves.toEqual({
       source: "notion",
       sourceId: PAGE_ID,
+      externalId: "ECM-42",
       title: "Repair board loading",
       summary: "Board requests fail",
       description:
@@ -470,6 +471,11 @@ describe("NotionApiTaskSource", () => {
   });
 
   it.each([
+    [
+      "Task ID",
+      { type: "unique_id", unique_id: { prefix: null, number: 42 } },
+      "must be a prefixed unique ID",
+    ],
     ["Task", { type: "rich_text", title: [{ plain_text: "Task" }] }, "must be a title"],
     ["Task", { type: "title" }, "must be a title"],
     ["Summary", { type: "title", rich_text: [] }, "must be rich text"],
@@ -527,6 +533,10 @@ function taskPage(pullRequests: readonly { readonly id: string }[]) {
   return {
     id: PAGE_ID,
     properties: {
+      "Task ID": {
+        type: "unique_id",
+        unique_id: { prefix: "ECM", number: 42 },
+      },
       Task: {
         type: "title",
         title: [{ plain_text: "Repair board" }, { plain_text: " loading" }],
@@ -602,6 +612,7 @@ function taskPageWithoutTask(): JsonFixture {
   return {
     id: page.id,
     properties: {
+      "Task ID": page.properties["Task ID"],
       Summary: page.properties.Summary,
       Complexity: page.properties.Complexity,
       "Type of task ": page.properties["Type of task "],

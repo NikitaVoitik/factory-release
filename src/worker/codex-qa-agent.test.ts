@@ -183,7 +183,8 @@ describe("CodexQaAgent", () => {
   it("builds a bounded QA prompt from the task and PR snapshot", () => {
     const prompt = createQaPrompt(qaInput(), resolvedRuntime());
 
-    expect(prompt).toContain("Task ID: task-1");
+    expect(prompt).toContain("Task ID: ECM-42");
+    expect(prompt).toContain("Factory task ID: task-1");
     expect(prompt).toContain("Client runtime: local");
     expect(prompt).toContain("Backend runtime: staging (server and parser together)");
     expect(prompt).toContain("NEXT_PUBLIC_API_URL=/api/proxy");
@@ -385,6 +386,7 @@ function qaInput(): QaWorkerProcessInput {
         id: "task-1",
         source: "notion",
         sourceId: "notion-page-1",
+        externalId: "ECM-42",
         title: "Repair board loading",
         summary: "Board requests fail",
         description: "Cards must load.",

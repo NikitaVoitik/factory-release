@@ -32,6 +32,7 @@ export const TASK_INPUT_SCHEMA = v.pipe(
   v.strictObject({
     source: v.optional(v.picklist(TASK_SOURCES), "cli"),
     sourceId: v.optional(v.pipe(v.string(), v.nonEmpty())),
+    externalId: v.optional(v.pipe(v.string(), v.regex(/^ECM-[1-9]\d*$/u))),
     title: REQUIRED_TEXT,
     summary: v.optional(v.string()),
     description: REQUIRED_TEXT,
@@ -42,6 +43,10 @@ export const TASK_INPUT_SCHEMA = v.pipe(
   v.check(
     (input) => input.source !== "notion" || input.sourceId !== undefined,
     "Notion tasks require a sourceId",
+  ),
+  v.check(
+    (input) => input.source !== "notion" || input.externalId !== undefined,
+    "Notion tasks require an externalId",
   ),
 );
 

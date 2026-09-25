@@ -87,7 +87,7 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
         "commit",
         "--no-verify",
         "--message",
-        taskTitle(task.id, task.title),
+        commitMessage(task.id, task.title),
       ]);
     }
 
@@ -124,7 +124,7 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
       if (
         !(await this.commandRunner.run(
           "gh",
-          ["pr", "edit", existingUrl, "--title", taskTitle(task.id, task.title)],
+          ["pr", "edit", existingUrl, "--title", pullRequestTitle(task)],
           "",
         ))
       ) {
@@ -146,7 +146,7 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
         "--base",
         pullRequestBase(changed.name),
         "--title",
-        taskTitle(task.id, task.title),
+        pullRequestTitle(task),
         "--body",
         task.description,
       ],
@@ -239,8 +239,15 @@ export function githubRepositoryName(remoteUrl: string): string | null {
   return match?.[1] ?? null;
 }
 
-function taskTitle(taskId: string, title: string): string {
+function commitMessage(taskId: string, title: string): string {
   const singleLineTitle = title.replace(/\s+/gu, " ").trim();
 
   return `${taskId}: ${singleLineTitle}`;
+}
+
+function pullRequestTitle(task: Task): string {
+  const singleLineTitle = task.title.replace(/\s+/gu, " ").trim();
+  const taskId = task.externalId ?? task.id;
+
+  return `[${taskId}] ${singleLineTitle}`;
 }

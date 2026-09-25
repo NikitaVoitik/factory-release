@@ -328,6 +328,7 @@ function notionInput(description: string) {
   return {
     source: "notion" as const,
     sourceId: "page-1",
+    externalId: "ECM-42",
     title: "Verify board",
     description,
     complexity: "S" as const,

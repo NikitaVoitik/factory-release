@@ -197,6 +197,7 @@ export class TaskStore {
             id: taskId,
             source: created.task.source,
             sourceId: created.task.sourceId,
+            externalId: created.task.externalId,
             title: created.task.title,
             summary: created.task.summary,
             description: created.task.description,
@@ -313,6 +314,7 @@ export class TaskStore {
               id: taskId,
               source: "notion",
               sourceId: pageId,
+              externalId: input.externalId ?? null,
               title: input.title,
               summary: input.summary ?? null,
               description: input.description,
@@ -330,6 +332,7 @@ export class TaskStore {
             .update(tasks)
             .set({
               title: input.title,
+              externalId: input.externalId ?? null,
               summary: input.summary ?? null,
               description: input.description,
               complexity: input.complexity,
@@ -824,6 +827,7 @@ export class TaskStore {
       id: taskRow.id,
       source: taskRow.source,
       sourceId: taskRow.sourceId,
+      externalId: taskRow.externalId,
       title: taskRow.title,
       summary: taskRow.summary,
       description: taskRow.description,

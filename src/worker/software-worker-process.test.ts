@@ -132,6 +132,7 @@ function launchRequest(): LaunchRequest {
       id: "task-1",
       source: "cli",
       sourceId: null,
+      externalId: null,
       title: "Test task",
       summary: null,
       description: "Do the work",

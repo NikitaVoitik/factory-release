@@ -25,6 +25,7 @@ describe("coordinator task API", () => {
         const request = {
           source: "notion",
           sourceId: "notion-page-1",
+          externalId: "ECM-42",
           title: "Repair board loading",
           summary: "The board remains blank",
           description: "## Expected\n\nThe board loads its cards.",
@@ -51,6 +52,7 @@ describe("coordinator task API", () => {
             id: "task-1",
             source: "notion",
             sourceId: "notion-page-1",
+            externalId: "ECM-42",
             title: "Repair board loading",
             complexity: "S+",
             state: "software_queued",
@@ -93,6 +95,7 @@ describe("coordinator task API", () => {
         `${apiUrl}/tasks`,
         jsonRequest({
           source: "notion",
+          externalId: "ECM-42",
           title: "Missing page ID",
           description: "Description",
           complexity: "M",
