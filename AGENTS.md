@@ -22,6 +22,12 @@ Product unit and integration tests remain next to product code.
   not be the only reason a required CI check passes or fails.
 - Prefer user-visible roles, labels, and API contracts over CSS selectors or implementation details.
 - Never commit credentials, browser storage state, response bodies containing user data, or `.env`.
+- NEVER write unit tests after writing the code they test.
+- Highly prefer E2E tests as the sole testing mechanism for complex features. Use them to verify
+  the feature works, and produce a verifiable, repeatable artifact at the end of each E2E test.
+- If a system must be tested in isolation, FIRST write all the ways it could fail, THEN write the code.
+- Use [the test-audit skill](.agents/skills/test-audit/SKILL.md) when writing, changing, reviewing,
+  or sweeping tests.
 - Tests must isolate the data they create and clean it up. A test may not depend on execution order.
 - Every confirmed escaped defect should become the smallest useful deterministic regression test in
   the product repository or this repository.
