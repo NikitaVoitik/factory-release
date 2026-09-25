@@ -43,6 +43,9 @@ describe("GitHubSoftwarePublisher", () => {
         expect.stringContaining("gh pr create --repo example-org/client"),
         expect.stringContaining("--base staging"),
         expect.stringContaining("--title [ECM-42] Repair board"),
+        expect.stringContaining(
+          "--body ## What changed\n\nImplemented the repair.\n\n## Validation\n\n- pnpm test passed",
+        ),
       ]),
     );
     expect(published).toEqual(["client"]);
@@ -64,7 +67,7 @@ describe("GitHubSoftwarePublisher", () => {
         expect.stringContaining("merge --strategy=ours --no-edit origin/factory/task-1"),
         expect.stringContaining("push --set-upstream origin factory/task-1"),
         expect.stringContaining(
-          "gh pr edit https://github.com/example-org/admin_pannel/pull/9 --title [ECM-42] Repair board",
+          "gh pr edit https://github.com/example-org/admin_pannel/pull/9 --title [ECM-42] Repair board --body ## What changed",
         ),
       ]),
     );
@@ -254,6 +257,10 @@ function changedRepository(
     name,
     head: "main-head",
     repository: { path: `/repos/${name}`, branch },
+    description: {
+      summary: "Implemented the repair.",
+      testing: ["pnpm test passed"],
+    },
   };
 }
 

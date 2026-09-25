@@ -14,8 +14,14 @@ export interface PublishedSoftware {
   readonly publications: readonly SoftwarePublication[];
 }
 
+export interface SoftwareChangeDescription {
+  readonly summary: string;
+  readonly testing: readonly string[];
+}
+
 export interface ChangedSoftwareRepository extends SoftwareRepositoryBaseline {
   readonly name: SoftwareRepositoryName;
+  readonly description: SoftwareChangeDescription;
 }
 
 export interface SoftwarePublisher {
@@ -124,11 +130,19 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
       if (
         !(await this.commandRunner.run(
           "gh",
-          ["pr", "edit", existingUrl, "--title", pullRequestTitle(task)],
+          [
+            "pr",
+            "edit",
+            existingUrl,
+            "--title",
+            pullRequestTitle(task),
+            "--body",
+            pullRequestBody(changed.description),
+          ],
           "",
         ))
       ) {
-        throw new Error(`Failed to update the pull request title: ${existingUrl}`);
+        throw new Error(`Failed to update the pull request: ${existingUrl}`);
       }
 
       return { repository: changed.name, branch, url: existingUrl };
@@ -148,7 +162,7 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
         "--title",
         pullRequestTitle(task),
         "--body",
-        task.description,
+        pullRequestBody(changed.description),
       ],
       "",
     );
@@ -250,4 +264,16 @@ function pullRequestTitle(task: Task): string {
   const taskId = task.externalId ?? task.id;
 
   return `[${taskId}] ${singleLineTitle}`;
+}
+
+function pullRequestBody(description: SoftwareChangeDescription): string {
+  return [
+    "## What changed",
+    "",
+    description.summary,
+    "",
+    "## Validation",
+    "",
+    ...description.testing.map((result) => `- ${result}`),
+  ].join("\n");
 }

@@ -1,3 +1,6 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, it } from "vitest";
 import type { SoftwareWorkerProcessInput } from "../dispatcher/local-software-process-launcher.ts";
 import { CodexSoftwareAgent, createSoftwarePrompt } from "./codex-software-agent.ts";
@@ -6,24 +9,12 @@ import type { CommandRunner } from "./command-runner.ts";
 it("runs Codex from the shared non-Git workspace and publishes changed repositories", async () => {
   const calls: { readonly args: readonly string[]; readonly input: string }[] = [];
   const input = workerInput();
+  const workspacePath = await mkdtemp(join(tmpdir(), "factory-software-agent-"));
 
   const agent = new CodexSoftwareAgent(
     {
       async prepare() {
-        return {
-          path: "/workspaces/task",
-          repositories: {
-            client: baseline("client"),
-            server: baseline("server"),
-            parser: baseline("parser"),
-            "social-data-package": baseline("social-data-package"),
-            admin_pannel: baseline("admin_pannel"),
-            extension: baseline("extension"),
-            signaling: baseline("signaling"),
-            lambdas: baseline("lambdas"),
-            viral_scraper: baseline("viral_scraper"),
-          },
-        };
+        return preparedWorkspace(workspacePath);
       },
       async changed() {
         return ["client"];
@@ -32,6 +23,10 @@ it("runs Codex from the shared non-Git workspace and publishes changed repositor
     {
       async publish(repositories) {
         expect(repositories[0]?.name).toBe("client");
+        expect(repositories[0]?.description).toEqual({
+          summary: "Implemented the repair.",
+          testing: ["pnpm test passed"],
+        });
 
         return {
           publications: [
@@ -51,6 +46,25 @@ it("runs Codex from the shared non-Git workspace and publishes changed repositor
     {
       async run(_executable, args, prompt) {
         calls.push({ args, input: prompt });
+        const outputIndex = args.indexOf("--output-last-message");
+        const outputPath = args[outputIndex + 1];
+
+        if (!outputPath) {
+          throw new Error("missing output path");
+        }
+
+        await writeFile(
+          outputPath,
+          JSON.stringify({
+            repositories: [
+              {
+                repository: "client",
+                summary: "Implemented the repair.",
+                testing: ["pnpm test passed"],
+              },
+            ],
+          }),
+        );
 
         return true;
       },
@@ -71,6 +85,10 @@ it("runs Codex from the shared non-Git workspace and publishes changed repositor
   expect(calls[0]?.input).toContain(
     "make the repository pre-commit hook pass, including any generated metadata",
   );
+  expect(calls[0]?.input).toContain(
+    "describe what you actually changed in each modified repository",
+  );
+  await rm(workspacePath, { recursive: true, force: true });
 });
 
 it("renders an explicit empty retained-PR context", () => {
@@ -124,10 +142,12 @@ it.each([
 ] as const)(
   "reports why execution result %s cannot be published",
   async (executionResult, message) => {
+    const workspacePath = await mkdtemp(join(tmpdir(), "factory-software-agent-"));
+
     const agent = new CodexSoftwareAgent(
       {
         async prepare() {
-          return preparedWorkspace();
+          return preparedWorkspace(workspacePath);
         },
         async changed() {
           return [];
@@ -150,12 +170,68 @@ it.each([
     );
 
     await expect(agent.run(workerInput())).rejects.toThrow(message);
+    await rm(workspacePath, { recursive: true, force: true });
   },
 );
 
-function preparedWorkspace() {
+it.each([
+  [
+    {
+      repositories: [softwareDescription("client"), softwareDescription("client")],
+    },
+    "duplicate pull request descriptions",
+  ],
+  [{ repositories: [softwareDescription("server")] }, "did not describe changes for client"],
+  [
+    {
+      repositories: [softwareDescription("client"), softwareDescription("server")],
+    },
+    "described unchanged repository server",
+  ],
+] as const)("rejects inaccurate pull request descriptions", async (result, message) => {
+  const workspacePath = await mkdtemp(join(tmpdir(), "factory-software-agent-"));
+
+  const agent = new CodexSoftwareAgent(
+    {
+      async prepare() {
+        return preparedWorkspace(workspacePath);
+      },
+      async changed() {
+        return ["client"];
+      },
+    },
+    {
+      async publish() {
+        throw new Error("unexpected publication");
+      },
+    },
+    "codex",
+    undefined,
+    undefined,
+    undefined,
+    {
+      async run(_executable, args) {
+        const outputIndex = args.indexOf("--output-last-message");
+        const outputPath = args[outputIndex + 1];
+
+        if (!outputPath) {
+          throw new Error("missing output path");
+        }
+
+        await writeFile(outputPath, JSON.stringify(result));
+
+        return true;
+      },
+    },
+  );
+
+  await expect(agent.run(workerInput())).rejects.toThrow(message);
+  await rm(workspacePath, { recursive: true, force: true });
+});
+
+function preparedWorkspace(path = "/workspaces/task") {
   return {
-    path: "/workspaces/task",
+    path,
     repositories: {
       client: baseline("client"),
       server: baseline("server"),
@@ -168,6 +244,14 @@ function preparedWorkspace() {
       viral_scraper: baseline("viral_scraper"),
     },
   };
+}
+
+function softwareDescription(repository: "client" | "server") {
+  return {
+    repository,
+    summary: "Implemented the repair.",
+    testing: ["pnpm test passed"],
+  } as const;
 }
 
 function baseline(name: string) {
