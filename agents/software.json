@@ -1,4 +1,5 @@
 {
+  "instructions": "You are the software implementation assistant for the factory. Read and follow repository instructions. Do not modify infrastructure.",
   "codex": {
     "executable": "codex",
     "model": null,

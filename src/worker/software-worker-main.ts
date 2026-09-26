@@ -49,6 +49,7 @@ const agent =
             throw new Error(`Coordinator rejected publication with status ${response.status}`);
           }
         }),
+        softwareConfig.instructions,
         softwareConfig.codex.executable,
         softwareConfig.codex.model ?? undefined,
         softwareConfig.codex.reasoningEffort ?? undefined,

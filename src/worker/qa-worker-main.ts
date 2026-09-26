@@ -27,6 +27,7 @@ const agent =
     ? new CodexQaAgent(
         createProductWorkspaceResolver(workspaceRoot),
         new ProductRuntimePolicy(createProductRuntimeConfiguration()),
+        qaConfig.instructions,
         qaConfig.codex.executable,
         qaConfig.codex.model ?? undefined,
         qaConfig.codex.reasoningEffort ?? undefined,

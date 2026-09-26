@@ -21,6 +21,7 @@ it("loads the selected agent setup anew for each invocation", async () => {
   const directory = await configDirectory();
 
   const config = {
+    instructions: "Independent QA assistant.",
     codex: {
       executable: "codex",
       model: "gpt-5",
@@ -33,6 +34,7 @@ it("loads the selected agent setup anew for each invocation", async () => {
   await writeFile(
     join(directory, "software.json"),
     JSON.stringify({
+      instructions: "Software implementation assistant.",
       codex: {
         executable: "other-codex",
         model: null,
@@ -65,8 +67,32 @@ it("rejects missing setups and agent names that escape the config directory", as
 it.each([
   ["malformed JSON", "{"],
   [
+    "missing instructions",
+    JSON.stringify({
+      codex: {
+        executable: "codex",
+        model: null,
+        reasoningEffort: null,
+        mcps: { enabled: [], disabled: [] },
+      },
+    }),
+  ],
+  [
+    "blank instructions",
+    JSON.stringify({
+      instructions: " \n ",
+      codex: {
+        executable: "codex",
+        model: null,
+        reasoningEffort: null,
+        mcps: { enabled: [], disabled: [] },
+      },
+    }),
+  ],
+  [
     "unsupported reasoning effort",
     JSON.stringify({
+      instructions: "QA identity.",
       codex: {
         executable: "codex",
         model: null,
@@ -78,6 +104,7 @@ it.each([
   [
     "conflicting MCPs",
     JSON.stringify({
+      instructions: "QA identity.",
       codex: {
         executable: "codex",
         model: null,
@@ -89,6 +116,7 @@ it.each([
   [
     "unsafe MCP name",
     JSON.stringify({
+      instructions: "QA identity.",
       codex: {
         executable: "codex",
         model: null,
@@ -100,6 +128,7 @@ it.each([
   [
     "unrecognized config key",
     JSON.stringify({
+      instructions: "QA identity.",
       codex: {
         executable: "codex",
         model: null,

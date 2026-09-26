@@ -43,6 +43,7 @@ const PLAYWRIGHT_MCP_CLI_PATH = fileURLToPath(
 export class CodexQaAgent implements QaAgent {
   private readonly workspaceResolver: QaWorkspaceResolver;
   private readonly runtimePolicy: RuntimePolicy;
+  private readonly instructions: string;
   private readonly executable: string;
   private readonly model: string | undefined;
   private readonly reasoningEffort: CodexReasoningEffort | undefined;
@@ -54,6 +55,7 @@ export class CodexQaAgent implements QaAgent {
   constructor(
     workspaceResolver: QaWorkspaceResolver,
     runtimePolicy: RuntimePolicy,
+    instructions: string,
     executable = "codex",
     model?: string,
     reasoningEffort?: CodexReasoningEffort,
@@ -64,6 +66,7 @@ export class CodexQaAgent implements QaAgent {
   ) {
     this.workspaceResolver = workspaceResolver;
     this.runtimePolicy = runtimePolicy;
+    this.instructions = instructions;
     this.executable = executable;
     this.model = model;
     this.reasoningEffort = reasoningEffort;
@@ -109,7 +112,7 @@ export class CodexQaAgent implements QaAgent {
       const output = await this.commandRunner.read(
         this.executable,
         args,
-        createQaPrompt(input, runtime, prepared),
+        createQaPrompt(input, runtime, this.instructions, prepared),
       );
 
       const journal = await this.readJournal(input.artifactDirectory);
@@ -207,7 +210,8 @@ function appendFactoryPlaywrightMcpArguments(
 export function createQaPrompt(
   input: QaAgentInput,
   runtime: ResolvedRuntime,
-  prepared?: PreparedQaWorkspaces,
+  instructions: string,
+  prepared: PreparedQaWorkspaces,
 ): string {
   const { task } = input.request;
   const summary = task.summary ?? "Not provided";
@@ -215,10 +219,10 @@ export function createQaPrompt(
   const qaMode = qaModeForTask();
 
   return [
-    "You are the independent QA worker for the factory.",
+    instructions,
     "",
     "Evaluate the selected runtime combination against the task specification.",
-    "Read and follow the repository instructions. Every repository starts clean at origin/main.",
+    "Every repository starts clean at origin/main.",
     "Choose which branches or commits to inspect or check out. Pull requests are context only.",
     "Install dependencies, run setup commands, and start only the allowed local services you need.",
     "Perform task-specific checks and evidence collection in this same turn.",
@@ -241,14 +245,9 @@ export function createQaPrompt(
     `Local artifact directory: ${input.artifactDirectory}`,
     `Runtime log directory: ${join(input.artifactDirectory, "runtime-logs")}`,
     `QA check journal: ${join(input.artifactDirectory, QA_CHECK_JOURNAL_FILENAME)}`,
-    `Repository inventory: ${
-      prepared
-        ? PRODUCT_REPOSITORIES.map(
-            (repository) =>
-              `${repository}: ${prepared.repositories[repository]?.path ?? "missing"}`,
-          ).join(", ")
-        : PRODUCT_REPOSITORIES.join(", ")
-    }`,
+    `Repository inventory: ${PRODUCT_REPOSITORIES.map(
+      (repository) => `${repository}: ${prepared.repositories[repository]?.path ?? "missing"}`,
+    ).join(", ")}`,
     `Pull requests: ${
       task.pullRequests.length > 0
         ? task.pullRequests
@@ -338,7 +337,6 @@ export function createQaPrompt(
     '- Return "blocked" when setup, authentication, runtime, or missing evidence prevents a verdict.',
     "",
     "Factory-specific boundaries:",
-    "- Never modify infrastructure code or configuration.",
     "- Do not update Notion, merge, commit, push, or open pull requests.",
     "- Avoid creating persistent test data unless required; clean up data you create through the same allowed interface, and never modify or delete pre-existing user data.",
     "- Do not manually save or export evidence files. Use the configured MCP capture tools and let the factory package their output.",

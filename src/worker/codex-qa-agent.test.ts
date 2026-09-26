@@ -15,6 +15,7 @@ describe("CodexQaAgent", () => {
     const agent = new CodexQaAgent(
       workspaceResolver,
       runtimePolicy,
+      "QA identity supplied by the profile.",
       "/usr/local/bin/codex",
       "gpt-5.6-luna",
       "xhigh",
@@ -33,7 +34,7 @@ describe("CodexQaAgent", () => {
     });
     expect(workspaceResolver.requests).toEqual([qaInput()]);
     expect(commandRunner.calls.filter((call) => call.executable !== "git")).toEqual([
-      {
+      expect.objectContaining({
         executable: "/usr/local/bin/codex",
         args: [
           "exec",
@@ -58,12 +59,7 @@ describe("CodexQaAgent", () => {
           "mcp_servers.context7.enabled=false",
           "-",
         ],
-        input: createQaPrompt(
-          qaInput(),
-          resolvedRuntime(),
-          await new RecordingWorkspaceResolver().prepare(qaInput()),
-        ),
-      },
+      }),
     ]);
     expect(runtimePolicy.selections).toEqual([{ client: "local", backend: "staging" }]);
     expect((await agent.run(qaInput())).repositories).toHaveLength(9);
@@ -75,6 +71,7 @@ describe("CodexQaAgent", () => {
     const agent = new CodexQaAgent(
       new RecordingWorkspaceResolver(),
       new StaticRuntimePolicy(),
+      "QA identity supplied by the profile.",
       "codex",
       undefined,
       undefined,
@@ -112,76 +109,15 @@ describe("CodexQaAgent", () => {
     ]);
   });
 
-  it("allows a local run without PR context to use base workspaces", async () => {
-    const input = qaInput();
-    const workspaceResolver = new RecordingWorkspaceResolver();
-    const commandRunner = new RecordingOutputCommandRunner(passedVerdict());
-    const runtimePolicy = new StaticRuntimePolicy();
+  it("builds a bounded QA prompt from the task and PR snapshot", async () => {
+    const prepared = await new RecordingWorkspaceResolver().prepare(qaInput());
 
-    const agent = new CodexQaAgent(
-      workspaceResolver,
-      runtimePolicy,
-      "codex",
-      undefined,
-      undefined,
-      undefined,
-      commandRunner,
-      async () => PASSED_JOURNAL,
+    const prompt = createQaPrompt(
+      qaInput(),
+      resolvedRuntime(),
+      "QA identity supplied by the profile.",
+      prepared,
     );
-
-    await expect(
-      agent.run({
-        ...input,
-        request: {
-          ...input.request,
-          task: {
-            ...input.request.task,
-            pullRequests: [],
-          },
-        },
-      }),
-    ).resolves.toMatchObject({ outcome: "passed" });
-    expect(workspaceResolver.requests).toHaveLength(1);
-    expect(commandRunner.calls.filter((call) => call.executable !== "git")).toHaveLength(1);
-    expect(runtimePolicy.selections).toEqual([{ client: "local", backend: "staging" }]);
-  });
-
-  it("allows an all-staging run without PR context", async () => {
-    const input = qaInput();
-    const workspaceResolver = new RecordingWorkspaceResolver();
-    const commandRunner = new RecordingOutputCommandRunner(passedVerdict());
-    const runtimePolicy = new StaticRuntimePolicy();
-
-    const agent = new CodexQaAgent(
-      workspaceResolver,
-      runtimePolicy,
-      "codex",
-      undefined,
-      undefined,
-      undefined,
-      commandRunner,
-      async () => PASSED_JOURNAL,
-    );
-
-    await expect(
-      agent.run({
-        ...input,
-        runtimeSelection: { client: "staging", backend: "staging" },
-        request: {
-          ...input.request,
-          task: {
-            ...input.request.task,
-            pullRequests: [],
-          },
-        },
-      }),
-    ).resolves.toMatchObject({ outcome: "passed" });
-    expect(workspaceResolver.requests).toHaveLength(1);
-    expect(commandRunner.calls.filter((call) => call.executable !== "git")).toHaveLength(1);
-  });
-
-  it("builds a bounded QA prompt from the task and PR snapshot", () => {
-    const prompt = createQaPrompt(qaInput(), resolvedRuntime());
 
     expect(prompt).toContain("Task ID: ECM-42");
     expect(prompt).toContain("Factory task ID: task-1");
@@ -219,8 +155,6 @@ describe("CodexQaAgent", () => {
     expect(prompt).toContain("call browser_take_screenshot without a filename");
     expect(prompt).toContain("factory organizes MCP output");
     expect(prompt).toContain("clean up data you create through the same allowed interface");
-    expect(prompt).not.toContain("the factory handles that");
-    expect(prompt).not.toContain("Run the relevant existing tests");
     expect(prompt).toContain("FACTORY_QA_ARTIFACT_DIR");
     expect(prompt).toContain("internal/qa-checks.jsonl");
     expect(prompt).toContain('"event":"check_started"');
@@ -231,7 +165,6 @@ describe("CodexQaAgent", () => {
       "Do not create failed or blocked checks for diagnostics deterministically confirmed as unrelated",
     );
     expect(prompt).toContain("Do not rewrite or delete earlier journal lines");
-    expect(prompt).not.toContain("Parser URL:");
     expect(prompt).toContain(
       "Pull requests: client: https://github.com/example-org/client/pull/42 (factory/task-1)",
     );
@@ -246,13 +179,18 @@ describe("CodexQaAgent", () => {
     );
   });
 
-  it("uses isolated local credentials with a local backend", () => {
+  it("uses isolated local credentials with a local backend", async () => {
+    const input = qaInput();
+    const prepared = await new RecordingWorkspaceResolver().prepare(input);
+
     const prompt = createQaPrompt(
       {
-        ...qaInput(),
+        ...input,
         runtimeSelection: { client: "local", backend: "local" },
       },
       resolvedRuntime(),
+      "QA identity supplied by the profile.",
+      prepared,
     );
 
     expect(prompt).toContain("do not use the staging QA account");

@@ -9,6 +9,7 @@ const DEFAULT_AGENT_CONFIG_ROOT = fileURLToPath(new URL("../../agents/", import.
 const MCP_NAME_SCHEMA = v.pipe(v.string(), v.regex(/^[a-zA-Z0-9_-]+$/u));
 
 const AGENT_CONFIG_SCHEMA = v.strictObject({
+  instructions: v.pipe(v.string(), v.trim(), v.nonEmpty()),
   codex: v.strictObject({
     executable: v.pipe(v.string(), v.nonEmpty()),
     model: v.nullable(v.pipe(v.string(), v.nonEmpty())),

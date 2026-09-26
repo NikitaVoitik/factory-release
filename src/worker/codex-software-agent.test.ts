@@ -39,6 +39,7 @@ it("runs Codex from the shared non-Git workspace and publishes changed repositor
         };
       },
     },
+    "Software identity supplied by the profile.",
     "codex",
     "gpt-test",
     undefined,
@@ -95,10 +96,13 @@ it("renders an explicit empty retained-PR context", () => {
   const input = workerInput();
 
   expect(
-    createSoftwarePrompt({
-      ...input,
-      request: { ...input.request, task: { ...input.request.task, pullRequests: [] } },
-    }),
+    createSoftwarePrompt(
+      {
+        ...input,
+        request: { ...input.request, task: { ...input.request.task, pullRequests: [] } },
+      },
+      "Software identity supplied by the profile.",
+    ),
   ).toContain("Existing pull requests: None");
 });
 
@@ -106,31 +110,34 @@ it("includes the latest independent QA findings in repair prompts", () => {
   const input = workerInput();
 
   expect(
-    createSoftwarePrompt({
-      ...input,
-      request: {
-        ...input.request,
-        qaReport: {
-          outcome: "failed",
-          summary: "Add to Board failed.",
-          blockingReason: null,
-          checks: [
-            {
-              checkId: "add-to-board",
-              name: "Add preview to board",
-              status: "failed",
-              expected: "The selected file is added.",
-              observed: "The request returned SOURCE_GROUP_NOT_FOUND.",
-              evidence: [],
-              startedAt: "2026-01-01T00:00:00.000Z",
-              completedAt: "2026-01-01T00:00:01.000Z",
-            },
-          ],
-          repositories: [],
-          evidencePackage: { status: "unavailable", warnings: [] },
+    createSoftwarePrompt(
+      {
+        ...input,
+        request: {
+          ...input.request,
+          qaReport: {
+            outcome: "failed",
+            summary: "Add to Board failed.",
+            blockingReason: null,
+            checks: [
+              {
+                checkId: "add-to-board",
+                name: "Add preview to board",
+                status: "failed",
+                expected: "The selected file is added.",
+                observed: "The request returned SOURCE_GROUP_NOT_FOUND.",
+                evidence: [],
+                startedAt: "2026-01-01T00:00:00.000Z",
+                completedAt: "2026-01-01T00:00:01.000Z",
+              },
+            ],
+            repositories: [],
+            evidencePackage: { status: "unavailable", warnings: [] },
+          },
         },
       },
-    }),
+      "Software identity supplied by the profile.",
+    ),
   ).toContain(
     "[failed] Add preview to board\n  Expected: The selected file is added.\n  Observed: The request returned SOURCE_GROUP_NOT_FOUND.",
   );
@@ -158,6 +165,7 @@ it.each([
           throw new Error("unexpected publication");
         },
       },
+      "Software identity supplied by the profile.",
       "codex",
       undefined,
       undefined,
@@ -205,6 +213,7 @@ it.each([
         throw new Error("unexpected publication");
       },
     },
+    "Software identity supplied by the profile.",
     "codex",
     undefined,
     undefined,

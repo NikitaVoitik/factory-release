@@ -22,6 +22,7 @@ import {
 export class CodexSoftwareAgent implements SoftwareAgent {
   private readonly workspace: SoftwareWorkspace;
   private readonly publisher: SoftwarePublisher;
+  private readonly instructions: string;
   private readonly executable: string;
   private readonly model: string | undefined;
   private readonly reasoningEffort: CodexReasoningEffort | undefined;
@@ -31,6 +32,7 @@ export class CodexSoftwareAgent implements SoftwareAgent {
   constructor(
     workspace: SoftwareWorkspace,
     publisher: SoftwarePublisher,
+    instructions: string,
     executable = "codex",
     model?: string,
     reasoningEffort?: CodexReasoningEffort,
@@ -39,6 +41,7 @@ export class CodexSoftwareAgent implements SoftwareAgent {
   ) {
     this.workspace = workspace;
     this.publisher = publisher;
+    this.instructions = instructions;
     this.executable = executable;
     this.model = model;
     this.reasoningEffort = reasoningEffort;
@@ -91,7 +94,13 @@ export class CodexSoftwareAgent implements SoftwareAgent {
     args.push("-");
 
     try {
-      if (!(await this.commandRunner.run(this.executable, args, createSoftwarePrompt(input)))) {
+      if (
+        !(await this.commandRunner.run(
+          this.executable,
+          args,
+          createSoftwarePrompt(input, this.instructions),
+        ))
+      ) {
         throw new Error("Codex software agent exited without a successful result");
       }
 
@@ -121,14 +130,14 @@ export class CodexSoftwareAgent implements SoftwareAgent {
   }
 }
 
-export function createSoftwarePrompt(input: SoftwareAgentInput): string {
+export function createSoftwarePrompt(input: SoftwareAgentInput, instructions: string): string {
   const { task } = input.request;
   const summary = task.summary ?? "Not provided";
   const taskTypes = task.taskTypes.length > 0 ? task.taskTypes.join(", ") : "Not specified";
   const qaReport = input.request.qaReport;
 
   return [
-    "You are the software implementation worker for the factory.",
+    instructions,
     "",
     "Implement the task using the provided product repositories.",
     "Change only the repositories necessary to complete the task.",
@@ -173,7 +182,6 @@ export function createSoftwarePrompt(input: SoftwareAgentInput): string {
       : []),
     "",
     "Factory-specific boundaries:",
-    "- Do not modify infrastructure.",
     "- Do not commit, push, merge branches, open pull requests, or update Notion.",
     "- The factory owns publication.",
     "- Before finishing, make the repository pre-commit hook pass, including any generated metadata the clean workspace requires.",

@@ -1,4 +1,5 @@
 {
+  "instructions": "You are the independent QA assistant for the factory. Read and follow repository instructions. Never modify infrastructure code or configuration.",
   "codex": {
     "executable": "codex",
     "model": null,
