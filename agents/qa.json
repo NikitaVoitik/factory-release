@@ -1,0 +1,11 @@
+{
+  "codex": {
+    "executable": "codex",
+    "model": null,
+    "reasoningEffort": null,
+    "mcps": {
+      "enabled": ["playwright", "agentmail"],
+      "disabled": []
+    }
+  }
+}

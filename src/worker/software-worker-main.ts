@@ -3,7 +3,7 @@ import {
   readSoftwareWorkerInput,
   runSoftwareWorker,
 } from "./software-worker.ts";
-import { parseCodexMcpConfiguration, parseCodexReasoningEffort } from "./codex-mcp.ts";
+import { loadAgentConfig } from "./agent-config.ts";
 import { CodexSoftwareAgent } from "./codex-software-agent.ts";
 import { GitHubSoftwarePublisher } from "./software-publisher.ts";
 import * as v from "valibot";
@@ -23,40 +23,38 @@ const agentArgs: readonly string[] = process.env.FACTORY_SOFTWARE_AGENT_ARGS
   ? v.parse(v.array(v.string()), JSON.parse(process.env.FACTORY_SOFTWARE_AGENT_ARGS))
   : [];
 
-const mcpConfiguration = parseCodexMcpConfiguration(
-  process.env.FACTORY_SOFTWARE_CODEX_ENABLED_MCPS,
-  process.env.FACTORY_SOFTWARE_CODEX_DISABLED_MCPS,
-);
-
 const input = await readSoftwareWorkerInput();
 
-const agent = workspaceRoot
-  ? new CodexSoftwareAgent(
-      createProductSoftwareWorkspace(workspaceRoot),
-      new GitHubSoftwarePublisher(undefined, async (publication) => {
-        if (!input.resultUrls.publication) {
-          throw new Error("Software publication result URL is required");
-        }
+const softwareConfig = workspaceRoot ? await loadAgentConfig("software") : null;
 
-        const response = await fetch(input.resultUrls.publication, {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${input.authorization.bearerToken}`,
-            "content-type": "application/json",
-          },
-          body: JSON.stringify(publication),
-        });
+const agent =
+  workspaceRoot && softwareConfig
+    ? new CodexSoftwareAgent(
+        createProductSoftwareWorkspace(workspaceRoot),
+        new GitHubSoftwarePublisher(undefined, async (publication) => {
+          if (!input.resultUrls.publication) {
+            throw new Error("Software publication result URL is required");
+          }
 
-        if (!response.ok) {
-          throw new Error(`Coordinator rejected publication with status ${response.status}`);
-        }
-      }),
-      process.env.FACTORY_CODEX_EXECUTABLE ?? "codex",
-      process.env.FACTORY_CODEX_MODEL,
-      parseCodexReasoningEffort(process.env.FACTORY_CODEX_REASONING_EFFORT),
-      mcpConfiguration,
-    )
-  : new CommandSoftwareAgent(agentExecutable ?? "", agentArgs);
+          const response = await fetch(input.resultUrls.publication, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${input.authorization.bearerToken}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify(publication),
+          });
+
+          if (!response.ok) {
+            throw new Error(`Coordinator rejected publication with status ${response.status}`);
+          }
+        }),
+        softwareConfig.codex.executable,
+        softwareConfig.codex.model ?? undefined,
+        softwareConfig.codex.reasoningEffort ?? undefined,
+        softwareConfig.codex.mcps,
+      )
+    : new CommandSoftwareAgent(agentExecutable ?? "", agentArgs);
 
 await runSoftwareWorker(input, {
   agent,
