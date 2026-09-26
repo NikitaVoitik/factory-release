@@ -249,6 +249,135 @@ describe("TaskStore", () => {
     });
   });
 
+  it("recognizes a software result after the task advances and the database reopens", () => {
+    withDatabase(({ database, databasePath }) => {
+      const store = new TaskStore(
+        database,
+        createIdSequence(["software-queue-1", "claim-1", "qa-queue-1", "claim-2"]),
+        () => NOW,
+      );
+
+      store.createTask(TASK_ID, taskInput("S"));
+      startNext(store, 2, "software-attempt-1");
+
+      const result = {
+        outcome: "prepped" as const,
+        publications: [
+          {
+            repository: "client" as const,
+            branch: "factory/task-1",
+            url: "https://github.com/example-org/client/pull/42",
+          },
+        ],
+      };
+
+      expect(store.finishSoftwareAttempt(TASK_ID, "software-attempt-1", result).accepted).toBe(
+        true,
+      );
+      startNext(store, 5, "qa-attempt-1");
+      const history = store.getTaskHistory(TASK_ID);
+      database.$client.close();
+
+      const reopened = openFactoryDatabase(databasePath);
+
+      try {
+        const restored = new TaskStore(reopened);
+
+        const reordered = {
+          publications: result.publications.map((publication) => ({
+            url: publication.url,
+            branch: publication.branch,
+            repository: publication.repository,
+          })),
+          outcome: "prepped" as const,
+        };
+
+        expect(
+          restored.finishSoftwareAttempt(TASK_ID, "software-attempt-1", reordered),
+        ).toMatchObject({
+          accepted: true,
+          replayed: true,
+          task: { state: "in_qa" },
+        });
+        expect(
+          restored.finishSoftwareAttempt(TASK_ID, "software-attempt-1", {
+            ...result,
+            publications: [
+              {
+                repository: "client",
+                branch: "factory/task-1",
+                url: "https://github.com/example-org/client/pull/43",
+              },
+            ],
+          }).accepted,
+        ).toBe(false);
+        expect(
+          restored.finishSoftwareAttempt(TASK_ID, "software-attempt-1", { outcome: "failed" })
+            .accepted,
+        ).toBe(false);
+        expect(restored.getTaskHistory(TASK_ID)).toEqual(history);
+        expect(restored.getTaskQueueEntries(TASK_ID)).toHaveLength(2);
+      } finally {
+        reopened.$client.close();
+      }
+    });
+  });
+
+  it("does not enqueue another repair or replace the report on a repeated QA result", () => {
+    withStore(
+      ["software-queue-1", "claim-1", "qa-queue-1", "claim-2", "repair-queue-1"],
+      ({ store }) => {
+        store.createTask(TASK_ID, taskInput("S"));
+        startNext(store, 2, "software-attempt-1");
+        expectStored(
+          store.handleEvent(TASK_ID, 3, {
+            type: "software.prepped",
+            attemptId: "software-attempt-1",
+          }),
+        );
+        startNext(store, 5, "qa-attempt-1");
+        const report = qaReport("failed");
+
+        expect(store.finishQaAttempt(TASK_ID, "qa-attempt-1", report).accepted).toBe(true);
+        const history = store.getTaskHistory(TASK_ID);
+        const entries = store.getTaskQueueEntries(TASK_ID);
+        const { summary, ...reportWithoutSummary } = report;
+
+        expect(
+          store.finishQaAttempt(TASK_ID, "qa-attempt-1", {
+            summary,
+            ...reportWithoutSummary,
+          }),
+        ).toMatchObject({
+          accepted: true,
+          replayed: true,
+          task: { state: "software_queued" },
+        });
+        expect(
+          store.finishQaAttempt(TASK_ID, "qa-attempt-1", {
+            ...report,
+            summary: "A different report",
+          }).accepted,
+        ).toBe(false);
+        expect(store.getTaskHistory(TASK_ID)).toEqual(history);
+        expect(store.getTaskQueueEntries(TASK_ID)).toEqual(entries);
+        expect(store.getLatestQaReport(TASK_ID)?.report).toEqual(report);
+      },
+    );
+  });
+
+  it("does not acknowledge failure callbacks for attempts failed by the coordinator", () => {
+    withStore(["software-queue-1", "claim-1"], ({ store }) => {
+      store.createTask(TASK_ID, taskInput("S"));
+      startNext(store, 2, "software-attempt-1");
+
+      expect(store.failAttempt(TASK_ID, "software-attempt-1", "software").accepted).toBe(true);
+      expect(
+        store.finishSoftwareAttempt(TASK_ID, "software-attempt-1", { outcome: "failed" }).accepted,
+      ).toBe(false);
+    });
+  });
+
   it("records software failures as blocked attempts", () => {
     withStore(["software-queue-1", "claim-1"], ({ store }) => {
       store.createTask(TASK_ID, taskInput("S"));
@@ -549,6 +678,7 @@ describe("TaskStore", () => {
           { version: 12, filename: "012_notion_qa_failed_trigger.sql" },
           { version: 13, filename: "013_task_external_id.sql" },
           { version: 14, filename: "014_attempt_credentials.sql" },
+          { version: 15, filename: "015_attempt_result_digest.sql" },
         ]);
       } finally {
         reopened.$client.close();

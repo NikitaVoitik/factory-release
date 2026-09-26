@@ -1,5 +1,5 @@
-import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
-import { randomUUID } from "node:crypto";
+import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { createHash, randomUUID } from "node:crypto";
 import { verifyAttemptCredential } from "../attempt-credential.ts";
 import {
   initializeTask,
@@ -118,6 +118,7 @@ export type TaskUpdateResult =
   | {
       readonly accepted: true;
       readonly task: Task;
+      readonly replayed?: true;
     }
   | {
       readonly accepted: false;
@@ -567,42 +568,57 @@ export class TaskStore {
     attemptId: string,
     result: SoftwareAttemptResult,
   ): TaskUpdateResult {
-    return this.database.transaction(() => {
-      const task = this.getTask(taskId);
+    return this.database.transaction(
+      () => {
+        const task = this.getTask(taskId);
 
-      if (!task) {
-        return { accepted: false, reason: "task_not_found" };
-      }
+        if (!task) {
+          return { accepted: false, reason: "task_not_found" };
+        }
 
-      const event: StoreEvent =
-        result.outcome === "prepped"
-          ? { type: "software.prepped", attemptId }
-          : { type: "software.failed", attemptId };
+        const digest = digestAttemptResult(result);
 
-      const transition = this.applyEvent(taskId, task.version, event);
+        const event: StoreEvent =
+          result.outcome === "prepped"
+            ? { type: "software.prepped", attemptId }
+            : { type: "software.failed", attemptId };
 
-      if (!transition.accepted || result.outcome === "failed") {
-        return transition;
-      }
+        const transition = this.applyEvent(taskId, task.version, event);
 
-      if (result.publications.length === 0) {
-        throw new Error("A prepped software attempt requires at least one publication");
-      }
+        if (!transition.accepted) {
+          return this.replayAttemptResult(task, attemptId, "software", digest) ?? transition;
+        }
 
-      for (const publication of result.publications) {
-        this.saveSoftwarePublication(taskId, attemptId, publication);
-      }
+        this.database
+          .update(attempts)
+          .set({ resultDigest: digest })
+          .where(and(eq(attempts.id, attemptId), eq(attempts.taskId, taskId)))
+          .run();
 
-      const updatedTask = this.getTask(taskId);
+        if (result.outcome === "failed") {
+          return transition;
+        }
 
-      if (!updatedTask) {
-        throw new Error(`Task ${taskId} disappeared while recording its pull request`);
-      }
+        if (result.publications.length === 0) {
+          throw new Error("A prepped software attempt requires at least one publication");
+        }
 
-      this.enqueueNotionStatus(updatedTask, "Prepped");
+        for (const publication of result.publications) {
+          this.saveSoftwarePublication(taskId, attemptId, publication);
+        }
 
-      return { accepted: true, task: updatedTask };
-    });
+        const updatedTask = this.getTask(taskId);
+
+        if (!updatedTask) {
+          throw new Error(`Task ${taskId} disappeared while recording its pull request`);
+        }
+
+        this.enqueueNotionStatus(updatedTask, "Prepped");
+
+        return { accepted: true, task: updatedTask };
+      },
+      { behavior: "immediate" },
+    );
   }
 
   recordSoftwarePublication(
@@ -639,23 +655,34 @@ export class TaskStore {
   }
 
   finishQaAttempt(taskId: string, attemptId: string, result: QaAttemptResult): TaskUpdateResult {
-    return this.database.transaction(() => {
-      const task = this.getTask(taskId);
+    return this.database.transaction(
+      () => {
+        const task = this.getTask(taskId);
 
-      if (!task) {
-        return { accepted: false, reason: "task_not_found" };
-      }
+        if (!task) {
+          return { accepted: false, reason: "task_not_found" };
+        }
 
-      const event: StoreEvent =
-        result.outcome === "passed"
-          ? { type: "qa.passed", attemptId }
-          : result.outcome === "failed"
-            ? { type: "qa.failed", attemptId }
-            : { type: "qa.blocked", attemptId };
+        const digest = digestAttemptResult(result);
 
-      const transition = this.applyEvent(taskId, task.version, event);
+        const event: StoreEvent =
+          result.outcome === "passed"
+            ? { type: "qa.passed", attemptId }
+            : result.outcome === "failed"
+              ? { type: "qa.failed", attemptId }
+              : { type: "qa.blocked", attemptId };
 
-      if (transition.accepted) {
+        const transition = this.applyEvent(taskId, task.version, event);
+
+        if (!transition.accepted) {
+          return this.replayAttemptResult(task, attemptId, "qa", digest) ?? transition;
+        }
+
+        this.database
+          .update(attempts)
+          .set({ resultDigest: digest })
+          .where(and(eq(attempts.id, attemptId), eq(attempts.taskId, taskId)))
+          .run();
         this.database
           .insert(qaReports)
           .values({
@@ -665,17 +692,41 @@ export class TaskStore {
             createdAt: this.readClock(),
           })
           .run();
-      }
 
-      if (transition.accepted && result.outcome !== "blocked") {
-        this.enqueueNotionStatus(
-          transition.task,
-          result.outcome === "passed" ? "QA Passed" : "QA Failed",
-        );
-      }
+        if (result.outcome !== "blocked") {
+          this.enqueueNotionStatus(
+            transition.task,
+            result.outcome === "passed" ? "QA Passed" : "QA Failed",
+          );
+        }
 
-      return transition;
-    });
+        return transition;
+      },
+      { behavior: "immediate" },
+    );
+  }
+
+  private replayAttemptResult(
+    task: Task,
+    attemptId: string,
+    workType: WorkType,
+    digest: string,
+  ): TaskUpdateResult | null {
+    const attempt = this.database
+      .select({ id: attempts.id })
+      .from(attempts)
+      .where(
+        and(
+          eq(attempts.id, attemptId),
+          eq(attempts.taskId, task.id),
+          eq(attempts.workType, workType),
+          ne(attempts.status, "running"),
+          eq(attempts.resultDigest, digest),
+        ),
+      )
+      .get();
+
+    return attempt ? { accepted: true, task, replayed: true } : null;
   }
 
   failAttempt(taskId: string, attemptId: string, workType: WorkType): TaskUpdateResult {
@@ -1248,6 +1299,31 @@ export class TaskStore {
       })
       .run();
   }
+}
+
+function digestAttemptResult(result: SoftwareAttemptResult | QaAttemptResult): string {
+  const serialized =
+    "checks" in result
+      ? JSON.stringify({
+          outcome: result.outcome,
+          summary: result.summary,
+          blockingReason: result.blockingReason,
+          checks: result.checks,
+          repositories: result.repositories,
+          evidencePackage: result.evidencePackage,
+        })
+      : result.outcome === "prepped"
+        ? JSON.stringify({
+            outcome: result.outcome,
+            publications: result.publications.map(({ repository, branch, url }) => ({
+              repository,
+              branch,
+              url,
+            })),
+          })
+        : JSON.stringify({ outcome: result.outcome });
+
+  return createHash("sha256").update(serialized).digest("hex");
 }
 
 function queueEntryIdFor(event: PersistedEvent, task: Task): string | null {

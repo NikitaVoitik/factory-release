@@ -131,7 +131,10 @@ async function handleRequest(
       }
 
       sendJson(response, 200, { task: result.task });
-      stateChanged();
+
+      if (!result.replayed) {
+        stateChanged();
+      }
 
       return;
     }
@@ -213,7 +216,10 @@ async function handleRequest(
       }
 
       sendJson(response, 200, { task: result.task });
-      stateChanged();
+
+      if (!result.replayed) {
+        stateChanged();
+      }
 
       return;
     }

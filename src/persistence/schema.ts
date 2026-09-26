@@ -112,6 +112,7 @@ export const attempts = sqliteTable(
     workType: text("work_type", { enum: WORK_TYPES }).notNull(),
     status: text({ enum: ATTEMPT_STATUSES }).notNull(),
     credentialDigest: text("credential_digest").notNull(),
+    resultDigest: text("result_digest"),
     startedAt: text("started_at").notNull(),
     finishedAt: text("finished_at"),
   },

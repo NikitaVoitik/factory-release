@@ -617,6 +617,7 @@ describe("coordinator task API", () => {
         expect(store.getAttempts("task-1")).toMatchObject([
           { id: "software-attempt-1", status: "succeeded" },
         ]);
+        const history = store.getTaskHistory("task-1");
 
         const duplicate = await fetch(
           `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/prepped`,
@@ -631,6 +632,24 @@ describe("coordinator task API", () => {
           }),
         );
 
+        const conflictingPublication = await fetch(
+          `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/prepped`,
+          workerJsonRequest({
+            publications: [
+              {
+                repository: "client",
+                branch: "factory/task-1",
+                url: "https://github.com/example-org/client/pull/43",
+              },
+            ],
+          }),
+        );
+
+        const conflictingOutcome = await fetch(
+          `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/failed`,
+          authorizedPost("worker-token-1"),
+        );
+
         const latePublication = await fetch(
           `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/publications`,
           workerJsonRequest({
@@ -640,10 +659,87 @@ describe("coordinator task API", () => {
           }),
         );
 
-        expect(duplicate.status).toBe(409);
+        expect(duplicate.status).toBe(200);
+        expect(conflictingPublication.status).toBe(409);
+        expect(conflictingOutcome.status).toBe(409);
         expect(latePublication.status).toBe(409);
+        expect(store.getTaskHistory("task-1")).toEqual(history);
+        expect(store.getTask("task-1")?.pullRequests).toMatchObject([
+          { repository: "client", url: "https://github.com/example-org/client/pull/42" },
+        ]);
       },
       ["software-attempt-1"],
+    );
+  });
+
+  it("acknowledges the same QA result after its response is lost, but rejects a changed report", async () => {
+    await withServer(
+      ["software-queue-1", "claim-1", "qa-queue-1", "claim-2"],
+      ["task-1"],
+      async ({ apiUrl, store }) => {
+        await fetch(
+          `${apiUrl}/tasks`,
+          jsonRequest({
+            title: "QA callback replay",
+            description: "Check the result contract.",
+            complexity: "L",
+          }),
+        );
+        await fetch(`${apiUrl}/dispatch`, { method: "POST" });
+        await fetch(
+          `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/prepped`,
+          workerJsonRequest({
+            publications: [
+              {
+                repository: "client",
+                branch: "factory/task-1",
+                url: "https://github.com/example-org/client/pull/42",
+              },
+            ],
+          }),
+        );
+        await fetch(`${apiUrl}/dispatch`, { method: "POST" });
+
+        const report = {
+          outcome: "blocked",
+          summary: "QA could not finish.",
+          blockingReason: "The test environment was unavailable.",
+          checks: [],
+          repositories: [],
+          evidencePackage: {
+            status: "unavailable",
+            warnings: ["Evidence could not be finalized."],
+          },
+        };
+
+        const resultUrl = `${apiUrl}/tasks/task-1/qa-attempts/qa-attempt-1/blocked`;
+
+        const first = await fetch(resultUrl, workerJsonRequest(report, "worker-token-2"));
+
+        expect(first.status).toBe(200);
+        const history = store.getTaskHistory("task-1");
+        const { summary, ...reportWithoutSummary } = report;
+
+        const duplicate = await fetch(
+          resultUrl,
+          workerJsonRequest({ summary, ...reportWithoutSummary }, "worker-token-2"),
+        );
+
+        const conflicting = await fetch(
+          resultUrl,
+          workerJsonRequest({ ...report, summary: "A different result." }, "worker-token-2"),
+        );
+
+        expect(duplicate.status).toBe(200);
+        expect(conflicting.status).toBe(409);
+        expect(store.getTaskHistory("task-1")).toEqual(history);
+        expect(store.getAttempts("task-1")).toMatchObject([
+          { id: "qa-attempt-1", status: "blocked" },
+          { id: "software-attempt-1", status: "succeeded" },
+        ]);
+        expect(store.getLatestQaReport("task-1")?.report.summary).toBe(report.summary);
+      },
+      ["software-attempt-1", "qa-attempt-1"],
     );
   });
 
@@ -651,7 +747,7 @@ describe("coordinator task API", () => {
     await withServer(
       ["software-queue-1", "claim-1", "software-retry-queue"],
       ["task-1"],
-      async ({ apiUrl }) => {
+      async ({ apiUrl, store }) => {
         await fetch(
           `${apiUrl}/tasks`,
           jsonRequest({
@@ -693,6 +789,16 @@ describe("coordinator task API", () => {
         });
         expect(missingTask.status).toBe(401);
         await expect(missingTask.json()).resolves.toEqual({ error: "worker_unauthorized" });
+
+        const history = store.getTaskHistory("task-1");
+
+        const repeatedFailure = await fetch(
+          `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/failed`,
+          authorizedPost("worker-token-1"),
+        );
+
+        expect(repeatedFailure.status).toBe(200);
+        expect(store.getTaskHistory("task-1")).toEqual(history);
 
         const retried = await fetch(`${apiUrl}/tasks/task-1/software-retry`, {
           method: "POST",

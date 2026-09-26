@@ -22,6 +22,7 @@ const MIGRATIONS = [
   { version: 12, filename: "012_notion_qa_failed_trigger.sql" },
   { version: 13, filename: "013_task_external_id.sql" },
   { version: 14, filename: "014_attempt_credentials.sql" },
+  { version: 15, filename: "015_attempt_result_digest.sql" },
 ] as const;
 
 export type FactoryDatabase = BetterSQLite3Database<typeof schema> & {
