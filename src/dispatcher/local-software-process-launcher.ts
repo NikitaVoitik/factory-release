@@ -144,6 +144,10 @@ export class LocalSoftwareProcessLauncher implements WorkerLauncher {
     this.logRoot = logRoot ? resolvePath(logRoot) : undefined;
   }
 
+  activeWorkerCount(): number {
+    return Number(this.active);
+  }
+
   async launch(request: LaunchRequest, authorization: WorkerAuthorization): Promise<WorkerHandle> {
     if (this.active) {
       throw new Error("The local software worker is already running");

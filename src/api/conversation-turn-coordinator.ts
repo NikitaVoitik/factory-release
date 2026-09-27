@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAttemptCredential, digestAttemptCredential } from "../attempt-credential.ts";
 import type { S3SessionStore, StoredSessionFile } from "../conversation/s3-session-store.ts";
-import type { LocalDispatcher } from "../dispatcher/local-dispatcher.ts";
+import type { Dispatcher } from "../dispatcher/local-dispatcher.ts";
 import type { NotionTaskSource } from "../notion/notion-task-source.ts";
 import type { ConversationStore } from "../persistence/conversation-store.ts";
 import type { TaskStore } from "../persistence/task-store.ts";
@@ -63,7 +63,7 @@ export function createConversationCoordinatorServer(
   store: TaskStore,
   turns: ConversationTurnCoordinator,
   createId: () => string = randomUUID,
-  dispatcher?: LocalDispatcher,
+  dispatcher?: Dispatcher,
   notionTaskSource?: NotionTaskSource,
   stateChanged: () => void = () => undefined,
 ): Server {

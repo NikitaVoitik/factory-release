@@ -1,4 +1,4 @@
-import type { LocalDispatcher } from "../dispatcher/local-dispatcher.ts";
+import type { Dispatcher } from "../dispatcher/local-dispatcher.ts";
 import type { NotionTaskStatusSink, NotionTriggerSource } from "../notion/notion-task-source.ts";
 import type { TaskStore } from "../persistence/task-store.ts";
 
@@ -8,7 +8,7 @@ const NOTION_POLL_OVERLAP_MS = 60_000;
 
 export class CoordinatorRunner {
   private readonly store: TaskStore;
-  private readonly dispatcher: LocalDispatcher;
+  private readonly dispatcher: Dispatcher;
   private readonly notionStatusSink: NotionTaskStatusSink | undefined;
   private readonly notionTriggerSource: NotionTriggerSource | undefined;
   private readonly reportError: ReportError;
@@ -25,7 +25,7 @@ export class CoordinatorRunner {
 
   constructor(
     store: TaskStore,
-    dispatcher: LocalDispatcher,
+    dispatcher: Dispatcher,
     notionStatusSink?: NotionTaskStatusSink,
     reportError: ReportError = console.error,
     dispatchIntervalMs = 1_000,

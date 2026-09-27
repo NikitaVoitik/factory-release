@@ -75,6 +75,10 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
     this.onExit = onExit;
   }
 
+  activeWorkerCount(): number {
+    return Number(this.active);
+  }
+
   async launch(request: LaunchRequest, authorization: WorkerAuthorization): Promise<WorkerHandle> {
     if (process.platform === "win32") {
       throw new Error("Local QA workers require a POSIX operating system");

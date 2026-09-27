@@ -159,3 +159,32 @@ control.
 Adding a file is enough for another named assistant **when** it uses these supported workspace,
 invocation, and completion adapters; it does not register a new event source. Slack/Jev routing,
 EC2-per-turn orchestration, custom triggers, and Slack QA report links are not implemented.
+
+## Coordinator deployment drain
+
+Set `FACTORY_DEPLOY_PORT` to enable a separate deployment-control HTTP listener, always bound
+to `127.0.0.1`. Do not forward or publish that port to worker hosts. The deployment process
+must run on the coordinator host (or enter its container network namespace).
+
+```sh
+curl -fsS -X POST http://127.0.0.1:$FACTORY_DEPLOY_PORT/drain
+curl -fsS http://127.0.0.1:$FACTORY_DEPLOY_PORT/drain
+```
+
+The first request stops new dispatches, including manual `POST /dispatch`, but preserves
+queued tasks, Notion intake, status updates, and worker result callbacks. Poll until `ready`
+is `true`: no launch is in progress, no attempt or conversation claim is running, and both
+local worker processes have exited. If the deploy deadline expires, **keep the running
+coordinator and workers** and cancel the drain:
+
+```sh
+curl -fsS -X DELETE http://127.0.0.1:$FACTORY_DEPLOY_PORT/drain
+```
+
+This is a coordinator admission and local-process guard, **not** an AWS deployment pipeline
+or remote EC2 worker lifecycle tracker. Before remote workers are introduced, the launcher
+must report their actual termination as well as their result; a recorded callback alone is
+not proof that the worker exited. Direct CLI access to the coordinator's SQLite file bypasses
+this guard and is not a supported deployment path. The deployed coordinator does not yet
+start conversation turns; when it gains that ability, its admission and in-memory reply
+lifecycle must join this drain before enabling conversation deployments.

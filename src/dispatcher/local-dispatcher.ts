@@ -39,11 +39,18 @@ export type DispatchResult =
       readonly type: "queue_empty";
     }
   | {
+      readonly type: "paused";
+    }
+  | {
       readonly type: "started";
       readonly attemptId: string;
       readonly claim: QueueClaim;
       readonly task: Task;
     };
+
+export interface Dispatcher {
+  dispatchNext(): Promise<DispatchResult>;
+}
 
 type CreateId = () => string;
 

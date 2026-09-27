@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { text } from "node:stream/consumers";
 import * as v from "valibot";
-import type { DispatchResult, LocalDispatcher } from "../dispatcher/local-dispatcher.ts";
+import type { DispatchResult, Dispatcher } from "../dispatcher/local-dispatcher.ts";
 import type { NotionTaskSource } from "../notion/notion-task-source.ts";
 import type { CreateTaskResult, QaReportRecord, TaskStore } from "../persistence/task-store.ts";
 import type { Task } from "../task.ts";
@@ -24,7 +24,7 @@ type ApiResponse =
 export function createCoordinatorServer(
   store: TaskStore,
   createId: CreateId = randomUUID,
-  dispatcher?: LocalDispatcher,
+  dispatcher?: Dispatcher,
   notionTaskSource?: NotionTaskSource,
   stateChanged: StateChanged = () => undefined,
 ): Server {
@@ -46,7 +46,7 @@ export async function handleRequest(
   response: ServerResponse,
   store: TaskStore,
   createId: CreateId,
-  dispatcher: LocalDispatcher | undefined,
+  dispatcher: Dispatcher | undefined,
   notionTaskSource: NotionTaskSource | undefined,
   stateChanged: StateChanged,
 ): Promise<void> {
@@ -54,7 +54,8 @@ export async function handleRequest(
     const url = new URL(request.url ?? "/", "http://coordinator.local");
 
     if (request.method === "POST" && url.pathname === "/dispatch" && dispatcher) {
-      sendJson(response, 200, await dispatcher.dispatchNext());
+      const result = await dispatcher.dispatchNext();
+      sendJson(response, result.type === "paused" ? 503 : 200, result);
 
       return;
     }

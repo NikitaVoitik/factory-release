@@ -20,6 +20,7 @@ import { ConversationStore } from "../persistence/conversation-store.ts";
 import { TaskStore } from "../persistence/task-store.ts";
 import { parseRuntimeSelection } from "../runtime-selection.ts";
 import { CoordinatorRunner } from "../coordinator/coordinator-runner.ts";
+import { createDeploymentControlServer, DeploymentDrain } from "../coordinator/deployment-drain.ts";
 import { createNotionPollingConfig } from "../config-values.ts";
 import { S3SessionStore } from "../conversation/s3-session-store.ts";
 
@@ -35,6 +36,10 @@ class UnsupportedWorkerLauncher implements WorkerLauncher {
   async launch(): Promise<WorkerHandle> {
     throw new Error(`Local ${this.workType} worker is not configured`);
   }
+
+  activeWorkerCount(): number {
+    return 0;
+  }
 }
 
 const databasePath = process.env.FACTORY_DATABASE_PATH ?? "factory.sqlite";
@@ -45,6 +50,20 @@ const port = Number(process.env.FACTORY_PORT ?? "3210");
 
 if (!Number.isInteger(port) || port < 1 || port > 65_535) {
   throw new Error("FACTORY_PORT must be an integer from 1 through 65535");
+}
+
+const deploymentPort = process.env.FACTORY_DEPLOY_PORT
+  ? Number(process.env.FACTORY_DEPLOY_PORT)
+  : undefined;
+
+if (
+  deploymentPort !== undefined &&
+  (!Number.isInteger(deploymentPort) ||
+    deploymentPort < 1 ||
+    deploymentPort > 65_535 ||
+    deploymentPort === port)
+) {
+  throw new Error("FACTORY_DEPLOY_PORT must be a distinct integer from 1 through 65535");
 }
 
 const database = openFactoryDatabase(databasePath);
@@ -72,43 +91,65 @@ const notion = notionConfig.token
   ? new NotionApiTaskSource(notionConfig.token, fetch, undefined, notionConfig.dataSourceId)
   : undefined;
 
+const softwareLauncher =
+  softwareWorkspaceRoot || softwareAgentExecutable
+    ? new LocalSoftwareProcessLauncher(
+        process.execPath,
+        [fileURLToPath(new URL("../worker/software-worker-main.ts", import.meta.url))],
+        coordinatorUrl,
+        process.env,
+        (_exit, request) => {
+          failActiveAttemptOnWorkerExit(store, request);
+        },
+        process.env.FACTORY_SOFTWARE_LOG_ROOT ??
+          process.env.FACTORY_QA_ARTIFACT_ROOT ??
+          "artifacts",
+      )
+    : new UnsupportedWorkerLauncher("software");
+
+const qaLauncher =
+  qaWorkspaceRoot || qaAgentExecutable
+    ? new LocalQaProcessLauncher(
+        process.execPath,
+        [fileURLToPath(new URL("../worker/qa-worker-main.ts", import.meta.url))],
+        coordinatorUrl,
+        qaRuntimeSelection,
+        process.env,
+        (_exit, request) => {
+          failActiveAttemptOnWorkerExit(store, request);
+        },
+      )
+    : new UnsupportedWorkerLauncher("QA");
+
 const dispatcher =
   softwareWorkspaceRoot || softwareAgentExecutable || qaWorkspaceRoot || qaAgentExecutable
-    ? new LocalDispatcher(
-        store,
-        softwareWorkspaceRoot || softwareAgentExecutable
-          ? new LocalSoftwareProcessLauncher(
-              process.execPath,
-              [fileURLToPath(new URL("../worker/software-worker-main.ts", import.meta.url))],
-              coordinatorUrl,
-              process.env,
-              (_exit, request) => {
-                failActiveAttemptOnWorkerExit(store, request);
-              },
-              process.env.FACTORY_SOFTWARE_LOG_ROOT ??
-                process.env.FACTORY_QA_ARTIFACT_ROOT ??
-                "artifacts",
-            )
-          : new UnsupportedWorkerLauncher("software"),
-        qaWorkspaceRoot || qaAgentExecutable
-          ? new LocalQaProcessLauncher(
-              process.execPath,
-              [fileURLToPath(new URL("../worker/qa-worker-main.ts", import.meta.url))],
-              coordinatorUrl,
-              qaRuntimeSelection,
-              process.env,
-              (_exit, request) => {
-                failActiveAttemptOnWorkerExit(store, request);
-              },
-            )
-          : new UnsupportedWorkerLauncher("QA"),
+    ? new LocalDispatcher(store, softwareLauncher, qaLauncher)
+    : undefined;
+
+const bucket = process.env.FACTORY_AGENT_SESSION_BUCKET;
+
+const region = process.env.FACTORY_AGENT_SESSION_REGION;
+
+const sessionClient = bucket && region ? new S3Client({ region }) : undefined;
+
+const turns =
+  bucket && region && sessionClient
+    ? new ConversationTurnCoordinator(
+        new ConversationStore(database),
+        new S3SessionStore(bucket, region, sessionClient),
       )
     : undefined;
+
+const drain = new DeploymentDrain(
+  database,
+  dispatcher,
+  () => softwareLauncher.activeWorkerCount() + qaLauncher.activeWorkerCount(),
+);
 
 const runner = dispatcher
   ? new CoordinatorRunner(
       store,
-      dispatcher,
+      drain,
       notion,
       console.error,
       1_000,
@@ -117,26 +158,25 @@ const runner = dispatcher
     )
   : undefined;
 
-const bucket = process.env.FACTORY_AGENT_SESSION_BUCKET;
+const server = turns
+  ? createConversationCoordinatorServer(
+      store,
+      turns,
+      undefined,
+      dispatcher ? drain : undefined,
+      notion,
+      () => runner?.wake(),
+    )
+  : createCoordinatorServer(store, undefined, dispatcher ? drain : undefined, notion, () =>
+      runner?.wake(),
+    );
 
-const region = process.env.FACTORY_AGENT_SESSION_REGION;
+const deploymentServer =
+  deploymentPort === undefined
+    ? undefined
+    : createDeploymentControlServer(drain, () => runner?.wake());
 
-const sessionClient = bucket && region ? new S3Client({ region }) : undefined;
-
-const server =
-  bucket && region && sessionClient
-    ? createConversationCoordinatorServer(
-        store,
-        new ConversationTurnCoordinator(
-          new ConversationStore(database),
-          new S3SessionStore(bucket, region, sessionClient),
-        ),
-        undefined,
-        dispatcher,
-        notion,
-        () => runner?.wake(),
-      )
-    : createCoordinatorServer(store, undefined, dispatcher, notion, () => runner?.wake());
+deploymentServer?.listen(deploymentPort, "127.0.0.1");
 
 server.listen(port, host, () => {
   process.stdout.write(`Factory coordinator listening at http://${host}:${port}\n`);
@@ -145,5 +185,6 @@ server.listen(port, host, () => {
 
 server.once("close", () => {
   runner?.stop();
+  deploymentServer?.close();
   sessionClient?.destroy();
 });
