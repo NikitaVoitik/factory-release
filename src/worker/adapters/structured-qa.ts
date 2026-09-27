@@ -1,23 +1,22 @@
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
-import type { QaAgentInput } from "../dispatcher/local-qa-process-launcher.ts";
+import type { QaAgentInput } from "../../dispatcher/local-qa-process-launcher.ts";
 import {
-  appendCodexMcpArguments,
-  appendCodexReasoningEffortArgument,
   NO_MCP_OVERRIDES,
   type CodexReasoningEffort,
   type CodexMcpConfiguration,
-} from "./codex-mcp.ts";
+} from "../codex-mcp.ts";
+import { CodexRuntime } from "../codex-runtime.ts";
 import {
   PRODUCT_REPOSITORIES,
   type PreparedQaWorkspaces,
   type QaWorkspaceResolver,
-} from "./product-workspace-resolver.ts";
-import { SpawnCommandRunner, type OutputCommandRunner } from "./command-runner.ts";
-import type { QaAgent } from "./qa-worker.ts";
-import { prepareQaArtifactDirectory } from "./qa-artifacts.ts";
-import { qaModeForTask } from "./qa-mode.ts";
+} from "../product-workspace-resolver.ts";
+import { SpawnCommandRunner, type OutputCommandRunner } from "../command-runner.ts";
+import type { QaAgent } from "../qa-worker.ts";
+import { prepareQaArtifactDirectory } from "../qa-artifacts.ts";
+import { qaModeForTask } from "../qa-mode.ts";
 import {
   assembleQaReport,
   createBlockedQaReport,
@@ -25,32 +24,31 @@ import {
   QA_CHECK_JOURNAL_FILENAME,
   type QaAgentReport,
   type QaRepositoryRevision,
-} from "./qa-report.ts";
-import type { ResolvedRuntime, RuntimePolicy } from "./runtime-policy.ts";
+} from "../qa-report.ts";
+import type { ResolvedRuntime, RuntimePolicy } from "../runtime-policy.ts";
 
 type ReadTextFile = (path: string) => Promise<string>;
 
 type PrepareArtifacts = (artifactDirectory: string, baseConfigPath: string) => Promise<string>;
 
 const PLAYWRIGHT_MCP_CONFIG_PATH = fileURLToPath(
-  new URL("../../tools/playwright-mcp.json", import.meta.url),
+  new URL("../../../tools/playwright-mcp.json", import.meta.url),
 );
 
 const PLAYWRIGHT_MCP_CLI_PATH = fileURLToPath(
-  new URL("../../node_modules/@playwright/mcp/cli.js", import.meta.url),
+  new URL("../../../node_modules/@playwright/mcp/cli.js", import.meta.url),
 );
 
-export class CodexQaAgent implements QaAgent {
+export class CodexStructuredQaAdapter implements QaAgent {
   private readonly workspaceResolver: QaWorkspaceResolver;
   private readonly runtimePolicy: RuntimePolicy;
   private readonly instructions: string;
-  private readonly executable: string;
-  private readonly model: string | undefined;
-  private readonly reasoningEffort: CodexReasoningEffort | undefined;
+  private readonly codex: CodexRuntime;
   private readonly mcpConfiguration: CodexMcpConfiguration;
   private readonly commandRunner: OutputCommandRunner;
   private readonly readTextFile: ReadTextFile;
   private readonly prepareArtifacts: PrepareArtifacts;
+  private readonly overrides: readonly string[];
 
   constructor(
     workspaceResolver: QaWorkspaceResolver,
@@ -63,57 +61,39 @@ export class CodexQaAgent implements QaAgent {
     commandRunner: OutputCommandRunner = new SpawnCommandRunner(),
     readTextFile: ReadTextFile = (path) => readFile(path, "utf8"),
     prepareArtifacts: PrepareArtifacts = prepareQaArtifactDirectory,
+    overrides: readonly string[] = [],
   ) {
     this.workspaceResolver = workspaceResolver;
     this.runtimePolicy = runtimePolicy;
     this.instructions = instructions;
-    this.executable = executable;
-    this.model = model;
-    this.reasoningEffort = reasoningEffort;
+    this.codex = new CodexRuntime(
+      { executable, model, reasoningEffort, mcps: mcpConfiguration },
+      commandRunner,
+    );
     this.mcpConfiguration = mcpConfiguration;
     this.commandRunner = commandRunner;
     this.readTextFile = readTextFile;
     this.prepareArtifacts = prepareArtifacts;
+    this.overrides = overrides;
   }
 
   async run(input: QaAgentInput): Promise<QaAgentReport> {
     const prepared = await this.workspaceResolver.prepare(input);
     const runtime = this.runtimePolicy.resolve(input.runtimeSelection);
 
-    const args = [
-      "exec",
-      "--cd",
-      prepared.agentPath,
-      "--skip-git-repo-check",
-      "--sandbox",
-      "workspace-write",
-      "--add-dir",
-      input.artifactDirectory,
-      "--color",
-      "never",
-    ];
-
-    if (this.model) {
-      args.push("--model", this.model);
-    }
-
     const playwrightConfigPath = this.mcpConfiguration.enabled.includes("playwright")
       ? await this.prepareArtifacts(input.artifactDirectory, PLAYWRIGHT_MCP_CONFIG_PATH)
       : undefined;
 
-    appendCodexReasoningEffortArgument(args, this.reasoningEffort);
-    appendCodexMcpArguments(args, this.mcpConfiguration);
-    appendFactoryPlaywrightMcpArguments(args, playwrightConfigPath);
-    args.push("-");
-
     let report: QaAgentReport;
 
     try {
-      const output = await this.commandRunner.read(
-        this.executable,
-        args,
-        createQaPrompt(input, runtime, this.instructions, prepared),
-      );
+      const output = await this.codex.read({
+        workspace: prepared.agentPath,
+        additionalDirectories: [input.artifactDirectory],
+        prompt: createQaPrompt(input, runtime, this.instructions, prepared),
+        overrides: [...this.overrides, ...factoryPlaywrightMcpOverrides(playwrightConfigPath)],
+      });
 
       const journal = await this.readJournal(input.artifactDirectory);
       report = assembleQaReport(parseQaFinalVerdict(output), journal, []);
@@ -185,26 +165,20 @@ export class CodexQaAgent implements QaAgent {
   }
 }
 
-function appendFactoryPlaywrightMcpArguments(
-  args: string[],
-  playwrightConfigPath: string | undefined,
-): void {
+function factoryPlaywrightMcpOverrides(playwrightConfigPath: string | undefined): string[] {
   if (!playwrightConfigPath) {
-    return;
+    return [];
   }
 
-  args.push(
-    "--config",
+  return [
     `mcp_servers.playwright.command=${JSON.stringify(process.execPath)}`,
-    "--config",
     `mcp_servers.playwright.env.PWTEST_SOCKETS_DIR=${JSON.stringify("/tmp")}`,
-    "--config",
     `mcp_servers.playwright.args=${JSON.stringify([
       PLAYWRIGHT_MCP_CLI_PATH,
       "--config",
       playwrightConfigPath,
     ])}`,
-  );
+  ];
 }
 
 export function createQaPrompt(

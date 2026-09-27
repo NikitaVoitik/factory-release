@@ -1,33 +1,29 @@
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import * as v from "valibot";
-import type { SoftwareAgentInput } from "../dispatcher/local-software-process-launcher.ts";
-import { SOFTWARE_REPOSITORIES, type SoftwareRepositoryName } from "../tasks/repositories.ts";
-import type { SoftwareAgent } from "./software-worker.ts";
-import { SpawnCommandRunner, type CommandRunner } from "./command-runner.ts";
-import type { SoftwareWorkspace } from "./product-software-workspace.ts";
+import type { SoftwareAgentInput } from "../../dispatcher/local-software-process-launcher.ts";
+import { SOFTWARE_REPOSITORIES, type SoftwareRepositoryName } from "../../tasks/repositories.ts";
+import type { SoftwareAgent } from "../software-worker.ts";
+import { SpawnCommandRunner, type CommandRunner } from "../command-runner.ts";
+import type { SoftwareWorkspace } from "../product-software-workspace.ts";
 import type {
   PublishedSoftware,
   SoftwareChangeDescription,
   SoftwarePublisher,
-} from "./software-publisher.ts";
+} from "../software-publisher.ts";
 import {
-  appendCodexMcpArguments,
-  appendCodexReasoningEffortArgument,
   NO_MCP_OVERRIDES,
   type CodexMcpConfiguration,
   type CodexReasoningEffort,
-} from "./codex-mcp.ts";
+} from "../codex-mcp.ts";
+import { CodexRuntime } from "../codex-runtime.ts";
 
-export class CodexSoftwareAgent implements SoftwareAgent {
+export class CodexStructuredSoftwareAdapter implements SoftwareAgent {
   private readonly workspace: SoftwareWorkspace;
   private readonly publisher: SoftwarePublisher;
   private readonly instructions: string;
-  private readonly executable: string;
-  private readonly model: string | undefined;
-  private readonly reasoningEffort: CodexReasoningEffort | undefined;
-  private readonly mcpConfiguration: CodexMcpConfiguration;
-  private readonly commandRunner: CommandRunner;
+  private readonly codex: CodexRuntime<CommandRunner>;
+  private readonly overrides: readonly string[];
 
   constructor(
     workspace: SoftwareWorkspace,
@@ -38,15 +34,16 @@ export class CodexSoftwareAgent implements SoftwareAgent {
     reasoningEffort?: CodexReasoningEffort,
     mcpConfiguration: CodexMcpConfiguration = NO_MCP_OVERRIDES,
     commandRunner: CommandRunner = new SpawnCommandRunner(),
+    overrides: readonly string[] = [],
   ) {
     this.workspace = workspace;
     this.publisher = publisher;
     this.instructions = instructions;
-    this.executable = executable;
-    this.model = model;
-    this.reasoningEffort = reasoningEffort;
-    this.mcpConfiguration = mcpConfiguration;
-    this.commandRunner = commandRunner;
+    this.codex = new CodexRuntime(
+      { executable, model, reasoningEffort, mcps: mcpConfiguration },
+      commandRunner,
+    );
+    this.overrides = overrides;
   }
 
   async run(input: SoftwareAgentInput): Promise<PublishedSoftware | null> {
@@ -68,38 +65,16 @@ export class CodexSoftwareAgent implements SoftwareAgent {
     });
     await rm(resultPath, { force: true });
 
-    const args = [
-      "exec",
-      "--cd",
-      prepared.path,
-      "--skip-git-repo-check",
-      "--sandbox",
-      "workspace-write",
-      "--json",
-      "--color",
-      "never",
-      "--output-schema",
-      schemaPath,
-      "--output-last-message",
-      resultPath,
-    ];
-
-    if (this.model) {
-      args.push("--model", this.model);
-    }
-
-    appendCodexReasoningEffortArgument(args, this.reasoningEffort);
-    appendCodexMcpArguments(args, this.mcpConfiguration);
-
-    args.push("-");
-
     try {
       if (
-        !(await this.commandRunner.run(
-          this.executable,
-          args,
-          createSoftwarePrompt(input, this.instructions),
-        ))
+        !(await this.codex.run({
+          workspace: prepared.path,
+          outputSchema: schemaPath,
+          outputLastMessage: resultPath,
+          json: true,
+          prompt: createSoftwarePrompt(input, this.instructions),
+          overrides: this.overrides,
+        }))
       ) {
         throw new Error("Codex software agent exited without a successful result");
       }

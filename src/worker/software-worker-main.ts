@@ -3,8 +3,9 @@ import {
   readSoftwareWorkerInput,
   runSoftwareWorker,
 } from "./software-worker.ts";
-import { loadAgentConfig } from "./agent-config.ts";
-import { CodexSoftwareAgent } from "./codex-software-agent.ts";
+import { loadAgentConfig, requireAgentInvocation } from "./agent-config.ts";
+import { CodexStructuredSoftwareAdapter } from "./adapters/structured-software.ts";
+import { codexPluginOverrides } from "./codex-plugin.ts";
 import { GitHubSoftwarePublisher } from "./software-publisher.ts";
 import * as v from "valibot";
 import { createProductSoftwareWorkspace } from "./product-software-workspace.ts";
@@ -27,9 +28,13 @@ const input = await readSoftwareWorkerInput();
 
 const softwareConfig = workspaceRoot ? await loadAgentConfig("software") : null;
 
+if (softwareConfig) {
+  requireAgentInvocation(softwareConfig, "structured-software");
+}
+
 const agent =
   workspaceRoot && softwareConfig
-    ? new CodexSoftwareAgent(
+    ? new CodexStructuredSoftwareAdapter(
         createProductSoftwareWorkspace(workspaceRoot),
         new GitHubSoftwarePublisher(undefined, async (publication) => {
           if (!input.resultUrls.publication) {
@@ -54,6 +59,8 @@ const agent =
         softwareConfig.codex.model ?? undefined,
         softwareConfig.codex.reasoningEffort ?? undefined,
         softwareConfig.codex.mcps,
+        undefined,
+        codexPluginOverrides(softwareConfig.codex.plugins),
       )
     : new CommandSoftwareAgent(agentExecutable ?? "", agentArgs);
 

@@ -1,6 +1,7 @@
 import { parseArgs } from "node:util";
 import * as v from "valibot";
 import { TASK_INPUT_SCHEMA } from "../tasks/task-input.ts";
+import { runNamedAgent } from "../worker/named-agent-run.ts";
 
 export interface CliDependencies {
   readonly apiUrl: string;
@@ -14,6 +15,34 @@ export async function runCli(
   dependencies: CliDependencies,
 ): Promise<void> {
   const [resource, action, ...commandArgs] = args;
+
+  if (resource === "agent" && action === "run") {
+    const [name, ...options] = commandArgs;
+
+    if (!name) {
+      throw new Error(usage());
+    }
+
+    const { values } = parseArgs({
+      args: options,
+      options: { "message-file": { type: "string" } },
+      strict: true,
+    });
+
+    if (!values["message-file"]) {
+      throw new Error(usage());
+    }
+
+    const { reply, artifactPath } = await runNamedAgent(
+      name,
+      dependencies.readFile(values["message-file"]),
+    );
+
+    dependencies.write(reply);
+    dependencies.write(`Local reply artifact: ${artifactPath}`);
+
+    return;
+  }
 
   if (resource !== "task") {
     throw new Error(usage());
@@ -135,5 +164,6 @@ function usage(): string {
     "  factory task add-notion <page-url>",
     "  factory task show <task-id>",
     "  factory task qa-report <task-id>",
+    "  factory agent run <name> --message-file <path>",
   ].join("\n");
 }

@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { loadAgentConfig } from "./agent-config.ts";
+import { loadAgentConfig, requireAgentInvocation } from "./agent-config.ts";
 
 const directories: string[] = [];
 
@@ -17,44 +17,59 @@ async function configDirectory(): Promise<string> {
   return directory;
 }
 
-it("loads the selected agent setup anew for each invocation", async () => {
-  const directory = await configDirectory();
-
-  const config = {
-    instructions: "Independent QA assistant.",
+function setup() {
+  return {
+    instructions: "Independent assistant.",
     codex: {
       executable: "codex",
       model: "gpt-5",
       reasoningEffort: "high",
       mcps: { enabled: ["playwright"], disabled: ["other"] },
+      plugins: { enabled: [], disabled: [] },
+    },
+    workspace: "scratch",
+    invocations: {
+      conversation: { input: "message", completion: "reply" },
     },
   };
+}
 
-  await writeFile(join(directory, "qa.json"), JSON.stringify(config));
+it("loads the selected agent setup anew for each invocation", async () => {
+  const directory = await configDirectory();
+  const config = setup();
+
+  await writeFile(join(directory, "analyst.json"), JSON.stringify(config));
   await writeFile(
-    join(directory, "software.json"),
+    join(directory, "writer.json"),
     JSON.stringify({
-      instructions: "Software implementation assistant.",
+      ...setup(),
+      instructions: "Writing assistant.",
       codex: {
         executable: "other-codex",
         model: null,
         reasoningEffort: null,
         mcps: { enabled: [], disabled: ["playwright"] },
+        plugins: { enabled: [], disabled: [] },
       },
     }),
   );
 
-  const runningInvocation = await loadAgentConfig("qa", directory);
+  const runningInvocation = await loadAgentConfig("analyst", directory);
   expect(runningInvocation.codex).toEqual(config.codex);
-  expect((await loadAgentConfig("software", directory)).codex.mcps.disabled).toEqual([
-    "playwright",
-  ]);
+  expect(runningInvocation.workspace).toBe("scratch");
+  expect(requireAgentInvocation(runningInvocation, "conversation")).toEqual({
+    input: "message",
+    completion: "reply",
+  });
+  expect((await loadAgentConfig("writer", directory)).codex.mcps.disabled).toEqual(["playwright"]);
 
   config.codex.model = "gpt-5.1";
-  await writeFile(join(directory, "qa.json"), JSON.stringify(config));
+  config.instructions = "Updated instructions.";
+  await writeFile(join(directory, "analyst.json"), JSON.stringify(config));
 
-  expect((await loadAgentConfig("qa", directory)).codex.model).toBe("gpt-5.1");
+  expect((await loadAgentConfig("analyst", directory)).codex.model).toBe("gpt-5.1");
   expect(runningInvocation.codex.model).toBe("gpt-5");
+  expect(runningInvocation.instructions).toBe("Independent assistant.");
 });
 
 it("rejects missing setups and agent names that escape the config directory", async () => {
@@ -66,49 +81,24 @@ it("rejects missing setups and agent names that escape the config directory", as
 
 it.each([
   ["malformed JSON", "{"],
-  [
-    "missing instructions",
-    JSON.stringify({
-      codex: {
-        executable: "codex",
-        model: null,
-        reasoningEffort: null,
-        mcps: { enabled: [], disabled: [] },
-      },
-    }),
-  ],
-  [
-    "blank instructions",
-    JSON.stringify({
-      instructions: " \n ",
-      codex: {
-        executable: "codex",
-        model: null,
-        reasoningEffort: null,
-        mcps: { enabled: [], disabled: [] },
-      },
-    }),
-  ],
+  ["missing instructions", JSON.stringify({ ...setup(), instructions: undefined })],
+  ["blank instructions", JSON.stringify({ ...setup(), instructions: " \n " })],
   [
     "unsupported reasoning effort",
     JSON.stringify({
-      instructions: "QA identity.",
+      ...setup(),
       codex: {
-        executable: "codex",
-        model: null,
+        ...setup().codex,
         reasoningEffort: "invalid",
-        mcps: { enabled: [], disabled: [] },
       },
     }),
   ],
   [
     "conflicting MCPs",
     JSON.stringify({
-      instructions: "QA identity.",
+      ...setup(),
       codex: {
-        executable: "codex",
-        model: null,
-        reasoningEffort: null,
+        ...setup().codex,
         mcps: { enabled: ["playwright"], disabled: ["playwright"] },
       },
     }),
@@ -116,11 +106,9 @@ it.each([
   [
     "unsafe MCP name",
     JSON.stringify({
-      instructions: "QA identity.",
+      ...setup(),
       codex: {
-        executable: "codex",
-        model: null,
-        reasoningEffort: null,
+        ...setup().codex,
         mcps: { enabled: ["bad.name"], disabled: [] },
       },
     }),
@@ -128,13 +116,65 @@ it.each([
   [
     "unrecognized config key",
     JSON.stringify({
-      instructions: "QA identity.",
+      ...setup(),
       codex: {
-        executable: "codex",
-        model: null,
-        reasoningEffort: null,
-        mcps: { enabled: [], disabled: [] },
+        ...setup().codex,
         surprise: true,
+      },
+    }),
+  ],
+  ["unsupported workspace", JSON.stringify({ ...setup(), workspace: "arbitrary-shell-script" })],
+  ["no invocations", JSON.stringify({ ...setup(), invocations: {} })],
+  [
+    "unsupported completion",
+    JSON.stringify({
+      ...setup(),
+      invocations: { conversation: { input: "message", completion: "run-script" } },
+    }),
+  ],
+  [
+    "QA evidence pipeline on scratch workspace",
+    JSON.stringify({
+      ...setup(),
+      invocations: {
+        "structured-qa": { input: "qa-task-snapshot", completion: "qa-evidence-report" },
+      },
+    }),
+  ],
+  [
+    "QA generic reply instead of report",
+    JSON.stringify({
+      ...setup(),
+      workspace: "product-qa",
+    }),
+  ],
+  [
+    "software input on QA workspace",
+    JSON.stringify({
+      ...setup(),
+      workspace: "product-qa",
+      invocations: {
+        "structured-software": { input: "software-task-snapshot", completion: "github-pr" },
+      },
+    }),
+  ],
+  [
+    "conflicting plugins",
+    JSON.stringify({
+      ...setup(),
+      codex: {
+        ...setup().codex,
+        plugins: { enabled: ["example@local"], disabled: ["example@local"] },
+      },
+    }),
+  ],
+  [
+    "plugin config injection",
+    JSON.stringify({
+      ...setup(),
+      codex: {
+        ...setup().codex,
+        plugins: { enabled: ['bad"\nkey=true'], disabled: [] },
       },
     }),
   ],
@@ -143,6 +183,49 @@ it.each([
 
   await writeFile(join(directory, "qa.json"), contents);
   await expect(loadAgentConfig("qa", directory)).rejects.toThrow(
-    /Invalid|Expected|enables and disables/u,
+    /Invalid|Expected|enables and disables|requires|not supported/u,
   );
+});
+
+it("keeps QA and software completion contracts indivisible and rejects unavailable invocations", async () => {
+  const directory = await configDirectory();
+  await writeFile(
+    join(directory, "qa.json"),
+    JSON.stringify({
+      ...setup(),
+      workspace: "product-qa",
+      invocations: {
+        "structured-qa": { input: "qa-task-snapshot", completion: "qa-evidence-report" },
+      },
+    }),
+  );
+  await writeFile(
+    join(directory, "software.json"),
+    JSON.stringify({
+      ...setup(),
+      workspace: "product-software",
+      invocations: {
+        "structured-software": { input: "software-task-snapshot", completion: "github-pr" },
+        conversation: { input: "message", completion: "reply" },
+      },
+    }),
+  );
+  await writeFile(
+    join(directory, "reviewer.json"),
+    JSON.stringify({
+      ...setup(),
+      workspace: "product-software",
+    }),
+  );
+  const qa = await loadAgentConfig("qa", directory);
+  const software = await loadAgentConfig("software", directory);
+  const reviewer = await loadAgentConfig("reviewer", directory);
+
+  expect(requireAgentInvocation(qa, "structured-qa").completion).toBe("qa-evidence-report");
+  expect(() => requireAgentInvocation(qa, "conversation")).toThrow("not supported");
+  expect(requireAgentInvocation(software, "structured-software").completion).toBe("github-pr");
+  expect(requireAgentInvocation(software, "conversation").completion).toBe("reply");
+  expect(() => requireAgentInvocation(software, "structured-qa")).toThrow("not supported");
+  expect(requireAgentInvocation(reviewer, "conversation").completion).toBe("reply");
+  expect(() => requireAgentInvocation(reviewer, "structured-software")).toThrow("not supported");
 });

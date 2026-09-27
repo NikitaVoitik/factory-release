@@ -1,0 +1,125 @@
+import { expect, it, vi } from "vitest";
+import { CodexRuntime } from "./codex-runtime.ts";
+import type { OutputCommandRunner } from "./command-runner.ts";
+
+it("delivers the same configured execution contract to read and run", async () => {
+  const runner = {
+    read: vi.fn<OutputCommandRunner["read"]>().mockResolvedValue("answer"),
+    run: vi.fn<OutputCommandRunner["run"]>().mockResolvedValue(true),
+  };
+
+  const runtime = new CodexRuntime(
+    {
+      executable: "/opt/codex",
+      model: "gpt-test",
+      reasoningEffort: "high",
+      mcps: { enabled: ["browser"], disabled: ["legacy"] },
+    },
+    runner,
+  );
+
+  const request = {
+    workspace: "/work space",
+    prompt: "prompt\nthrough stdin",
+    additionalDirectories: ["/evidence", "/shared"],
+    outputSchema: "/schema.json",
+    outputLastMessage: "/result.json",
+    json: true,
+    ephemeral: true,
+    overrides: ["mcp_servers.browser.enabled=false", "plugins.example.enabled=true"],
+  };
+
+  const args = [
+    "exec",
+    "--cd",
+    "/work space",
+    "--skip-git-repo-check",
+    "--sandbox",
+    "workspace-write",
+    "--add-dir",
+    "/evidence",
+    "--add-dir",
+    "/shared",
+    "--color",
+    "never",
+    "--output-schema",
+    "/schema.json",
+    "--output-last-message",
+    "/result.json",
+    "--json",
+    "--ephemeral",
+    "--model",
+    "gpt-test",
+    "--config",
+    'model_reasoning_effort="high"',
+    "--config",
+    "mcp_servers.browser.enabled=true",
+    "--config",
+    "mcp_servers.legacy.enabled=false",
+    "--config",
+    "mcp_servers.browser.enabled=false",
+    "--config",
+    "plugins.example.enabled=true",
+    "-",
+  ];
+
+  await expect(runtime.read(request)).resolves.toBe("answer");
+  await expect(runtime.run(request)).resolves.toBe(true);
+  expect(runner.read).toHaveBeenCalledExactlyOnceWith("/opt/codex", args, request.prompt);
+  expect(runner.run).toHaveBeenCalledExactlyOnceWith("/opt/codex", args, request.prompt);
+});
+
+it.each([undefined, null])(
+  "omits unset options (%s) and preserves unsuccessful results",
+  async (unset) => {
+    const runner = {
+      read: vi.fn<OutputCommandRunner["read"]>().mockResolvedValue(null),
+      run: vi.fn<OutputCommandRunner["run"]>().mockResolvedValue(false),
+    };
+
+    const runtime = new CodexRuntime(
+      {
+        executable: "codex",
+        model: unset,
+        reasoningEffort: unset,
+        mcps: { enabled: [], disabled: [] },
+      },
+      runner,
+    );
+
+    const request = { workspace: "/workspace", prompt: "task", json: false, ephemeral: false };
+    await expect(runtime.read(request)).resolves.toBeNull();
+    await expect(runtime.run(request)).resolves.toBe(false);
+
+    const args = [
+      "exec",
+      "--cd",
+      "/workspace",
+      "--skip-git-repo-check",
+      "--sandbox",
+      "workspace-write",
+      "--color",
+      "never",
+      "-",
+    ];
+
+    expect(runner.read).toHaveBeenCalledExactlyOnceWith("codex", args, "task");
+    expect(runner.run).toHaveBeenCalledExactlyOnceWith("codex", args, "task");
+  },
+);
+
+it("leaves execution errors to the workflow caller", async () => {
+  const error = new Error("spawn failed");
+
+  const runtime = new CodexRuntime(
+    { executable: "codex", mcps: { enabled: [], disabled: [] } },
+    {
+      read: vi.fn<OutputCommandRunner["read"]>().mockRejectedValue(error),
+      run: vi.fn<OutputCommandRunner["run"]>().mockRejectedValue(error),
+    },
+  );
+
+  const request = { workspace: "/workspace", prompt: "task" };
+  await expect(runtime.read(request)).rejects.toBe(error);
+  await expect(runtime.run(request)).rejects.toBe(error);
+});

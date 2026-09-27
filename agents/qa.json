@@ -7,6 +7,17 @@
     "mcps": {
       "enabled": ["playwright", "agentmail"],
       "disabled": []
+    },
+    "plugins": {
+      "enabled": [],
+      "disabled": []
+    }
+  },
+  "workspace": "product-qa",
+  "invocations": {
+    "structured-qa": {
+      "input": "qa-task-snapshot",
+      "completion": "qa-evidence-report"
     }
   }
 }

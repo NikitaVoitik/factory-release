@@ -14,7 +14,7 @@ export default defineConfig({
         "src/persistence/workflow-store.ts",
         "src/tasks/task-input.ts",
         "src/worker/product-software-workspace.ts",
-        "src/worker/codex-software-agent.ts",
+        "src/worker/adapters/structured-software.ts",
         "src/worker/command-runner.ts",
         "src/worker/git-repository.ts",
         "src/worker/software-publisher.ts",

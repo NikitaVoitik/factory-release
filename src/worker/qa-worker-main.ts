@@ -1,12 +1,13 @@
 import { mkdir } from "node:fs/promises";
 import * as v from "valibot";
-import { loadAgentConfig } from "./agent-config.ts";
+import { loadAgentConfig, requireAgentInvocation } from "./agent-config.ts";
 import { createProductWorkspaceResolver } from "./product-workspace-resolver.ts";
-import { CodexQaAgent } from "./codex-qa-agent.ts";
+import { CodexStructuredQaAdapter } from "./adapters/structured-qa.ts";
 import { finalizeQaArtifacts } from "./qa-artifacts.ts";
 import { CommandQaAgent, readQaWorkerInput, runQaWorker } from "./qa-worker.ts";
 import { stopQaProcessGroupMembers } from "./qa-process-cleanup.ts";
 import { ProductRuntimePolicy, createProductRuntimeConfiguration } from "./runtime-policy.ts";
+import { codexPluginOverrides } from "./codex-plugin.ts";
 
 const executable = process.env.FACTORY_QA_AGENT_EXECUTABLE;
 
@@ -22,9 +23,13 @@ const args: readonly string[] = process.env.FACTORY_QA_AGENT_ARGS
 
 const qaConfig = workspaceRoot ? await loadAgentConfig("qa") : null;
 
+if (qaConfig) {
+  requireAgentInvocation(qaConfig, "structured-qa");
+}
+
 const agent =
   workspaceRoot && qaConfig
-    ? new CodexQaAgent(
+    ? new CodexStructuredQaAdapter(
         createProductWorkspaceResolver(workspaceRoot),
         new ProductRuntimePolicy(createProductRuntimeConfiguration()),
         qaConfig.instructions,
@@ -32,6 +37,10 @@ const agent =
         qaConfig.codex.model ?? undefined,
         qaConfig.codex.reasoningEffort ?? undefined,
         qaConfig.codex.mcps,
+        undefined,
+        undefined,
+        undefined,
+        codexPluginOverrides(qaConfig.codex.plugins),
       )
     : new CommandQaAgent(executable ?? "", args);
 

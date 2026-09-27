@@ -7,6 +7,21 @@
     "mcps": {
       "enabled": [],
       "disabled": []
+    },
+    "plugins": {
+      "enabled": [],
+      "disabled": []
+    }
+  },
+  "workspace": "product-software",
+  "invocations": {
+    "structured-software": {
+      "input": "software-task-snapshot",
+      "completion": "github-pr"
+    },
+    "conversation": {
+      "input": "message",
+      "completion": "reply"
     }
   }
 }

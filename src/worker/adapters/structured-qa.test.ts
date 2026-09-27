@@ -1,18 +1,19 @@
+import { access } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import * as v from "valibot";
-import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launcher.ts";
-import type { QaWorkspaceResolver } from "./product-workspace-resolver.ts";
-import { CodexQaAgent, createQaPrompt } from "./codex-qa-agent.ts";
-import type { OutputCommandRunner } from "./command-runner.ts";
-import type { ResolvedRuntime, RuntimePolicy } from "./runtime-policy.ts";
+import type { QaWorkerProcessInput } from "../../dispatcher/local-qa-process-launcher.ts";
+import type { QaWorkspaceResolver } from "../product-workspace-resolver.ts";
+import { CodexStructuredQaAdapter, createQaPrompt } from "./structured-qa.ts";
+import type { OutputCommandRunner } from "../command-runner.ts";
+import type { ResolvedRuntime, RuntimePolicy } from "../runtime-policy.ts";
 
-describe("CodexQaAgent", () => {
+describe("CodexStructuredQaAdapter", () => {
   it("prepares repositories and invokes Codex with QA MCP overrides", async () => {
     const workspaceResolver = new RecordingWorkspaceResolver();
     const commandRunner = new RecordingOutputCommandRunner(passedVerdict());
     const runtimePolicy = new StaticRuntimePolicy();
 
-    const agent = new CodexQaAgent(
+    const agent = new CodexStructuredQaAdapter(
       workspaceResolver,
       runtimePolicy,
       "QA identity supplied by the profile.",
@@ -68,7 +69,7 @@ describe("CodexQaAgent", () => {
   it("launches the official Playwright MCP with attempt-scoped output", async () => {
     const commandRunner = new RecordingOutputCommandRunner(passedVerdict());
 
-    const agent = new CodexQaAgent(
+    const agent = new CodexStructuredQaAdapter(
       new RecordingWorkspaceResolver(),
       new StaticRuntimePolicy(),
       "QA identity supplied by the profile.",
@@ -79,6 +80,7 @@ describe("CodexQaAgent", () => {
       commandRunner,
       async () => PASSED_JOURNAL,
       async () => "/artifacts/task-task-1/attempt-qa-attempt-1/internal/playwright-mcp.json",
+      ["plugins.example.enabled=true", 'mcp_servers.playwright.command="profile-command"'],
     );
 
     await agent.run(qaInput());
@@ -95,6 +97,14 @@ describe("CodexQaAgent", () => {
     expect(call?.args).toContain(
       `mcp_servers.playwright.env.PWTEST_SOCKETS_DIR=${JSON.stringify("/tmp")}`,
     );
+    expect(call?.args).toContain("plugins.example.enabled=true");
+    expect(call?.args.indexOf("mcp_servers.playwright.enabled=true")).toBeLessThan(
+      call?.args.indexOf('mcp_servers.playwright.command="profile-command"') ?? -1,
+    );
+    expect(call?.args.indexOf('mcp_servers.playwright.command="profile-command"')).toBeLessThan(
+      call?.args.indexOf(`mcp_servers.playwright.command=${JSON.stringify(process.execPath)}`) ??
+        -1,
+    );
     expect(playwrightArgs).toBeDefined();
 
     const args = v.parse(
@@ -107,6 +117,7 @@ describe("CodexQaAgent", () => {
       "--config",
       "/artifacts/task-task-1/attempt-qa-attempt-1/internal/playwright-mcp.json",
     ]);
+    await expect(access(args[0] ?? "")).resolves.toBeUndefined();
   });
 
   it("builds a bounded QA prompt from the task and PR snapshot", async () => {

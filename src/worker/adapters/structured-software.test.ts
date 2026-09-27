@@ -2,16 +2,16 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import type { SoftwareWorkerProcessInput } from "../dispatcher/local-software-process-launcher.ts";
-import { CodexSoftwareAgent, createSoftwarePrompt } from "./codex-software-agent.ts";
-import type { CommandRunner } from "./command-runner.ts";
+import type { SoftwareWorkerProcessInput } from "../../dispatcher/local-software-process-launcher.ts";
+import { CodexStructuredSoftwareAdapter, createSoftwarePrompt } from "./structured-software.ts";
+import type { CommandRunner } from "../command-runner.ts";
 
 it("runs Codex from the shared non-Git workspace and publishes changed repositories", async () => {
   const calls: { readonly args: readonly string[]; readonly input: string }[] = [];
   const input = workerInput();
   const workspacePath = await mkdtemp(join(tmpdir(), "factory-software-agent-"));
 
-  const agent = new CodexSoftwareAgent(
+  const agent = new CodexStructuredSoftwareAdapter(
     {
       async prepare() {
         return preparedWorkspace(workspacePath);
@@ -70,6 +70,7 @@ it("runs Codex from the shared non-Git workspace and publishes changed repositor
         return true;
       },
     } satisfies CommandRunner,
+    ["plugins.example.enabled=true"],
   );
 
   await expect(agent.run(input)).resolves.toMatchObject({
@@ -77,6 +78,7 @@ it("runs Codex from the shared non-Git workspace and publishes changed repositor
   });
   expect(calls[0]?.args).toContain("--skip-git-repo-check");
   expect(calls[0]?.args).toEqual(expect.arrayContaining(["--model", "gpt-test"]));
+  expect(calls[0]?.args).toContain("plugins.example.enabled=true");
   expect(calls[0]?.input).toContain(
     "client: https://github.com/example-org/client/pull/4 (feature/existing)",
   );
@@ -151,7 +153,7 @@ it.each([
   async (executionResult, message) => {
     const workspacePath = await mkdtemp(join(tmpdir(), "factory-software-agent-"));
 
-    const agent = new CodexSoftwareAgent(
+    const agent = new CodexStructuredSoftwareAdapter(
       {
         async prepare() {
           return preparedWorkspace(workspacePath);
@@ -199,7 +201,7 @@ it.each([
 ] as const)("rejects inaccurate pull request descriptions", async (result, message) => {
   const workspacePath = await mkdtemp(join(tmpdir(), "factory-software-agent-"));
 
-  const agent = new CodexSoftwareAgent(
+  const agent = new CodexStructuredSoftwareAdapter(
     {
       async prepare() {
         return preparedWorkspace(workspacePath);
