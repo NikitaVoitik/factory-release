@@ -38,14 +38,68 @@ Runs have unique `0700` directories under `.factory-runs/` (or `FACTORY_AGENT_RU
 remove the run directory on failure. A `product-software` message checks out fresh product main
 branches; it does **not** publish PRs. No persistence or follow-up session is implied.
 
-The local Codex child uses `exec --ephemeral --sandbox workspace-write` with a minimal environment,
-a private `HOME`/temporary directory, and the operator's `CODEX_HOME` for installed tools and
-authentication. An operator may explicitly pass additional environment variable **names** through
-`FACTORY_AGENT_ALLOW_ENV=NAME_1,NAME_2`; Notion variables are disallowed. Never put values or
-credentials in agent configs. The Codex sandbox and this environment policy do **not** prevent
-reads of arbitrary host files; deploy a stronger OS/container boundary when host-secret read
-isolation is required. Keep `.factory-runs/` private and out of version control.
+For a resumable **local** conversation, export `FACTORY_AGENT_SESSION_BUCKET=example-factory-sessions`,
+`FACTORY_AGENT_SESSION_REGION=us-east-2`, `FACTORY_DATABASE_PATH=<private SQLite path>`,
+and AWS credentials through the standard chain (for example `AWS_PROFILE=product` after `aws login`).
+The CLI does not automatically load `.env`. Then use:
+
+```sh
+pnpm factory agent conversation start analyst --message-file /path/to/request.md
+pnpm factory agent conversation continue <conversation-id> --message-file /path/to/reply.md
+```
+
+The new path starts a non-ephemeral Codex thread, uploads **only its validated rollout file** under
+`sessions/` in S3, and records the S3 key, digest, version, and named config snapshot in local
+SQLite. Each continuation restores that file into a fresh private Codex home and resumes by
+explicit thread ID; the local workspace remains writable and available on this machine. A failed
+restore or turn blocks the conversation rather than silently starting again. Git operations
+belong to the conversational agent; no Git commit SHA is stored by the factory and `/land` is
+not implemented. This CLI path is **not** an EC2 worker protocol: other machines must contact the
+coordinator rather than opening an independent SQLite database, and agents must use GitHub to
+reconstruct any code edits on a fresh machine.
+
+To verify actual Codex resume behavior (not just a fake executable), run the opt-in live E2E with
+a logged-in Codex CLI:
+
+```sh
+FACTORY_LIVE_CODEX_CONTINUITY=1 pnpm exec playwright test \
+  tests/api/conversation-continuity.spec.ts --project=api --grep '@live'
+```
+
+It makes two live model calls with a synthetic marker, restores the first session into a second
+private `CODEX_HOME` through the local S3-compatible HTTP fixture, and verifies the second reply
+recalls that marker and uploads a new session generation. The test cleans up its local data and
+attaches a receipt without response bodies. It is **not** a CI merge gate or a live AWS-bucket test;
+the regular deterministic E2E still exercises the S3 request path with a fake executable.
+
+The CLI prints the checkpoint version after a successful turn. If its process dies while a turn
+is claimed, the conversation remains `running`; it must not be retried automatically. **After
+confirming that the former worker is no longer active and inspecting possible GitHub side
+effects**, an operator may deliberately return to the last committed S3 checkpoint. Read the
+version and claim ID together; a stale claim ID cannot revoke a replacement worker's claim:
+
+```sh
+pnpm factory agent conversation status <conversation-id>
+pnpm factory agent conversation recover <conversation-id> \
+  --expected-version <version-from-status> --expected-claim-id <claim-from-status> \
+  --acknowledge-interruption
+```
+
+Recovery does not declare the interrupted turn successful or replay it. Immutable S3 object
+keys include a new attempt ID, so an upload completed just before a crash cannot prevent a
+later, explicitly authorized attempt. Such unreferenced objects need a separate retention/cleanup
+policy; the local CLI does not delete arbitrary session history.
+
+The one-shot `agent run` child uses `exec --ephemeral --sandbox workspace-write`. Conversation
+turns do not use `--ephemeral`; they get a fresh private Codex home for each turn with local
+references to operator-provided authentication/config, neither of which is uploaded to S3. Both
+use a minimal process environment. An operator may explicitly pass additional environment
+variable **names** through `FACTORY_AGENT_ALLOW_ENV=NAME_1,NAME_2`; Notion variables are
+disallowed. Never put values or credentials in agent configs. The Codex sandbox and environment
+policy do **not** prevent reads of arbitrary host files; deploy a stronger OS/container boundary
+when host-secret read isolation is required. Keep `.factory-runs/` private and out of version
+control.
 
 Adding a file is enough for another named assistant **when** it uses these supported workspace,
 invocation, and completion adapters; it does not register a new event source. Slack/Jev routing,
-thread/session persistence, custom triggers, and Slack QA report links are not implemented.
+EC2-per-turn orchestration, custom triggers, and Slack QA report links are not implemented.

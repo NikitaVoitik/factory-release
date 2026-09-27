@@ -679,6 +679,7 @@ describe("TaskStore", () => {
           { version: 13, filename: "013_task_external_id.sql" },
           { version: 14, filename: "014_attempt_credentials.sql" },
           { version: 15, filename: "015_attempt_result_digest.sql" },
+          { version: 16, filename: "016_conversation_sessions.sql" },
         ]);
       } finally {
         reopened.$client.close();

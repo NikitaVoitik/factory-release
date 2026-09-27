@@ -74,7 +74,16 @@ export async function loadAgentConfig(
   }
 
   const path = join(root, `${name}.json`);
-  const config = v.parse(AGENT_CONFIG_SCHEMA, JSON.parse(await readFile(path, "utf8")));
+
+  return parseAgentConfigSnapshot(name, await readFile(path, "utf8"));
+}
+
+export function parseAgentConfigSnapshot(name: string, serialized: string): AgentConfig {
+  if (!/^[a-z][a-z0-9-]*$/u.test(name)) {
+    throw new Error(`Invalid agent name: ${name}`);
+  }
+
+  const config = v.parse(AGENT_CONFIG_SCHEMA, JSON.parse(serialized));
 
   const conflict = config.codex.mcps.enabled.find((mcp) =>
     config.codex.mcps.disabled.includes(mcp),

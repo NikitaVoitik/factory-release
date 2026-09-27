@@ -2,7 +2,11 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { loadAgentConfig, requireAgentInvocation } from "./agent-config.ts";
+import {
+  loadAgentConfig,
+  parseAgentConfigSnapshot,
+  requireAgentInvocation,
+} from "./agent-config.ts";
 
 const directories: string[] = [];
 
@@ -70,6 +74,21 @@ it("loads the selected agent setup anew for each invocation", async () => {
   expect((await loadAgentConfig("analyst", directory)).codex.model).toBe("gpt-5.1");
   expect(runningInvocation.codex.model).toBe("gpt-5");
   expect(runningInvocation.instructions).toBe("Independent assistant.");
+});
+
+it("validates a saved conversation setup independently of later file edits", async () => {
+  const directory = await configDirectory();
+  await writeFile(join(directory, "analyst.json"), JSON.stringify(setup()));
+  const original = await loadAgentConfig("analyst", directory);
+  await writeFile(join(directory, "analyst.json"), "{");
+
+  expect(parseAgentConfigSnapshot("analyst", JSON.stringify(original))).toEqual(original);
+  expect(() =>
+    parseAgentConfigSnapshot(
+      "analyst",
+      JSON.stringify({ ...original, invocations: { conversation: { completion: "github-pr" } } }),
+    ),
+  ).toThrow(/Invalid|Expected/u);
 });
 
 it("rejects missing setups and agent names that escape the config directory", async () => {

@@ -241,3 +241,29 @@ export const transitions = sqliteTable(
     index("transitions_by_task").on(table.taskId, table.taskVersion),
   ],
 );
+
+export const conversationSessions = sqliteTable(
+  "conversation_sessions",
+  {
+    id: text().primaryKey(),
+    agentName: text("agent_name").notNull(),
+    threadId: text("thread_id").notNull().unique(),
+    configSnapshot: text("config_snapshot").notNull(),
+    version: integer().notNull(),
+    status: text({ enum: ["idle", "running", "blocked"] }).notNull(),
+    snapshotKey: text("snapshot_key").notNull(),
+    snapshotRelativePath: text("snapshot_relative_path").notNull(),
+    snapshotSha256: text("snapshot_sha256").notNull(),
+    snapshotBytes: integer("snapshot_bytes").notNull(),
+    claimId: text("claim_id"),
+  },
+  (table) => [
+    check("conversation_version", sql`${table.version} >= 1`),
+    check(
+      "conversation_status_claim",
+      sql`(${table.status} = 'idle' AND ${table.claimId} IS NULL) OR (${table.status} IN ('running', 'blocked') AND ${table.claimId} IS NOT NULL)`,
+    ),
+    check("conversation_snapshot_bytes", sql`${table.snapshotBytes} BETWEEN 1 AND 67108864`),
+    check("conversation_status", sql`${table.status} IN ('idle', 'running', 'blocked')`),
+  ],
+);

@@ -12,9 +12,11 @@ const STOP_GRACE_MS = 1_000;
  */
 export class LocalAgentCommand implements CommandRunner {
   private readonly environment: NodeJS.ProcessEnv;
+  private readonly cwd: string | undefined;
 
-  constructor(environment: NodeJS.ProcessEnv) {
+  constructor(environment: NodeJS.ProcessEnv, cwd?: string) {
     this.environment = environment;
+    this.cwd = cwd;
   }
 
   async run(executable: string, args: readonly string[], input: string): Promise<boolean> {
@@ -25,6 +27,7 @@ export class LocalAgentCommand implements CommandRunner {
     const child = spawn(executable, args, {
       detached: true,
       env: this.environment,
+      cwd: this.cwd,
       stdio: ["pipe", "ignore", "ignore"],
     });
 

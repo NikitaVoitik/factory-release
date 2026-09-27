@@ -49,6 +49,34 @@ export class CodexRuntime<Runner extends CommandRunner = OutputCommandRunner> {
     return this.runner.run(this.settings.executable, this.arguments(request), request.prompt);
   }
 
+  runResume(threadId: string, request: CodexExecutionRequest): Promise<boolean> {
+    if (
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(threadId) ||
+      request.ephemeral ||
+      request.additionalDirectories?.length ||
+      request.outputSchema
+    ) {
+      throw new Error("Invalid Codex resume request");
+    }
+
+    const args = ["exec", "resume", "--skip-git-repo-check"];
+
+    if (request.outputLastMessage) {
+      args.push("--output-last-message", request.outputLastMessage);
+    }
+
+    if (request.json) {
+      args.push("--json");
+    }
+
+    this.appendSettings(args, request.overrides);
+    args.push(threadId, "-");
+
+    // `codex exec resume` has no --cd option: the runner must start in
+    // request.workspace, which is restored before this call.
+    return this.runner.run(this.settings.executable, args, request.prompt);
+  }
+
   private arguments(request: CodexExecutionRequest): string[] {
     const args = [
       "exec",
@@ -81,6 +109,14 @@ export class CodexRuntime<Runner extends CommandRunner = OutputCommandRunner> {
       args.push("--ephemeral");
     }
 
+    this.appendSettings(args, request.overrides);
+
+    args.push("-");
+
+    return args;
+  }
+
+  private appendSettings(args: string[], overrides: readonly string[] | undefined): void {
     if (this.settings.model) {
       args.push("--model", this.settings.model);
     }
@@ -88,12 +124,8 @@ export class CodexRuntime<Runner extends CommandRunner = OutputCommandRunner> {
     appendCodexReasoningEffortArgument(args, this.settings.reasoningEffort ?? undefined);
     appendCodexMcpArguments(args, this.settings.mcps);
 
-    for (const override of request.overrides ?? []) {
+    for (const override of overrides ?? []) {
       args.push("--config", override);
     }
-
-    args.push("-");
-
-    return args;
   }
 }

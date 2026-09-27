@@ -123,3 +123,51 @@ it("leaves execution errors to the workflow caller", async () => {
   await expect(runtime.read(request)).rejects.toBe(error);
   await expect(runtime.run(request)).rejects.toBe(error);
 });
+
+it("resumes an explicit persisted thread instead of starting a new Codex session", async () => {
+  const runner = { run: vi.fn<OutputCommandRunner["run"]>().mockResolvedValue(true) };
+
+  const runtime = new CodexRuntime(
+    {
+      executable: "/opt/codex",
+      model: "gpt-test",
+      reasoningEffort: "high",
+      mcps: { enabled: ["playwright"], disabled: [] },
+    },
+    runner,
+  );
+
+  const threadId = "11111111-1111-4111-8111-111111111111";
+
+  await expect(
+    runtime.runResume(threadId, {
+      workspace: "/new/workspace",
+      prompt: "Continue from the previous turn.",
+      outputLastMessage: "/private/reply.txt",
+      json: true,
+      overrides: ["plugins.example@marketplace.enabled=true"],
+    }),
+  ).resolves.toBe(true);
+  expect(runner.run).toHaveBeenCalledExactlyOnceWith(
+    "/opt/codex",
+    [
+      "exec",
+      "resume",
+      "--skip-git-repo-check",
+      "--output-last-message",
+      "/private/reply.txt",
+      "--json",
+      "--model",
+      "gpt-test",
+      "--config",
+      'model_reasoning_effort="high"',
+      "--config",
+      "mcp_servers.playwright.enabled=true",
+      "--config",
+      "plugins.example@marketplace.enabled=true",
+      threadId,
+      "-",
+    ],
+    "Continue from the previous turn.",
+  );
+});

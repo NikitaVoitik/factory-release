@@ -2,6 +2,7 @@ import { parseArgs } from "node:util";
 import * as v from "valibot";
 import { TASK_INPUT_SCHEMA } from "../tasks/task-input.ts";
 import { runNamedAgent } from "../worker/named-agent-run.ts";
+import { runConversationCli } from "./conversation-cli.ts";
 
 export interface CliDependencies {
   readonly apiUrl: string;
@@ -40,6 +41,12 @@ export async function runCli(
 
     dependencies.write(reply);
     dependencies.write(`Local reply artifact: ${artifactPath}`);
+
+    return;
+  }
+
+  if (resource === "agent" && action === "conversation") {
+    await runConversationCli(commandArgs, dependencies.readFile, dependencies.write);
 
     return;
   }
@@ -165,5 +172,9 @@ function usage(): string {
     "  factory task show <task-id>",
     "  factory task qa-report <task-id>",
     "  factory agent run <name> --message-file <path>",
+    "  factory agent conversation start <name> --message-file <path>",
+    "  factory agent conversation continue <conversation-id> --message-file <path>",
+    "  factory agent conversation status <conversation-id>",
+    "  factory agent conversation recover <conversation-id> --expected-version <number> --expected-claim-id <uuid> --acknowledge-interruption",
   ].join("\n");
 }
