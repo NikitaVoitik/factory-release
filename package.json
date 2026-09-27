@@ -22,6 +22,7 @@
     "test:coverage": "vitest run --coverage",
     "test:e2e": "playwright test",
     "test:e2e:api": "playwright test --project=api",
+    "test:e2e:aws:conversation": "FACTORY_EC2_CONVERSATION_SMOKE=1 playwright test tests/api/ec2-conversation.spec.ts --project=api --workers=1",
     "test:e2e:headed": "playwright test --project=web-chromium --headed",
     "test:e2e:smoke": "playwright test --grep @smoke",
     "test:e2e:ui": "playwright test --ui",

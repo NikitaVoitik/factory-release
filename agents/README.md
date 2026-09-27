@@ -85,6 +85,49 @@ recalls that marker and uploads a new session generation. The test cleans up its
 attaches a receipt without response bodies. It is **not** a CI merge gate or a live AWS-bucket test;
 the regular deterministic E2E still exercises the S3 request path with a fake executable.
 
+For the separately opt-in, billable **one-turn AWS smoke**, first authenticate `AWS_PROFILE=product`
+and ensure the `factory-conversation-worker` EC2 instance profile is provisioned. Then run:
+
+```sh
+AWS_PROFILE=product pnpm test:e2e:aws:conversation
+```
+
+The smoke creates a temporary instance and security group restricted to the operator's current
+IP for SSH, verifies its host key against AWS console output, and connects its worker to the
+local loopback coordinator through an encrypted reverse SSH tunnel. The worker uses its EC2 role
+to restore and upload only synthetic session data in the real `example-factory-sessions` bucket; it uses a
+fake Codex executable, **not** remote model credentials or a copied `auth.json`. The test must
+terminate the instance and delete its disk, temporary SSH key/security group, and versioned
+synthetic S3 objects. If the operator or machine disappears before cleanup completes, locate
+the tagged experiment resources in AWS and remove them explicitly. This is a portability and
+network proof, not a persistent coordinator, real-model deployment, GitHub recovery, or `/land`.
+
+On failure, the test attaches a recovery receipt with a nonsecret `SmokeId`, region, instance ID,
+conversation ID, and cleanup outcomes. `ExpiresAt` is a **manual recovery hint**, not a sweeper.
+To inspect only that run before any manual deletion (use the ID from the receipt):
+
+```sh
+aws ec2 describe-instances --profile product --region us-east-2 \
+  --filters "Name=tag:SmokeId,Values=$SMOKE_ID"
+aws ec2 describe-volumes --profile product --region us-east-2 \
+  --filters "Name=tag:SmokeId,Values=$SMOKE_ID"
+aws ec2 describe-security-groups --profile product --region us-east-2 \
+  --filters "Name=tag:SmokeId,Values=$SMOKE_ID"
+aws ec2 describe-key-pairs --profile product --region us-east-2 \
+  --filters "Name=tag:SmokeId,Values=$SMOKE_ID"
+```
+
+Terminate any still-running tagged instance, confirm its root volume and network interface are
+gone, then remove only the matching security group and EC2 key pair. If the receipt reports
+remaining synthetic S3 versions, list them first:
+
+```sh
+aws s3api list-object-versions --profile product --bucket example-factory-sessions \
+  --prefix "sessions/$CONVERSATION_ID/"
+```
+
+Delete only those exact versions and delete markers—not the bucket or other conversations.
+
 The CLI prints the checkpoint version after a successful turn. If its process dies while a turn
 is claimed, the conversation remains `running`; it must not be retried automatically. **After
 confirming that the former worker is no longer active and inspecting possible GitHub side
