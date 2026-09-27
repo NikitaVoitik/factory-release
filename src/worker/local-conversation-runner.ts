@@ -4,7 +4,7 @@ import { lstat, mkdir, mkdtemp, open, readdir, symlink } from "node:fs/promises"
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ConversationStore } from "../persistence/conversation-store.ts";
-import type { S3SessionStore } from "../conversation/s3-session-store.ts";
+import type { S3SessionStore, StoredSessionFile } from "../conversation/s3-session-store.ts";
 import {
   loadAgentConfig,
   parseAgentConfigSnapshot,
@@ -37,6 +37,7 @@ export class LocalConversationRunner {
   private readonly store: ConversationStore;
   private readonly objects: S3SessionStore;
   private readonly environment: NodeJS.ProcessEnv;
+  private readonly preparation: ConversationPreparation;
 
   constructor(
     store: ConversationStore,
@@ -46,6 +47,7 @@ export class LocalConversationRunner {
     this.store = store;
     this.objects = objects;
     this.environment = environment;
+    this.preparation = new ConversationPreparation(environment);
   }
 
   async start(name: string, message: string): Promise<ConversationTurnResult> {
@@ -61,8 +63,8 @@ export class LocalConversationRunner {
     requireAgentInvocation(config, "conversation");
 
     const conversationId = randomUUID();
-    const workspace = await this.prepareWorkspace(conversationId, config);
-    const turn = await this.prepareTurn(conversationId);
+    const workspace = await this.preparation.prepareWorkspace(conversationId, config);
+    const turn = await this.preparation.prepareTurn(conversationId);
 
     const codex = new CodexRuntime(
       config.codex,
@@ -104,46 +106,10 @@ export class LocalConversationRunner {
     const record = this.store.claim(conversationId, claimId);
 
     try {
-      const config = parseAgentConfigSnapshot(record.agentName, record.configSnapshot);
-      requireAgentInvocation(config, "conversation");
-      const workspace = await this.prepareWorkspace(conversationId, config);
-      const turn = await this.prepareTurn(conversationId);
-      await this.objects.restore(record.snapshot, record.threadId, turn.codexHome);
-
-      const codex = new CodexRuntime(
-        config.codex,
-        new LocalAgentCommand(turn.environment, workspace),
-      );
-
-      const completed = await codex.runResume(record.threadId, {
-        workspace,
-        prompt: [
-          "Continue this conversation using the restored Codex session:",
-          "<message>",
-          message.trim(),
-          "</message>",
-          "Keep any Git-backed work you want to retain on GitHub.",
-        ].join("\n"),
-        outputLastMessage: turn.replyPath,
-        overrides: codexPluginOverrides(config.codex.plugins),
-      });
-
-      if (!completed) {
-        throw new Error("Codex failed before completing the resumed conversation turn");
-      }
-
-      const reply = await readReply(turn.replyPath);
-      const session = await findSession(turn.codexHome);
-
-      if (threadIdFromPath(session) !== record.threadId) {
-        throw new Error("Codex resumed a different conversation");
-      }
-
-      const snapshot = await this.objects.upload(
-        conversationId,
-        record.threadId,
-        record.version + 1,
-        session,
+      const { snapshot, reply, artifactPath } = await executeConversationResume(
+        { ...record, conversationId, message },
+        this.objects,
+        this.environment,
       );
 
       this.store.complete(conversationId, claimId, snapshot);
@@ -151,7 +117,7 @@ export class LocalConversationRunner {
       return {
         conversationId,
         reply,
-        artifactPath: turn.replyPath,
+        artifactPath,
         version: record.version + 1,
       };
     } catch (error) {
@@ -159,8 +125,16 @@ export class LocalConversationRunner {
       throw error;
     }
   }
+}
 
-  private async prepareWorkspace(conversationId: string, config: AgentConfig): Promise<string> {
+export class ConversationPreparation {
+  private readonly environment: NodeJS.ProcessEnv;
+
+  constructor(environment: NodeJS.ProcessEnv = process.env) {
+    this.environment = environment;
+  }
+
+  async prepareWorkspace(conversationId: string, config: AgentConfig): Promise<string> {
     const directory = await this.directory(conversationId);
     const workspace = join(directory, "workspace");
 
@@ -203,7 +177,7 @@ export class LocalConversationRunner {
     return directory;
   }
 
-  private async prepareTurn(conversationId: string): Promise<{
+  async prepareTurn(conversationId: string): Promise<{
     readonly codexHome: string;
     readonly replyPath: string;
     readonly environment: NodeJS.ProcessEnv;
@@ -248,6 +222,65 @@ export class LocalConversationRunner {
       environment,
     };
   }
+}
+
+export interface ConversationResumeWork {
+  readonly conversationId: string;
+  readonly threadId: string;
+  readonly version: number;
+  readonly agentName: string;
+  readonly configSnapshot: string;
+  readonly snapshot: StoredSessionFile;
+  readonly message: string;
+}
+
+export async function executeConversationResume(
+  work: ConversationResumeWork,
+  objects: S3SessionStore,
+  environment: NodeJS.ProcessEnv = process.env,
+): Promise<{ snapshot: StoredSessionFile; reply: string; artifactPath: string }> {
+  requireMessage(work.message);
+  const config = parseAgentConfigSnapshot(work.agentName, work.configSnapshot);
+  requireAgentInvocation(config, "conversation");
+  const preparation = new ConversationPreparation(environment);
+  const workspace = await preparation.prepareWorkspace(work.conversationId, config);
+  const turn = await preparation.prepareTurn(work.conversationId);
+  await objects.restore(work.snapshot, work.threadId, turn.codexHome);
+
+  const codex = new CodexRuntime(config.codex, new LocalAgentCommand(turn.environment, workspace));
+
+  const completed = await codex.runResume(work.threadId, {
+    workspace,
+    prompt: [
+      "Continue this conversation using the restored Codex session:",
+      "<message>",
+      work.message.trim(),
+      "</message>",
+      "Keep any Git-backed work you want to retain on GitHub.",
+    ].join("\n"),
+    outputLastMessage: turn.replyPath,
+    overrides: codexPluginOverrides(config.codex.plugins),
+  });
+
+  if (!completed) {
+    throw new Error("Codex failed before completing the resumed conversation turn");
+  }
+
+  const reply = await readReply(turn.replyPath);
+  const session = await findSession(turn.codexHome);
+
+  if (threadIdFromPath(session) !== work.threadId) {
+    throw new Error("Codex resumed a different conversation");
+  }
+
+  const snapshot = await objects.upload(
+    work.conversationId,
+    work.threadId,
+    work.version + 1,
+    session,
+  );
+
+  return { snapshot, reply, artifactPath: turn.replyPath };
 }
 
 function requireMessage(message: string): void {

@@ -46,6 +46,7 @@ The CLI does not automatically load `.env`. Then use:
 ```sh
 pnpm factory agent conversation start analyst --message-file /path/to/request.md
 pnpm factory agent conversation continue <conversation-id> --message-file /path/to/reply.md
+pnpm factory agent conversation remote-continue <conversation-id> --message-file /path/to/reply.md
 ```
 
 The new path starts a non-ephemeral Codex thread, uploads **only its validated rollout file** under
@@ -54,9 +55,21 @@ SQLite. Each continuation restores that file into a fresh private Codex home and
 explicit thread ID; the local workspace remains writable and available on this machine. A failed
 restore or turn blocks the conversation rather than silently starting again. Git operations
 belong to the conversational agent; no Git commit SHA is stored by the factory and `/land` is
-not implemented. This CLI path is **not** an EC2 worker protocol: other machines must contact the
-coordinator rather than opening an independent SQLite database, and agents must use GitHub to
-reconstruct any code edits on a fresh machine.
+not implemented. `remote-continue` runs a separate worker process over an authenticated HTTP
+work-order and completion protocol. Only the coordinator opens SQLite; each claim has a scoped
+bearer token whose digest, never the raw token, is persisted until completion or blocking. The
+CLI serves this protocol on a temporary loopback port and passes the token to its child over
+stdin. The worker restores and uploads through S3 using its own AWS credential chain. This is
+**not EC2 orchestration**: the coordinator does not launch other machines, messages for claimed
+turns live in its memory, and interrupted uncommitted claims still require operator recovery.
+Before acknowledging completion, the coordinator independently downloads the worker's proposed
+S3 object and verifies
+its length, SHA-256, and Codex thread metadata. If the worker loses the success response, the
+committed checkpoint and coordinator-held reply still determine the local CLI result. If the
+coordinator process crashes after committing, the checkpoint version remains authoritative but
+the in-memory reply may be lost; inspect `status` rather than replaying that turn. When deploying
+across hosts, use an authenticated protected transport (HTTPS), an instance role for S3, and a
+GitHub workspace recovery plan; a fresh machine cannot read the previous machine's unpushed edits.
 
 To verify actual Codex resume behavior (not just a fake executable), run the opt-in live E2E with
 a logged-in Codex CLI:

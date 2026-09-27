@@ -256,6 +256,7 @@ export const conversationSessions = sqliteTable(
     snapshotSha256: text("snapshot_sha256").notNull(),
     snapshotBytes: integer("snapshot_bytes").notNull(),
     claimId: text("claim_id"),
+    credentialDigest: text("credential_digest"),
   },
   (table) => [
     check("conversation_version", sql`${table.version} >= 1`),
@@ -265,5 +266,9 @@ export const conversationSessions = sqliteTable(
     ),
     check("conversation_snapshot_bytes", sql`${table.snapshotBytes} BETWEEN 1 AND 67108864`),
     check("conversation_status", sql`${table.status} IN ('idle', 'running', 'blocked')`),
+    check(
+      "conversation_credential_digest",
+      sql`${table.credentialDigest} IS NULL OR (${table.status} = 'running' AND length(${table.credentialDigest}) = 64 AND ${table.credentialDigest} NOT GLOB '*[^0-9a-f]*')`,
+    ),
   ],
 );

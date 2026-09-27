@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { createAttemptCredential, digestAttemptCredential } from "../attempt-credential.ts";
 import { ConversationStore, type SessionSnapshot } from "./conversation-store.ts";
 import { openFactoryDatabase, type FactoryDatabase } from "./database.ts";
 
@@ -52,10 +53,146 @@ function withDatabase(run: (database: FactoryDatabase, path: string) => void): v
 }
 
 describe("ConversationStore", () => {
+  it("migrates a version-16 session and retains a worker claim across reopen", () => {
+    withDatabase((database, path) => {
+      const store = new ConversationStore(database);
+      store.create(SESSION_ID, "builder", THREAD_ID, CONFIG, SNAPSHOT);
+      database.$client.exec("ALTER TABLE conversation_sessions DROP COLUMN credential_digest");
+      database.$client.exec("DELETE FROM schema_migrations WHERE version = 17");
+      database.$client.close();
+
+      const migrated = openFactoryDatabase(path);
+      const credential = createAttemptCredential();
+      const digest = digestAttemptCredential(credential);
+
+      try {
+        const coordinator = new ConversationStore(migrated);
+        expect(coordinator.get(SESSION_ID)?.status).toBe("idle");
+        const claimed = coordinator.claimForWorker(SESSION_ID, FIRST_CLAIM, digest);
+        expect(claimed).toMatchObject({ status: "running", claimId: FIRST_CLAIM });
+        expect(JSON.stringify(claimed)).not.toContain(digest);
+        expect(JSON.stringify(claimed)).not.toContain(credential);
+        expect(
+          migrated.$client.prepare("SELECT credential_digest FROM conversation_sessions").get(),
+        ).toEqual({
+          credential_digest: digest,
+        });
+        expect(
+          migrated.$client
+            .prepare("SELECT version FROM schema_migrations WHERE version = 17")
+            .get(),
+        ).toEqual({
+          version: 17,
+        });
+      } finally {
+        migrated.$client.close();
+      }
+
+      const reopened = openFactoryDatabase(path);
+
+      try {
+        const coordinator = new ConversationStore(reopened);
+        expect(coordinator.authenticateWorkerClaim(SESSION_ID, FIRST_CLAIM, credential)).toBe(true);
+        coordinator.complete(SESSION_ID, FIRST_CLAIM, NEXT_SNAPSHOT);
+        expect(
+          reopened.$client.prepare("SELECT credential_digest FROM conversation_sessions").get(),
+        ).toEqual({
+          credential_digest: null,
+        });
+        expect(coordinator.authenticateWorkerClaim(SESSION_ID, FIRST_CLAIM, credential)).toBe(
+          false,
+        );
+      } finally {
+        reopened.$client.close();
+      }
+    });
+  });
+
+  it("authenticates only the matching running worker claim on another database connection", () => {
+    withDatabase((database, path) => {
+      const first = new ConversationStore(database);
+      first.create(SESSION_ID, "builder", THREAD_ID, CONFIG, SNAPSHOT);
+      const secondDatabase = openFactoryDatabase(path);
+
+      try {
+        const second = new ConversationStore(secondDatabase);
+        const credential = createAttemptCredential();
+        const digest = digestAttemptCredential(credential);
+        expect(first.claimForWorker(SESSION_ID, FIRST_CLAIM, digest)).toMatchObject({
+          status: "running",
+          claimId: FIRST_CLAIM,
+        });
+        expect(second.authenticateWorkerClaim(SESSION_ID, FIRST_CLAIM, credential)).toBe(true);
+        expect(
+          second.authenticateWorkerClaim(SESSION_ID, FIRST_CLAIM, createAttemptCredential()),
+        ).toBe(false);
+        expect(second.authenticateWorkerClaim(SESSION_ID, SECOND_CLAIM, credential)).toBe(false);
+        expect(second.authenticateWorkerClaim(randomUUID(), FIRST_CLAIM, credential)).toBe(false);
+        expect(() => second.claimForWorker(SESSION_ID, SECOND_CLAIM, digest)).toThrow("not idle");
+        expect(() => second.complete(SESSION_ID, SECOND_CLAIM, NEXT_SNAPSHOT)).toThrow("claim");
+        expect(
+          database.$client.prepare("SELECT credential_digest FROM conversation_sessions").get(),
+        ).toEqual({
+          credential_digest: digest,
+        });
+        expect(JSON.stringify(second.get(SESSION_ID))).not.toContain(digest);
+      } finally {
+        secondDatabase.$client.close();
+      }
+    });
+  });
+
+  it("revokes worker credentials on block and recovery, even if the claim ID is reused", () => {
+    withDatabase((database) => {
+      const store = new ConversationStore(database);
+      store.create(SESSION_ID, "builder", THREAD_ID, CONFIG, SNAPSHOT);
+      const oldCredential = createAttemptCredential();
+      store.claimForWorker(SESSION_ID, FIRST_CLAIM, digestAttemptCredential(oldCredential));
+      expect(() => store.block(SESSION_ID, SECOND_CLAIM)).toThrow("claim");
+      expect(store.authenticateWorkerClaim(SESSION_ID, FIRST_CLAIM, oldCredential)).toBe(true);
+      store.block(SESSION_ID, FIRST_CLAIM);
+      expect(store.authenticateWorkerClaim(SESSION_ID, FIRST_CLAIM, oldCredential)).toBe(false);
+      expect(
+        database.$client.prepare("SELECT credential_digest FROM conversation_sessions").get(),
+      ).toEqual({
+        credential_digest: null,
+      });
+      expect(() => store.complete(SESSION_ID, FIRST_CLAIM, NEXT_SNAPSHOT)).toThrow("claim");
+      store.recover(SESSION_ID, 1, FIRST_CLAIM);
+      expect(store.authenticateWorkerClaim(SESSION_ID, FIRST_CLAIM, oldCredential)).toBe(false);
+      const newCredential = createAttemptCredential();
+      store.claimForWorker(SESSION_ID, FIRST_CLAIM, digestAttemptCredential(newCredential));
+      expect(store.authenticateWorkerClaim(SESSION_ID, FIRST_CLAIM, oldCredential)).toBe(false);
+      expect(store.authenticateWorkerClaim(SESSION_ID, FIRST_CLAIM, newCredential)).toBe(true);
+      store.recover(SESSION_ID, 1, FIRST_CLAIM);
+      expect(store.authenticateWorkerClaim(SESSION_ID, FIRST_CLAIM, newCredential)).toBe(false);
+      expect(
+        database.$client.prepare("SELECT credential_digest FROM conversation_sessions").get(),
+      ).toEqual({
+        credential_digest: null,
+      });
+      store.claim(SESSION_ID, SECOND_CLAIM);
+      expect(store.authenticateWorkerClaim(SESSION_ID, SECOND_CLAIM, newCredential)).toBe(false);
+    });
+  });
+
+  it("rejects malformed worker credential digests without claiming the session", () => {
+    withDatabase((database) => {
+      const store = new ConversationStore(database);
+      store.create(SESSION_ID, "builder", THREAD_ID, CONFIG, SNAPSHOT);
+
+      for (const digest of ["raw-token", "A".repeat(64), "g".repeat(64), "a".repeat(63)]) {
+        expect(() => store.claimForWorker(SESSION_ID, FIRST_CLAIM, digest)).toThrow("digest");
+        expect(store.get(SESSION_ID)?.status).toBe("idle");
+      }
+    });
+  });
+
   it("migrates a version-15 database and preserves a session across reopen without resetting its claim", () => {
     withDatabase((database, path) => {
       database.$client.exec("DROP TABLE conversation_sessions");
       database.$client.exec("DELETE FROM schema_migrations WHERE version = 16");
+      database.$client.exec("DELETE FROM schema_migrations WHERE version = 17");
       database.$client.close();
 
       const migrated = openFactoryDatabase(path);

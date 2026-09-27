@@ -1,6 +1,7 @@
 // Runtime checks here are the persistence trust boundary for caller-supplied JSON and S3 metadata.
 // oxlint-disable anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters
 import { and, eq, inArray } from "drizzle-orm";
+import { verifyAttemptCredential } from "../attempt-credential.ts";
 import type { FactoryDatabase } from "./database.ts";
 import { conversationSessions } from "./schema.ts";
 
@@ -217,11 +218,30 @@ export class ConversationStore {
     validateUuid(id, "session ID");
     validateUuid(claimId, "claim ID");
 
+    return this.claimIdle(id, claimId, null);
+  }
+
+  claimForWorker(id: string, claimId: string, credentialDigest: string): ConversationRecord {
+    validateUuid(id, "session ID");
+    validateUuid(claimId, "claim ID");
+
+    if (typeof credentialDigest !== "string" || !SHA256.test(credentialDigest)) {
+      throw new Error("Invalid worker credential digest");
+    }
+
+    return this.claimIdle(id, claimId, credentialDigest);
+  }
+
+  private claimIdle(
+    id: string,
+    claimId: string,
+    credentialDigest: string | null,
+  ): ConversationRecord {
     return this.database.$client
       .transaction(() => {
         const row = this.database
           .update(conversationSessions)
-          .set({ status: "running", claimId })
+          .set({ status: "running", claimId, credentialDigest })
           .where(and(eq(conversationSessions.id, id), eq(conversationSessions.status, "idle")))
           .returning()
           .get();
@@ -233,6 +253,33 @@ export class ConversationStore {
         return toRecord(row);
       })
       .immediate();
+  }
+
+  authenticateWorkerClaim(id: string, claimId: string, credential: string): boolean {
+    validateUuid(id, "session ID");
+    validateUuid(claimId, "claim ID");
+
+    if (typeof credential !== "string") {
+      return false;
+    }
+
+    const row = this.database
+      .select({ credentialDigest: conversationSessions.credentialDigest })
+      .from(conversationSessions)
+      .where(
+        and(
+          eq(conversationSessions.id, id),
+          eq(conversationSessions.status, "running"),
+          eq(conversationSessions.claimId, claimId),
+        ),
+      )
+      .get();
+
+    return (
+      row?.credentialDigest !== null &&
+      row?.credentialDigest !== undefined &&
+      verifyAttemptCredential(credential, row.credentialDigest)
+    );
   }
 
   complete(id: string, claimId: string, snapshot: SessionSnapshot): ConversationRecord {
@@ -259,6 +306,7 @@ export class ConversationStore {
             version: current.version + 1,
             status: "idle",
             claimId: null,
+            credentialDigest: null,
             snapshotKey: snapshot.key,
             snapshotRelativePath: snapshot.relativePath,
             snapshotSha256: snapshot.sha256,
@@ -292,7 +340,7 @@ export class ConversationStore {
       .transaction(() => {
         const updated = this.database
           .update(conversationSessions)
-          .set({ status: "blocked" })
+          .set({ status: "blocked", credentialDigest: null })
           .where(
             and(
               eq(conversationSessions.id, id),
@@ -327,7 +375,7 @@ export class ConversationStore {
       .transaction(() => {
         const updated = this.database
           .update(conversationSessions)
-          .set({ status: "idle", claimId: null })
+          .set({ status: "idle", claimId: null, credentialDigest: null })
           .where(
             and(
               eq(conversationSessions.id, id),

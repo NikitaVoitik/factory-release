@@ -174,6 +174,7 @@ function usage(): string {
     "  factory agent run <name> --message-file <path>",
     "  factory agent conversation start <name> --message-file <path>",
     "  factory agent conversation continue <conversation-id> --message-file <path>",
+    "  factory agent conversation remote-continue <conversation-id> --message-file <path>",
     "  factory agent conversation status <conversation-id>",
     "  factory agent conversation recover <conversation-id> --expected-version <number> --expected-claim-id <uuid> --acknowledge-interruption",
   ].join("\n");

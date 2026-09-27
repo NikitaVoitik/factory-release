@@ -1,5 +1,10 @@
 import { fileURLToPath } from "node:url";
+import { S3Client } from "@aws-sdk/client-s3";
 import { config as loadDotenv } from "dotenv";
+import {
+  ConversationTurnCoordinator,
+  createConversationCoordinatorServer,
+} from "./conversation-turn-coordinator.ts";
 import { createCoordinatorServer } from "./coordinator-server.ts";
 import {
   failActiveAttemptOnWorkerExit,
@@ -11,10 +16,12 @@ import { LocalQaProcessLauncher } from "../dispatcher/local-qa-process-launcher.
 import { LocalSoftwareProcessLauncher } from "../dispatcher/local-software-process-launcher.ts";
 import { NotionApiTaskSource } from "../notion/notion-task-source.ts";
 import { openFactoryDatabase } from "../persistence/database.ts";
+import { ConversationStore } from "../persistence/conversation-store.ts";
 import { TaskStore } from "../persistence/task-store.ts";
 import { parseRuntimeSelection } from "../runtime-selection.ts";
 import { CoordinatorRunner } from "../coordinator/coordinator-runner.ts";
 import { createNotionPollingConfig } from "../config-values.ts";
+import { S3SessionStore } from "../conversation/s3-session-store.ts";
 
 loadDotenv({ quiet: true });
 
@@ -110,11 +117,33 @@ const runner = dispatcher
     )
   : undefined;
 
-const server = createCoordinatorServer(store, undefined, dispatcher, notion, () => runner?.wake());
+const bucket = process.env.FACTORY_AGENT_SESSION_BUCKET;
+
+const region = process.env.FACTORY_AGENT_SESSION_REGION;
+
+const sessionClient = bucket && region ? new S3Client({ region }) : undefined;
+
+const server =
+  bucket && region && sessionClient
+    ? createConversationCoordinatorServer(
+        store,
+        new ConversationTurnCoordinator(
+          new ConversationStore(database),
+          new S3SessionStore(bucket, region, sessionClient),
+        ),
+        undefined,
+        dispatcher,
+        notion,
+        () => runner?.wake(),
+      )
+    : createCoordinatorServer(store, undefined, dispatcher, notion, () => runner?.wake());
 
 server.listen(port, host, () => {
   process.stdout.write(`Factory coordinator listening at http://${host}:${port}\n`);
   runner?.start();
 });
 
-server.once("close", () => runner?.stop());
+server.once("close", () => {
+  runner?.stop();
+  sessionClient?.destroy();
+});

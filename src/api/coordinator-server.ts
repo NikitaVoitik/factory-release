@@ -41,7 +41,7 @@ export function createCoordinatorServer(
   });
 }
 
-async function handleRequest(
+export async function handleRequest(
   request: IncomingMessage,
   response: ServerResponse,
   store: TaskStore,

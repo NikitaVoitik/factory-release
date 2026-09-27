@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { createServer } from "node:http";
+import { createServer, type Server } from "node:http";
 import {
   access,
   chmod,
@@ -14,14 +14,21 @@ import {
 } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { text } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
 import { test, expect } from "@playwright/test";
 import { S3Client } from "@aws-sdk/client-s3";
 import * as v from "valibot";
+import {
+  ConversationTurnCoordinator,
+  createConversationCoordinatorServer,
+} from "../../src/api/conversation-turn-coordinator.ts";
 import { openFactoryDatabase } from "../../src/persistence/database.ts";
 import { ConversationStore } from "../../src/persistence/conversation-store.ts";
+import { TaskStore } from "../../src/persistence/task-store.ts";
 import { S3SessionStore } from "../../src/conversation/s3-session-store.ts";
 import { LocalConversationRunner } from "../../src/worker/local-conversation-runner.ts";
+import { runRemoteConversationWorker } from "../../src/worker/remote-conversation-worker.ts";
 
 const THREAD_ID = "11111111-1111-4111-8111-111111111111";
 
@@ -45,12 +52,16 @@ process.stdin.on("end", () => {
   if (args[0] !== "exec" || args.includes("--ephemeral")) { process.exitCode = 3; return; }
   fs.mkdirSync(path.dirname(session), { recursive: true });
   const isResume = args[1] === "resume";
+  const thirdTurn = prompt.includes("Continue from the last remote checkpoint");
   if (isResume) {
     if (!args.includes("${THREAD_ID}") || !fs.existsSync(session) ||
-        !fs.readFileSync(session, "utf8").includes("first-turn")) {
+        !fs.readFileSync(session, "utf8").includes("first-turn") ||
+        (thirdTurn && !fs.readFileSync(session, "utf8").includes("second-turn"))) {
       process.exitCode = 5; return;
     }
-    fs.appendFileSync(session, JSON.stringify({ type: "event_msg", payload: { message: "second-turn" } }) + "\\n");
+    fs.appendFileSync(session, JSON.stringify({
+      type: "event_msg", payload: { message: thirdTurn ? "third-turn" : "second-turn" }
+    }) + "\\n");
   } else {
     fs.writeFileSync(session, JSON.stringify({
       timestamp: "2026-09-27T12:00:00.000Z",
@@ -63,7 +74,7 @@ process.stdin.on("end", () => {
     isResume, home, prompt,
   }) + "\\n");
   const result = args[args.indexOf("--output-last-message") + 1];
-  fs.writeFileSync(result, isResume ? "SECOND_TURN_OK" : "FIRST_TURN_OK");
+  fs.writeFileSync(result, thirdTurn ? "THIRD_TURN_OK" : isResume ? "SECOND_TURN_OK" : "FIRST_TURN_OK");
 });
 `;
 
@@ -236,6 +247,336 @@ test("resumes the same Codex thread from S3 in a fresh private home", async ({
     });
   } finally {
     client.destroy();
+    database.$client.close();
+    await s3.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a separate authenticated worker resumes a coordinator-claimed conversation", async ({
+  request: _request,
+}, testInfo) => {
+  const root = await mkdtemp(join(tmpdir(), "factory-remote-conversation-"));
+  const configRoot = join(root, "agents");
+  const sourceHome = join(root, "source-home");
+  const executable = join(root, "fake-codex");
+  const s3 = await s3Fixture();
+  const database = openFactoryDatabase(join(root, "factory.sqlite"));
+
+  const client = new S3Client({
+    region: "us-east-2",
+    endpoint: s3.endpoint,
+    forcePathStyle: true,
+    credentials: { accessKeyId: "synthetic", secretAccessKey: "synthetic" },
+  });
+
+  const coordinator = new ConversationTurnCoordinator(
+    new ConversationStore(database),
+    new S3SessionStore("example-factory-sessions", "us-east-2", client),
+  );
+
+  const server = createConversationCoordinatorServer(new TaskStore(database), coordinator);
+  let lostAck: Server | undefined;
+
+  try {
+    await mkdir(configRoot);
+    await mkdir(sourceHome);
+    await writeFile(join(sourceHome, "auth.json"), AUTH_SENTINEL, { mode: 0o600 });
+    await writeFile(executable, FAKE_CODEX, { mode: 0o700 });
+    await writeFile(join(configRoot, "analyst.json"), JSON.stringify(config(executable)));
+
+    const store = new ConversationStore(database);
+
+    const starter = new LocalConversationRunner(
+      store,
+      new S3SessionStore("example-factory-sessions", "us-east-2", client),
+      {
+        ...process.env,
+        CODEX_HOME: sourceHome,
+        FACTORY_AGENT_CONFIG_ROOT: configRoot,
+        FACTORY_AGENT_RUN_ROOT: join(root, "starter-runs"),
+      },
+    );
+
+    const first = await starter.start("analyst", "Remember the first turn");
+    const before = store.get(first.conversationId);
+    expect(before).toMatchObject({ version: 1, status: "idle" });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+
+    if (address === null || !(address instanceof Object)) {
+      throw new Error("Expected a coordinator TCP address");
+    }
+
+    const coordinatorUrl = `http://127.0.0.1:${address.port}`;
+    const claim = coordinator.begin(first.conversationId, "Continue the work");
+    const claimUrl = `${coordinatorUrl}/conversations/${first.conversationId}/claims/${claim.claimId}`;
+
+    const missingAuth = await fetch(claimUrl);
+    expect(missingAuth.status).toBe(401);
+
+    const wrongAuth = await fetch(claimUrl, {
+      headers: { authorization: "Bearer wrong-credential" },
+    });
+
+    expect(wrongAuth.status).toBe(401);
+
+    const malformedClaim = await fetch(
+      `${coordinatorUrl}/conversations/${"0".repeat(36)}/claims/${claim.claimId}`,
+      { headers: { authorization: `Bearer ${claim.bearerToken}` } },
+    );
+
+    expect(malformedClaim.status).toBe(401);
+
+    const authorized = await fetch(claimUrl, {
+      headers: { authorization: `Bearer ${claim.bearerToken}` },
+    });
+
+    expect(authorized.status).toBe(200);
+    await expect(authorized.json()).resolves.toMatchObject({
+      threadId: before?.threadId,
+      version: 1,
+      message: "Continue the work",
+      snapshot: before?.snapshot,
+    });
+    expect(database.$client.serialize().includes(claim.bearerToken)).toBe(false);
+
+    const prematureCompletion = await fetch(`${claimUrl}/complete`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${claim.bearerToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ snapshot: before?.snapshot, reply: "forged" }),
+    });
+
+    expect(prematureCompletion.status).toBe(409);
+    expect(store.get(first.conversationId)).toMatchObject({ version: 1, status: "running" });
+
+    const proposed = {
+      ...before?.snapshot,
+      key: `sessions/${first.conversationId}/v2/${before?.threadId}-${randomUUID()}.jsonl`,
+    };
+
+    const missingUpload = await fetch(`${claimUrl}/complete`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${claim.bearerToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ snapshot: proposed, reply: "unverified" }),
+    });
+
+    expect(missingUpload.status).toBe(409);
+    expect(store.get(first.conversationId)).toMatchObject({ version: 1, status: "running" });
+
+    s3.objects.set(proposed.key, Buffer.from("corrupted"));
+
+    const corruptedUpload = await fetch(`${claimUrl}/complete`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${claim.bearerToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ snapshot: proposed, reply: "unverified" }),
+    });
+
+    expect(corruptedUpload.status).toBe(409);
+    expect(store.get(first.conversationId)).toMatchObject({ version: 1, status: "running" });
+    s3.objects.delete(proposed.key);
+
+    await expect(
+      runRemoteConversationWorker({
+        coordinatorUrl: `${coordinatorUrl}/not-a-route-root`,
+        conversationId: first.conversationId,
+        claimId: claim.claimId,
+        bearerToken: claim.bearerToken,
+        bucket: "example-factory-sessions",
+        region: "us-east-2",
+      }),
+    ).rejects.toThrow("Invalid coordinator URL");
+    expect(store.get(first.conversationId)).toMatchObject({ version: 1, status: "running" });
+
+    // The coordinator commits, but this proxy drops the success response:
+    // the worker must not be mistaken for proof that the checkpoint failed.
+    const proxy = createServer((incoming, outgoing) => {
+      void (async () => {
+        const upstream = await fetch(`${coordinatorUrl}${incoming.url ?? "/"}`, {
+          method: incoming.method,
+          headers: {
+            authorization: incoming.headers.authorization ?? "",
+            "content-type": "application/json",
+          },
+          body: incoming.method === "POST" ? await text(incoming) : undefined,
+        });
+
+        if (incoming.url?.endsWith("/complete") && upstream.ok) {
+          await upstream.body?.cancel();
+          outgoing.destroy();
+
+          return;
+        }
+
+        outgoing.writeHead(upstream.status, { "content-type": "application/json" });
+        outgoing.end(await upstream.text());
+      })().catch(() => outgoing.destroy());
+    });
+
+    lostAck = proxy;
+
+    await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+    const proxyAddress = proxy.address();
+
+    if (proxyAddress === null || !(proxyAddress instanceof Object)) {
+      throw new Error("Expected a proxy TCP address");
+    }
+
+    const child = spawn(
+      process.execPath,
+      [
+        fileURLToPath(
+          new URL("../../src/worker/remote-conversation-worker-main.ts", import.meta.url),
+        ),
+      ],
+      {
+        env: {
+          ...process.env,
+          CODEX_HOME: sourceHome,
+          AWS_ACCESS_KEY_ID: "synthetic",
+          AWS_SECRET_ACCESS_KEY: "synthetic",
+          AWS_ENDPOINT_URL_S3: s3.endpoint,
+        },
+        stdio: ["pipe", "ignore", "pipe"],
+      },
+    );
+
+    const errors: Buffer[] = [];
+    child.stderr.on("data", (chunk: Buffer) => errors.push(chunk));
+    child.stdin.end(
+      JSON.stringify({
+        coordinatorUrl: `http://127.0.0.1:${proxyAddress.port}`,
+        conversationId: first.conversationId,
+        claimId: claim.claimId,
+        bearerToken: claim.bearerToken,
+        bucket: "example-factory-sessions",
+        region: "us-east-2",
+        runRoot: join(root, "worker-runs"),
+      }),
+    );
+
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+
+    await new Promise<void>((resolve, reject) =>
+      proxy.close((error) => (error ? reject(error) : resolve())),
+    );
+    expect(Buffer.concat(errors).toString("utf8")).not.toContain(claim.bearerToken);
+    expect(exitCode).toBe(1);
+    const after = store.get(first.conversationId);
+    expect(after).toMatchObject({
+      threadId: before?.threadId,
+      version: 2,
+      status: "idle",
+    });
+    expect(after?.snapshot.key).not.toBe(before?.snapshot.key);
+    expect(s3.objects.size).toBe(2);
+    expect(coordinator.takeResult(claim.claimId)).toBe("SECOND_TURN_OK");
+
+    const replay = await fetch(`${claimUrl}/complete`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${claim.bearerToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ snapshot: after?.snapshot, reply: "forged" }),
+    });
+
+    expect(replay.status).toBe(401);
+    expect(store.get(first.conversationId)?.version).toBe(2);
+
+    const nextMessage = join(root, "third-turn.txt");
+    await writeFile(nextMessage, "Continue from the last remote checkpoint");
+
+    const cli = spawn(
+      process.execPath,
+      [
+        fileURLToPath(new URL("../../src/cli/main.ts", import.meta.url)),
+        "agent",
+        "conversation",
+        "remote-continue",
+        first.conversationId,
+        "--message-file",
+        nextMessage,
+      ],
+      {
+        env: {
+          ...process.env,
+          CODEX_HOME: sourceHome,
+          FACTORY_DATABASE_PATH: join(root, "factory.sqlite"),
+          FACTORY_AGENT_SESSION_BUCKET: "example-factory-sessions",
+          FACTORY_AGENT_SESSION_REGION: "us-east-2",
+          FACTORY_AGENT_RUN_ROOT: join(root, "cli-runs"),
+          AWS_ACCESS_KEY_ID: "synthetic",
+          AWS_SECRET_ACCESS_KEY: "synthetic",
+          AWS_ENDPOINT_URL_S3: s3.endpoint,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+
+    const cliOutput: Buffer[] = [];
+    const cliErrors: Buffer[] = [];
+    cli.stdout.on("data", (chunk: Buffer) => cliOutput.push(chunk));
+    cli.stderr.on("data", (chunk: Buffer) => cliErrors.push(chunk));
+
+    const cliExitCode = await new Promise<number | null>((resolve, reject) => {
+      cli.once("error", reject);
+      cli.once("close", resolve);
+    });
+
+    expect(Buffer.concat(cliErrors).toString("utf8")).toBe("");
+    expect(cliExitCode).toBe(0);
+    expect(Buffer.concat(cliOutput).toString("utf8")).toContain("THIRD_TURN_OK");
+    expect(Buffer.concat(cliOutput).toString("utf8")).toContain("Checkpoint version: 3");
+    expect(store.get(first.conversationId)).toMatchObject({ version: 3, status: "idle" });
+    expect(s3.objects.size).toBe(3);
+    const latest = store.get(first.conversationId);
+    const finalObject = s3.objects.get(latest?.snapshot.key ?? "")?.toString("utf8");
+
+    expect(finalObject).toContain("first-turn");
+    expect(finalObject).toContain("second-turn");
+    expect(finalObject).toContain("third-turn");
+
+    await testInfo.attach("remote-conversation-continuity-receipt", {
+      body: JSON.stringify({
+        coordinatorVersion: store.get(first.conversationId)?.version,
+        sameThread: after?.threadId === before?.threadId,
+        generations: s3.objects.size,
+        unauthorizedRejected:
+          missingAuth.status === 401 && wrongAuth.status === 401 && malformedClaim.status === 401,
+        prematureCompletionRejected: prematureCompletion.status === 409,
+        missingAndCorruptUploadsRejected:
+          missingUpload.status === 409 && corruptedUpload.status === 409,
+        lostAckPreservedCommittedCheckpoint: exitCode === 1 && after?.version === 2,
+        replayRejected: replay.status === 401,
+      }),
+      contentType: "application/json",
+    });
+  } finally {
+    client.destroy();
+
+    if (lostAck?.listening) {
+      await new Promise<void>((resolve, reject) =>
+        lostAck?.close((error) => (error ? reject(error) : resolve())),
+      );
+    }
+
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
     database.$client.close();
     await s3.close();
     await rm(root, { recursive: true, force: true });
