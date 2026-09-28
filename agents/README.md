@@ -195,7 +195,10 @@ lifecycle must join this drain before enabling conversation deployments.
 addon and SQLite migrations. It runs as a non-root user. **Mount persistent storage** at
 `/var/lib/factory` (writable by UID 1000); replacing the container without the same mount
 loses its database. The image contains no `.env`, credentials, browser state, or Codex login.
-The GitHub Actions image check builds but does not publish or deploy it to AWS.
+The GitHub Actions workflow builds and tests the image on PRs and manual runs. On a push to
+`example-org/factory`'s `main`, after those checks pass, it uses a temporary AWS OIDC session to
+publish that same image to the private `factory-coordinator` ECR repository. Publishing does
+not deploy it.
 The image defaults to loopback-only API binding. If the container must accept connections
 from outside its network namespace, set `FACTORY_HOST=0.0.0.0` explicitly and restrict the
 published port to a trusted loopback/private boundary; this API has unauthenticated
@@ -215,3 +218,9 @@ container with the same volume and verifies the task survived. It removes the vo
 and containers afterward. The test explicitly binds the API to the container interface but
 publishes it to the host's loopback **only**. The deployment-control port stays on the
 **container's** loopback and is accessed through `docker exec`, not `docker -p`.
+
+Image publishing requires the `AWS_FACTORY_IMAGE_PUBLISH_ROLE_ARN` GitHub repository variable
+from the infrastructure Terraform output; no AWS access key is stored in GitHub. ECR tags
+include the commit, workflow run ID, and attempt to work with immutable tags on reruns.
+The Actions job summary records the exact ECR `repository@sha256:...` digest for later
+deployment. This workflow does not package or update remote workers.
