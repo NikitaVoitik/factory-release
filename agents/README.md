@@ -224,3 +224,30 @@ from the infrastructure Terraform output; no AWS access key is stored in GitHub.
 include the commit, workflow run ID, and attempt to work with immutable tags on reruns.
 The Actions job summary records the exact ECR `repository@sha256:...` digest for later
 deployment. This workflow does not package or update remote workers.
+
+## Coordinator EC2 host proof
+
+The infrastructure repository's `AWS/factory-coordinator-host.tf` defines one SSM-managed
+host, with no inbound traffic and an encrypted EBS volume for SQLite. After its separate
+Terraform plan and apply are approved, copy the `factory_coordinator_instance_id`,
+`factory_coordinator_data_volume_id`, and `factory_coordinator_image` Terraform outputs
+into these variables in your local shell
+(do not write AWS credentials or these values into `.env`):
+
+```sh
+AWS_PROFILE=product FACTORY_COORDINATOR_HOST_SMOKE=1 \
+  FACTORY_COORDINATOR_INSTANCE_ID="$INSTANCE_ID" \
+  FACTORY_COORDINATOR_VOLUME_ID="$VOLUME_ID" \
+  FACTORY_COORDINATOR_IMAGE="$IMAGE" \
+  pnpm exec playwright test tests/api/coordinator-host.spec.ts \
+    --project=api --workers=1 --retries=0
+```
+
+This opt-in E2E test uses SSM Run Command to verify the `t3.small` has no inbound
+security-group rules, requires IMDSv2, is running the specified exact image, and has
+mounted the intended encrypted XFS EBS disk. It creates a unique synthetic SQLite database on that disk,
+drains and replaces only its own disposable containers, verifies the task survives,
+then removes both containers and its test database. A Playwright receipt records the
+image, task, SSM command, and cleanup result. On failure the recovery attachment
+identifies the isolated proof resources for inspection. It does not stop or modify
+the running coordinator, start real Notion work, or deploy workers.
