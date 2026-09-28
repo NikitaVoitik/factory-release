@@ -126,6 +126,7 @@ export class LocalSoftwareProcessLauncher implements WorkerLauncher {
   private readonly environment: NodeJS.ProcessEnv;
   private readonly onExit: WorkerExitHandler;
   private readonly logRoot: string | undefined;
+  private readonly workOrderUrl: string | undefined;
   private active = false;
 
   constructor(
@@ -135,6 +136,7 @@ export class LocalSoftwareProcessLauncher implements WorkerLauncher {
     environment: NodeJS.ProcessEnv = process.env,
     onExit: WorkerExitHandler = () => undefined,
     logRoot?: string,
+    workOrderUrl?: string,
   ) {
     this.executable = executable;
     this.args = args;
@@ -142,6 +144,7 @@ export class LocalSoftwareProcessLauncher implements WorkerLauncher {
     this.environment = environment;
     this.onExit = onExit;
     this.logRoot = logRoot ? resolvePath(logRoot) : undefined;
+    this.workOrderUrl = workOrderUrl?.replace(/\/$/u, "");
   }
 
   activeWorkerCount(): number {
@@ -211,7 +214,15 @@ export class LocalSoftwareProcessLauncher implements WorkerLauncher {
       },
     };
 
-    return new SpawnedWorker(child, input);
+    return new SpawnedWorker(
+      child,
+      this.workOrderUrl
+        ? {
+            locator: `${this.workOrderUrl}/work-orders/${encodeURIComponent(request.attemptId)}`,
+            authorization,
+          }
+        : input,
+    );
   }
 }
 
@@ -234,9 +245,22 @@ export function softwareWorkerEnvironment(environment: NodeJS.ProcessEnv): NodeJ
 
 class SpawnedWorker implements WorkerHandle {
   private readonly child: WorkerChild;
-  private readonly input: SoftwareWorkerProcessInput;
+  private readonly input:
+    | SoftwareWorkerProcessInput
+    | {
+        readonly locator: string;
+        readonly authorization: WorkerAuthorization;
+      };
 
-  constructor(child: WorkerChild, input: SoftwareWorkerProcessInput) {
+  constructor(
+    child: WorkerChild,
+    input:
+      | SoftwareWorkerProcessInput
+      | {
+          readonly locator: string;
+          readonly authorization: WorkerAuthorization;
+        },
+  ) {
     this.child = child;
     this.input = input;
   }

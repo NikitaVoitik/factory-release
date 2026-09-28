@@ -2,9 +2,14 @@ import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { text } from "node:stream/consumers";
 import * as v from "valibot";
-import type { DispatchResult, Dispatcher } from "../dispatcher/local-dispatcher.ts";
+import type { DispatchResult, Dispatcher, LaunchRequest } from "../dispatcher/local-dispatcher.ts";
 import type { NotionTaskSource } from "../notion/notion-task-source.ts";
-import type { CreateTaskResult, QaReportRecord, TaskStore } from "../persistence/task-store.ts";
+import type {
+  CreateTaskResult,
+  QaReportRecord,
+  TaskStore,
+  WorkOrderStatus,
+} from "../persistence/task-store.ts";
 import type { Task } from "../task.ts";
 import { PULL_REQUEST_REFERENCE_SCHEMA, TASK_INPUT_SCHEMA } from "../tasks/task-input.ts";
 import { taskBranch } from "../worker/git-repository.ts";
@@ -17,8 +22,10 @@ type StateChanged = () => void;
 type ApiResponse =
   | CreateTaskResult
   | DispatchResult
+  | LaunchRequest
   | QaReportRecord
   | { readonly task: Task }
+  | { readonly task: Task; readonly workOrder: WorkOrderStatus }
   | { readonly error: string; readonly issues?: readonly string[] };
 
 export function createCoordinatorServer(
@@ -252,7 +259,8 @@ export async function handleRequest(
         return;
       }
 
-      sendJson(response, 200, { task });
+      const workOrder = task.activeAttempt ? store.getWorkOrderStatus(task.activeAttempt.id) : null;
+      sendJson(response, 200, workOrder ? { task, workOrder } : { task });
 
       return;
     }
@@ -395,7 +403,7 @@ interface SoftwareResultPath {
   readonly outcome: "prepped" | "failed";
 }
 
-function softwareResultFromPath(pathname: string): SoftwareResultPath | null {
+export function softwareResultFromPath(pathname: string): SoftwareResultPath | null {
   const match = /^\/tasks\/([^/]+)\/software-attempts\/([^/]+)\/(prepped|failed)$/u.exec(pathname);
 
   if (!match?.[1] || !match[2] || (match[3] !== "prepped" && match[3] !== "failed")) {
@@ -409,7 +417,9 @@ function softwareResultFromPath(pathname: string): SoftwareResultPath | null {
   };
 }
 
-function softwarePublicationFromPath(pathname: string): Omit<SoftwareResultPath, "outcome"> | null {
+export function softwarePublicationFromPath(
+  pathname: string,
+): Omit<SoftwareResultPath, "outcome"> | null {
   const match = /^\/tasks\/([^/]+)\/software-attempts\/([^/]+)\/publications$/u.exec(pathname);
 
   return match?.[1] && match[2]
@@ -423,7 +433,7 @@ interface QaResultPath {
   readonly outcome: "passed" | "failed" | "blocked";
 }
 
-function qaResultFromPath(pathname: string): QaResultPath | null {
+export function qaResultFromPath(pathname: string): QaResultPath | null {
   const match = /^\/tasks\/([^/]+)\/qa-attempts\/([^/]+)\/(passed|failed|blocked)$/u.exec(pathname);
 
   if (
@@ -527,7 +537,7 @@ async function decodePublication(request: IncomingMessage, taskId: string) {
   }
 }
 
-function sendJson(response: ServerResponse, status: number, body: ApiResponse): void {
+export function sendJson(response: ServerResponse, status: number, body: ApiResponse): void {
   response.writeHead(status, { "content-type": "application/json; charset=utf-8" });
   response.end(JSON.stringify(body));
 }

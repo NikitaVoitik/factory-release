@@ -31,11 +31,17 @@ jobs:
           docker build --platform linux/amd64 \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             -t "factory-coordinator:$GITHUB_SHA" .
-      - name: Verify container replacement preserves SQLite
+      - name: Verify container replacement and worker HTTPS boundary
         env:
           FACTORY_CONTAINER_SMOKE: "1"
           FACTORY_CONTAINER_IMAGE: factory-coordinator:${{ github.sha }}
-        run: pnpm exec playwright test tests/api/coordinator-container.spec.ts --project=api --workers=1 --retries=0
+        run: |
+          pnpm exec playwright test \
+            tests/api/coordinator-container.spec.ts \
+            tests/api/worker-https.spec.ts \
+            tests/api/work-order-process.spec.ts \
+            tests/api/worker-docker-boundary.spec.ts \
+            --project=api --workers=1 --retries=0
       - name: Assume image publisher role
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'example-org/factory'
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4

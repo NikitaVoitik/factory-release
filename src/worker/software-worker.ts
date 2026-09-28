@@ -7,6 +7,7 @@ import {
 } from "../dispatcher/local-software-process-launcher.ts";
 import { SpawnCommandRunner, type OutputCommandRunner } from "./command-runner.ts";
 import type { PublishedSoftware } from "./software-publisher.ts";
+import { fetchWorkOrder, WORK_ORDER_BOOTSTRAP_SCHEMA } from "./work-order-input.ts";
 
 export interface SoftwareAgent {
   run(input: SoftwareAgentInput): Promise<PublishedSoftware | null>;
@@ -107,5 +108,29 @@ export function parseSoftwareWorkerInput(serialized: string): SoftwareWorkerProc
 
 /* v8 ignore next -- process entrypoint adapter; parsing is tested separately */
 export async function readSoftwareWorkerInput(): Promise<SoftwareWorkerProcessInput> {
-  return parseSoftwareWorkerInput(await text(process.stdin));
+  const input: unknown = JSON.parse(await text(process.stdin));
+  const workOrder = v.safeParse(WORK_ORDER_BOOTSTRAP_SCHEMA, input);
+
+  if (workOrder.success) {
+    const bootstrap = workOrder.output;
+    const { request, base } = await fetchWorkOrder(bootstrap);
+
+    if (request.claim.workType !== "software") {
+      throw new Error("Expected a software work order");
+    }
+
+    const path = `/tasks/${encodeURIComponent(request.task.id)}/software-attempts/${encodeURIComponent(request.attemptId)}`;
+
+    return {
+      request,
+      authorization: bootstrap.authorization,
+      resultUrls: {
+        failed: `${base}${path}/failed`,
+        prepped: `${base}${path}/prepped`,
+        publication: `${base}${path}/publications`,
+      },
+    };
+  }
+
+  return v.parse(SOFTWARE_WORKER_PROCESS_INPUT_SCHEMA, input);
 }

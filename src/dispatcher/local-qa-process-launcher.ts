@@ -56,6 +56,7 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
   private readonly environment: NodeJS.ProcessEnv;
   private readonly artifactRoot: string;
   private readonly onExit: WorkerExitHandler;
+  private readonly workOrderUrl: string | undefined;
   private active = false;
 
   constructor(
@@ -65,6 +66,7 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
     runtimeSelection: RuntimeSelection,
     environment: NodeJS.ProcessEnv = process.env,
     onExit: WorkerExitHandler = () => undefined,
+    workOrderUrl?: string,
   ) {
     this.executable = executable;
     this.args = args;
@@ -73,6 +75,7 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
     this.environment = environment;
     this.artifactRoot = resolvePath(environment.FACTORY_QA_ARTIFACT_ROOT ?? "artifacts");
     this.onExit = onExit;
+    this.workOrderUrl = workOrderUrl?.replace(/\/$/u, "");
   }
 
   activeWorkerCount(): number {
@@ -112,7 +115,7 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
     const attemptId = encodeURIComponent(request.attemptId);
     const resultBase = `${this.coordinatorUrl}/tasks/${taskId}/qa-attempts/${attemptId}`;
 
-    return new SpawnedQaWorker(child, {
+    const input: QaWorkerProcessInput = {
       request,
       authorization,
       runtimeSelection: qaRuntimeSelection(request, this.runtimeSelection),
@@ -122,7 +125,17 @@ export class LocalQaProcessLauncher implements WorkerLauncher {
         failed: `${resultBase}/failed`,
         blocked: `${resultBase}/blocked`,
       },
-    });
+    };
+
+    return new SpawnedQaWorker(
+      child,
+      this.workOrderUrl
+        ? {
+            locator: `${this.workOrderUrl}/work-orders/${encodeURIComponent(request.attemptId)}`,
+            authorization,
+          }
+        : input,
+    );
   }
 }
 
@@ -177,9 +190,22 @@ export function qaArtifactDirectory(
 
 class SpawnedQaWorker implements WorkerHandle {
   private readonly child: WorkerChild;
-  private readonly input: QaWorkerProcessInput;
+  private readonly input:
+    | QaWorkerProcessInput
+    | {
+        readonly locator: string;
+        readonly authorization: WorkerAuthorization;
+      };
 
-  constructor(child: WorkerChild, input: QaWorkerProcessInput) {
+  constructor(
+    child: WorkerChild,
+    input:
+      | QaWorkerProcessInput
+      | {
+          readonly locator: string;
+          readonly authorization: WorkerAuthorization;
+        },
+  ) {
     this.child = child;
     this.input = input;
   }

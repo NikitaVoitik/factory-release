@@ -1,6 +1,9 @@
 import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { createHash, randomUUID } from "node:crypto";
 import { verifyAttemptCredential } from "../attempt-credential.ts";
+import type { LaunchRequest } from "../dispatcher/local-dispatcher.ts";
+import { WORKER_LAUNCH_REQUEST_SCHEMA } from "../dispatcher/local-software-process-launcher.ts";
+import * as v from "valibot";
 import {
   initializeTask,
   transitionTask,
@@ -29,6 +32,7 @@ import {
   queueEntries,
   tasks,
   transitions,
+  workOrders,
 } from "./schema.ts";
 import type { AttemptStatus, QueueEntryStatus } from "./types.ts";
 
@@ -56,6 +60,11 @@ export interface QueueClaim extends QueueEntryRecord {
   readonly claimId: string;
   readonly claimedAt: string;
   readonly taskVersion: number;
+}
+
+export interface WorkOrderStatus {
+  readonly attemptId: string;
+  readonly status: "reserved" | "quarantined" | "completed";
 }
 
 export interface AttemptRecord {
@@ -112,7 +121,11 @@ export interface QaReportRecord {
 }
 
 export type StoreRejection =
-  TransitionRejection | "queue_claim_mismatch" | "task_not_found" | "version_mismatch";
+  | TransitionRejection
+  | "attempt_quarantined"
+  | "queue_claim_mismatch"
+  | "task_not_found"
+  | "version_mismatch";
 
 export type TaskUpdateResult =
   | {
@@ -583,6 +596,10 @@ export class TaskStore {
           return { accepted: false, reason: "task_not_found" };
         }
 
+        if (this.isQuarantinedWorkOrder(attemptId)) {
+          return { accepted: false, reason: "attempt_quarantined" };
+        }
+
         const digest = digestAttemptResult(result);
 
         const event: StoreEvent =
@@ -638,6 +655,10 @@ export class TaskStore {
     },
   ): boolean {
     return this.database.transaction(() => {
+      if (this.isQuarantinedWorkOrder(attemptId)) {
+        return false;
+      }
+
       const attempt = this.database
         .select({ id: attempts.id })
         .from(attempts)
@@ -668,6 +689,10 @@ export class TaskStore {
 
         if (!task) {
           return { accepted: false, reason: "task_not_found" };
+        }
+
+        if (this.isQuarantinedWorkOrder(attemptId)) {
+          return { accepted: false, reason: "attempt_quarantined" };
         }
 
         const digest = digestAttemptResult(result);
@@ -810,50 +835,163 @@ export class TaskStore {
   }
 
   claimNext(): QueueClaim | null {
-    return this.database.transaction(
-      (): QueueClaim | null => {
-        const entry = this.database
-          .select({
-            id: queueEntries.id,
-            taskId: queueEntries.taskId,
-            workType: queueEntries.workType,
-            status: queueEntries.status,
-            claimId: queueEntries.claimId,
-            createdAt: queueEntries.createdAt,
-            claimedAt: queueEntries.claimedAt,
-            consumedAt: queueEntries.consumedAt,
-            notionTriggerStatus: queueEntries.notionTriggerStatus,
-            taskVersion: tasks.version,
-          })
-          .from(queueEntries)
-          .innerJoin(tasks, eq(tasks.id, queueEntries.taskId))
-          .where(eq(queueEntries.status, "queued"))
-          .orderBy(asc(queueEntries.createdAt), asc(queueEntries.id))
-          .limit(1)
-          .get();
+    return this.database.transaction(() => this.claimNextInTransaction(), {
+      behavior: "immediate",
+    });
+  }
 
-        if (!entry) {
+  private claimNextInTransaction(): QueueClaim | null {
+    const entry = this.database
+      .select({
+        id: queueEntries.id,
+        taskId: queueEntries.taskId,
+        workType: queueEntries.workType,
+        status: queueEntries.status,
+        claimId: queueEntries.claimId,
+        createdAt: queueEntries.createdAt,
+        claimedAt: queueEntries.claimedAt,
+        consumedAt: queueEntries.consumedAt,
+        notionTriggerStatus: queueEntries.notionTriggerStatus,
+        taskVersion: tasks.version,
+      })
+      .from(queueEntries)
+      .innerJoin(tasks, eq(tasks.id, queueEntries.taskId))
+      .where(eq(queueEntries.status, "queued"))
+      .orderBy(asc(queueEntries.createdAt), asc(queueEntries.id))
+      .limit(1)
+      .get();
+
+    if (!entry) {
+      return null;
+    }
+
+    const claimId = this.createId();
+    const claimedAt = this.readClock();
+    this.database
+      .update(queueEntries)
+      .set({ status: "claimed", claimId, claimedAt })
+      .where(and(eq(queueEntries.id, entry.id), eq(queueEntries.status, "queued")))
+      .run();
+
+    return {
+      ...entry,
+      status: "claimed",
+      claimId,
+      claimedAt,
+      taskVersion: entry.taskVersion,
+    };
+  }
+
+  reserveNextWorkOrder(attemptId: string, credentialDigest: string): LaunchRequest | null {
+    return this.database.transaction(
+      (): LaunchRequest | null => {
+        const claim = this.claimNextInTransaction();
+
+        if (!claim) {
           return null;
         }
 
-        const claimId = this.createId();
-        const claimedAt = this.readClock();
+        const task = this.getTask(claim.taskId);
+
+        if (!task) {
+          throw new Error("Claimed task disappeared during work-order reservation");
+        }
+
+        const snapshot: LaunchRequest = {
+          claim,
+          attemptId,
+          task,
+          qaReport:
+            claim.workType === "software"
+              ? (this.getLatestQaReport(task.id)?.report ?? null)
+              : null,
+        };
+
+        const started = this.startClaimInTransaction(
+          claim.id,
+          claim.claimId,
+          attemptId,
+          claim.taskVersion,
+          credentialDigest,
+        );
+
+        if (!started.accepted) {
+          throw new Error(`Work-order reservation rejected: ${started.reason}`);
+        }
+
         this.database
-          .update(queueEntries)
-          .set({ status: "claimed", claimId, claimedAt })
-          .where(and(eq(queueEntries.id, entry.id), eq(queueEntries.status, "queued")))
+          .insert(workOrders)
+          .values({
+            attemptId,
+            taskId: task.id,
+            snapshotJson: JSON.stringify(snapshot),
+            status: "reserved",
+            reservedAt: this.readClock(),
+          })
           .run();
 
-        return {
-          ...entry,
-          status: "claimed",
-          claimId,
-          claimedAt,
-          taskVersion: entry.taskVersion,
-        };
+        return snapshot;
       },
       { behavior: "immediate" },
     );
+  }
+
+  getWorkOrder(attemptId: string, bearerToken: string): LaunchRequest | null {
+    const order = this.database
+      .select({
+        snapshotJson: workOrders.snapshotJson,
+        taskId: workOrders.taskId,
+        status: workOrders.status,
+        attemptStatus: attempts.status,
+        workType: attempts.workType,
+      })
+      .from(workOrders)
+      .innerJoin(attempts, eq(attempts.id, workOrders.attemptId))
+      .where(eq(workOrders.attemptId, attemptId))
+      .get();
+
+    if (
+      !order ||
+      order.status !== "reserved" ||
+      order.attemptStatus !== "running" ||
+      !this.authenticateAttempt(order.taskId, attemptId, order.workType, bearerToken)
+    ) {
+      return null;
+    }
+
+    return v.parse(WORKER_LAUNCH_REQUEST_SCHEMA, JSON.parse(order.snapshotJson));
+  }
+
+  getWorkOrderStatus(attemptId: string): WorkOrderStatus | null {
+    const order = this.database
+      .select({ status: workOrders.status, attemptStatus: attempts.status })
+      .from(workOrders)
+      .innerJoin(attempts, eq(attempts.id, workOrders.attemptId))
+      .where(eq(workOrders.attemptId, attemptId))
+      .get();
+
+    return order
+      ? {
+          attemptId,
+          status: order.attemptStatus === "running" ? order.status : "completed",
+        }
+      : null;
+  }
+
+  quarantineWorkOrder(attemptId: string): boolean {
+    const updated = this.database
+      .update(workOrders)
+      .set({ status: "quarantined", quarantinedAt: this.readClock() })
+      .where(
+        and(
+          eq(workOrders.attemptId, attemptId),
+          eq(workOrders.status, "reserved"),
+          sql`EXISTS (SELECT 1 FROM attempts WHERE attempts.id = ${attemptId} AND attempts.status = 'running')`,
+        ),
+      )
+      .run();
+
+    return updated.changes === 1;
   }
 
   releaseClaim(queueEntryId: string, claimId: string): boolean {
@@ -880,32 +1018,47 @@ export class TaskStore {
     credentialDigest: string,
   ): TaskUpdateResult {
     return this.database.transaction(
-      (): TaskUpdateResult => {
-        const entry = this.database
-          .select()
-          .from(queueEntries)
-          .where(
-            and(
-              eq(queueEntries.id, queueEntryId),
-              eq(queueEntries.claimId, claimId),
-              eq(queueEntries.status, "claimed"),
-            ),
-          )
-          .get();
-
-        if (!entry) {
-          return { accepted: false, reason: "queue_claim_mismatch" };
-        }
-
-        const event: StartEvent =
-          entry.workType === "software"
-            ? { type: "software.started", queueEntryId, attemptId, credentialDigest }
-            : { type: "qa.started", queueEntryId, attemptId, credentialDigest };
-
-        return this.applyEvent(entry.taskId, expectedVersion, event);
-      },
+      () =>
+        this.startClaimInTransaction(
+          queueEntryId,
+          claimId,
+          attemptId,
+          expectedVersion,
+          credentialDigest,
+        ),
       { behavior: "immediate" },
     );
+  }
+
+  private startClaimInTransaction(
+    queueEntryId: string,
+    claimId: string,
+    attemptId: string,
+    expectedVersion: number,
+    credentialDigest: string,
+  ): TaskUpdateResult {
+    const entry = this.database
+      .select()
+      .from(queueEntries)
+      .where(
+        and(
+          eq(queueEntries.id, queueEntryId),
+          eq(queueEntries.claimId, claimId),
+          eq(queueEntries.status, "claimed"),
+        ),
+      )
+      .get();
+
+    if (!entry) {
+      return { accepted: false, reason: "queue_claim_mismatch" };
+    }
+
+    const event: StartEvent =
+      entry.workType === "software"
+        ? { type: "software.started", queueEntryId, attemptId, credentialDigest }
+        : { type: "qa.started", queueEntryId, attemptId, credentialDigest };
+
+    return this.applyEvent(entry.taskId, expectedVersion, event);
   }
 
   getTask(taskId: string): Task | null {
@@ -1081,7 +1234,19 @@ export class TaskStore {
       )
       .get();
 
-    return attempt ? verifyAttemptCredential(credential, attempt.credentialDigest) : false;
+    return attempt && !this.isQuarantinedWorkOrder(attemptId)
+      ? verifyAttemptCredential(credential, attempt.credentialDigest)
+      : false;
+  }
+
+  private isQuarantinedWorkOrder(attemptId: string): boolean {
+    return (
+      this.database
+        .select({ status: workOrders.status })
+        .from(workOrders)
+        .where(eq(workOrders.attemptId, attemptId))
+        .get()?.status === "quarantined"
+    );
   }
 
   getLatestQaReport(taskId: string): QaReportRecord | null {

@@ -38,6 +38,17 @@ Runs have unique `0700` directories under `.factory-runs/` (or `FACTORY_AGENT_RU
 remove the run directory on failure. A `product-software` message checks out fresh product main
 branches; it does **not** publish PRs. No persistence or follow-up session is implied.
 
+For a structured software worker, `FACTORY_SOFTWARE_WORKSPACE_ROOT` is a
+parent directory, not the job's checkout. Each attempt gets its own private
+`0700` directory beneath it; the worker reports the attempt result before
+removing that directory. A cleanup error cannot turn an already accepted
+publication into a failed attempt, but leaves the directory behind and makes
+the worker exit with an error. Normal completed attempts have separate
+working trees; abrupt process or host termination can still leave an orphan.
+This does not isolate the worker's home directory or credentials. A reused
+host still needs a recovery-time orphan cleanup and per-job credential plan
+before it can run real work.
+
 For a resumable **local** conversation, export `FACTORY_AGENT_SESSION_BUCKET=example-factory-sessions`,
 `FACTORY_AGENT_SESSION_REGION=us-east-2`, `FACTORY_DATABASE_PATH=<private SQLite path>`,
 and AWS credentials through the standard chain (for example `AWS_PROFILE=product` after `aws login`).
@@ -102,6 +113,55 @@ synthetic S3 objects. If the operator or machine disappears before cleanup compl
 the tagged experiment resources in AWS and remove them explicitly. This is a portability and
 network proof, not a persistent coordinator, real-model deployment, GitHub recovery, or `/land`.
 
+On 2026-09-28 a one-time, disposable **stopped-worker** experiment was
+inconclusive. A `t3.small` reached SSH with Node and pnpm installed 87.6 seconds
+after launch; source and production dependencies were then staged. A synthetic
+job marker was cleaned before a second job on the same running host. After
+stop/start, the proof's combined SSH, current-boot readiness marker, and
+workspace-clean check did **not** pass within 10 minutes. That timeout does not
+establish whether EC2 boot, SSH access, the preparation service, or the check
+itself failed. An initial attempt stopped before measurement and a subsequent
+attempt failed at console-output verification; neither supplies a warm-start
+sample. All three proof instances, their root disks, temporary security groups,
+and SSH key pairs were removed. No pool, worker lifecycle, or recurring cloud
+test was added. Do not treat 87.6 seconds as a warm-start measurement or
+promise a startup target without a diagnosed stop/start proof.
+
+Two further disposable attempts on 2026-09-28 also stopped **before**
+stop/start. Proof `factory-worker-proof-00000000-0000-4000-8000-000000000000`
+reached EC2 running and published a console SSH host-key fingerprint but
+timed out verifying the scanned key. Proof
+`factory-worker-proof-00000000-0000-4000-8000-000000000000` timed out
+observing EC2 running; API errors and observed instance states were not
+captured, so its cause is unknown. Both instances were terminated and
+independent tag inventories found no proof root disks, security groups, or
+key pairs. The temporary proof script was removed. Capture bounded EC2
+state/API observations and SSH verification diagnostics **before** another
+billable attempt; neither run measured warm readiness.
+
+On 2026-09-29, one more disposable proof
+`factory-worker-proof-00000000-0000-4000-8000-000000000000` observed
+EC2 `running` 9.67 seconds after launch, verified the console ED25519 host
+key, and successfully ran an initial SSH command at 173.89 seconds. Worker
+source transfer and production dependency installation completed by
+190.24 seconds. The next SSH command and three bounded diagnostics timed
+out; the cause remains unknown. No synthetic job finished, and the host
+was never stopped or restarted, so **neither cold-ready nor warm-ready
+latency was measured**. The instance was terminated, and independent
+tagged-resource checks found no data disk, ENI, security group, or key pair.
+The one-off script and SSH key were removed. Diagnose the SSH/network
+failure before authorizing another billable run; do not infer readiness
+from EC2's `running` state.
+
+Read-only CloudTrail follow-up found that the operator's AWS API source IP
+changed repeatedly while the temporary security group permitted SSH from
+only the original `/32`. This is consistent with later SSH connections
+being dropped, but CloudTrail does not record their packet source and no
+VPC flow log was enabled, so it is not a proven root cause. The guest
+console showed normal boot and clean shutdown, not an obvious crash. Do
+not broaden the SSH allowlist to hide this boundary; prefer a separately
+approved no-inbound worker management path such as SSM for another proof.
+
 On failure, the test attaches a recovery receipt with a nonsecret `SmokeId`, region, instance ID,
 conversation ID, and cleanup outcomes. `ExpiresAt` is a **manual recovery hint**, not a sweeper.
 To inspect only that run before any manual deletion (use the ID from the receipt):
@@ -160,6 +220,36 @@ Adding a file is enough for another named assistant **when** it uses these suppo
 invocation, and completion adapters; it does not register a new event source. Slack/Jev routing,
 EC2-per-turn orchestration, custom triggers, and Slack QA report links are not implemented.
 
+## Disposable stopped-worker preparation proof
+
+On 2026-09-29, one owner-approved, no-inbound SSM-managed `t3.small` proof
+(`ProofId=factory-proof-00000000-0000-4000-8000-000000000000`) reached
+**prepared readiness in 106.8 seconds from cold launch** and **28.09 seconds
+from restarting the same stopped instance**. Fresh successful SSM commands
+confirmed distinct boot IDs, the pinned existing ECR image
+`sha256:449485add6ff85511ad9364b7b5f50d3ea043d310545f94c9f619d39cac64a63`,
+production dependencies, a worker module import, and an empty synthetic
+attempt directory on each boot. The instance ID remained
+`i-0123456789abcdef0` and its encrypted root volume remained
+`vol-0123456789abcdef0` across stop/start.
+
+- Cold boot ID `00000000-0000-4000-8000-000000000000`; SSM command
+  `00000000-0000-4000-8000-000000000000`.
+- Warm boot ID `00000000-0000-4000-8000-000000000000`; SSM command
+  `00000000-0000-4000-8000-000000000000`.
+
+The proof used no inbound SSH, S3 source upload, task credentials, or real
+job. The pinned image contains **older committed code**, not the current
+work-order changes. The instance was terminated; a separate read-only tag
+inventory found no proof-owned root volume, ENI, security group, IAM role,
+profile, or policy. The [one-time proof harness](../tools/ssm_worker_proof.py)
+and its [offline contracts](../tools/test_ssm_worker_proof.py) require
+explicit execution opt-in and do not provision a retained worker. These
+timings measure prepared-host startup **once**, not an availability target,
+real task execution, or safe automatic reuse. A retained worker still needs
+an exclusive instance lease, credential handoff, verified cleanup/stop, and
+the private coordinator connection.
+
 ## Coordinator deployment drain
 
 Set `FACTORY_DEPLOY_PORT` to enable a separate deployment-control HTTP listener, always bound
@@ -188,6 +278,50 @@ not proof that the worker exited. Direct CLI access to the coordinator's SQLite 
 this guard and is not a supported deployment path. The deployed coordinator does not yet
 start conversation turns; when it gains that ability, its admission and in-memory reply
 lifecycle must join this drain before enabling conversation deployments.
+
+## Worker-only HTTPS and work-order proof
+
+The coordinator can optionally start a second HTTPS listener by setting
+`FACTORY_WORKER_HTTPS_PORT`, `FACTORY_WORKER_TLS_CERT_PATH`, and
+`FACTORY_WORKER_TLS_KEY_PATH` together. Store the certificate and private key outside Git
+and `.env`; the key must be readable only by the coordinator. With these variables absent,
+the listener is disabled. It binds `127.0.0.1` by default. Inside a Docker bridge,
+`FACTORY_WORKER_HTTPS_HOST=0.0.0.0` requires publishing **only its port** on the host's
+private interface and restricting ingress to the worker security group; never publish
+the unauthenticated management HTTP port outside host loopback.
+
+The listener accepts authenticated `POST` callbacks for software and QA attempts,
+including software publication progress, plus authenticated `GET /work-orders/:attemptId`
+for a live reserved attempt. Task creation, dispatch, other task/report reads,
+conversation routes, and deployment control remain unavailable. The existing HTTP
+API is unchanged. **Enabling HTTPS alone does not redirect workers:** local transport
+remains the default, with result URLs from `FACTORY_COORDINATOR_URL` (HTTP by default).
+For a local callback proof, point that URL at the worker HTTPS listener and supply
+`NODE_EXTRA_CA_CERTS` with the trusted CA or exact self-signed test certificate.
+
+An explicit `FACTORY_WORKER_TRANSPORT=work-order` opt-in also requires the HTTPS
+listener and `FACTORY_WORKER_URL=https://<verified-hostname>:<worker-port>`.
+The local software/QA launchers then send an attempt locator and bearer token, not
+the task, over their private stdin; the worker fetches its immutable SQLite task/QA
+snapshot over HTTPS. A lost worker before its terminal result leaves the reservation
+quarantined and its token fenced until manual recovery; neither retry nor workspace
+reclamation is automatic. This mode **still spawns local processes on the coordinator**,
+not stopped EC2 workers. In every mode, verify the URL certificate and hostname with
+`NODE_EXTRA_CA_CERTS`; never set `NODE_TLS_REJECT_UNAUTHORIZED=0`.
+
+```sh
+pnpm exec playwright test tests/api/worker-https.spec.ts --project=api --workers=1 --retries=0
+pnpm exec playwright test tests/api/work-order-process.spec.ts --project=api --workers=1 --retries=0
+FACTORY_CONTAINER_SMOKE=1 pnpm exec playwright test tests/api/worker-docker-boundary.spec.ts --project=api --workers=1 --retries=0
+```
+
+The required coordinator-image CI check runs these focused E2Es before publishing
+an image. They use synthetic SQLite tasks and temporary certificates, attach
+nonsecret receipts, and clean up their data and Docker resources; they do not create
+AWS resources. The Docker test requires a Docker daemon and a host RFC1918 IPv4
+interface. The infrastructure repository's unapplied `AWS/factory-worker-private-https.md`
+plan still needs reviewed DNS, SG, certificate/key provisioning and rotation, plus
+a durable remote-worker lease and credential bootstrap before EC2 can receive jobs.
 
 ## Coordinator container proof
 
@@ -251,3 +385,27 @@ then removes both containers and its test database. A Playwright receipt records
 image, task, SSM command, and cleanup result. On failure the recovery attachment
 identifies the isolated proof resources for inspection. It does not stop or modify
 the running coordinator, start real Notion work, or deploy workers.
+
+## One-time disposable coordinator rollout proof
+
+On 2026-09-28, this one-time proof passed on disposable instance
+`i-0123456789abcdef0` with encrypted data volume `vol-0123456789abcdef0`.
+The opt-in Playwright receipt recorded a failed missing-digest preflight, successful
+drain-aware switch from
+`sha256:449485add6ff85511ad9364b7b5f50d3ea043d310545f94c9f619d39cac64a63`
+to `sha256:0000000000000000000000000000000000000000000000000000000000000000`,
+queued-task persistence across restart and return to the initial digest, and
+synthetic-task cleanup. SSM command `00000000-0000-4000-8000-000000000000`
+separately verified a **different boot ID**, the selected candidate digest,
+the intended EBS mount, and a responding API after reboot. The instance was
+terminated and both its root and proof data volumes were confirmed absent.
+The retained coordinator and its volume were unchanged.
+
+The temporary rollout tool and test were used for this **one-time** proof and are
+not shipped as repeatable cloud-mutating commands or a CI job. A lost SSM
+`send-command` response could otherwise leave a command running without a known
+ID; inspect SSM history before considering any retry. The proof host's release
+pointer survived reboot but was destroyed with that host. The retained host
+still boots the Terraform-pinned image; no live update, backup, or automatic
+deployment was added. Design live rollout and database-compatible recovery as a
+separate reviewed slice before real tasks or remote workers use this host.
