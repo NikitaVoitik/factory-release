@@ -287,8 +287,15 @@ export class TaskStore {
 
         const existing = existingRow ? this.requireTask(taskId) : null;
 
+        const awaitingQaTrigger =
+          (status === "Prepped" || status === "In QA") &&
+          existing?.state === "prepped" &&
+          existing.queueEntry === null &&
+          existing.activeAttempt === null;
+
         const active =
           existing !== null &&
+          !awaitingQaTrigger &&
           (existing.queueEntry !== null ||
             existing.activeAttempt !== null ||
             !["qa_passed", "qa_failed", "blocked"].includes(existing.state));
@@ -694,9 +701,30 @@ export class TaskStore {
           .run();
 
         if (result.outcome !== "blocked") {
+          const trigger = this.database
+            .select({ status: queueEntries.notionTriggerStatus })
+            .from(attempts)
+            .innerJoin(queueEntries, eq(attempts.queueEntryId, queueEntries.id))
+            .where(
+              and(
+                eq(attempts.id, attemptId),
+                eq(attempts.taskId, taskId),
+                eq(attempts.workType, "qa"),
+              ),
+            )
+            .get();
+
+          if (!trigger) {
+            throw new Error(`QA attempt ${attemptId} has no queue entry`);
+          }
+
           this.enqueueNotionStatus(
             transition.task,
-            result.outcome === "passed" ? "QA Passed" : "QA Failed",
+            result.outcome === "failed"
+              ? "QA Failed"
+              : trigger.status === "In QA"
+                ? "QA Passed"
+                : "In review",
           );
         }
 

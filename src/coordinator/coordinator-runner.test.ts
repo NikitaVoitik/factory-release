@@ -34,6 +34,15 @@ describe("CoordinatorRunner", () => {
       () => "2026-04-20T10:00:00.000Z",
     );
 
+    const input = {
+      source: "notion" as const,
+      sourceId: "notion-page-1",
+      title: "Repair board loading",
+      description: "Make the board load, then verify the fix.",
+      complexity: "S" as const,
+      taskTypes: ["Bug" as const],
+    };
+
     const software = new RecordingLauncher();
     const qa = new RecordingLauncher();
     const notion = new RecordingNotionStatusSink();
@@ -51,17 +60,35 @@ describe("CoordinatorRunner", () => {
       ]),
     );
 
-    const runner = new CoordinatorRunner(store, dispatcher, notion, (error) => errors.push(error));
+    const runner = new CoordinatorRunner(
+      store,
+      dispatcher,
+      notion,
+      (error) => errors.push(error),
+      1_000,
+      {
+        pollTriggers: async () =>
+          notion.updates.flatMap((update, index) =>
+            update.status === "Prepped"
+              ? [
+                  {
+                    pageId: update.pageId,
+                    status: "Prepped" as const,
+                    editedAt: new Date(
+                      Date.parse("2026-04-20T10:00:00.000Z") + index,
+                    ).toISOString(),
+                    pageUrl: "https://notion.so/notion-page-1",
+                  },
+                ]
+              : [],
+          ),
+        fetchTask: async () => input,
+      },
+    );
 
     try {
-      store.createTask("task-1", {
-        source: "notion",
-        sourceId: "notion-page-1",
-        title: "Repair board loading",
-        description: "Make the board load, then verify the fix.",
-        complexity: "S",
-        taskTypes: ["Bug"],
-      });
+      store.initializeNotionPolling("2026-04-20T09:00:00.000Z");
+      store.createTask("task-1", input);
 
       await runner.runOnce();
       expect(software.requests.map((request) => request.attemptId)).toEqual(["software-attempt-1"]);
@@ -79,7 +106,12 @@ describe("CoordinatorRunner", () => {
         }).accepted,
       ).toBe(true);
       await runner.runOnce();
+      expect(qa.requests).toEqual([]);
+      expect(notion.updates).toEqual([{ pageId: "notion-page-1", status: "Prepped" }]);
+      await runner.pollNotion();
+      await runner.runOnce();
       expect(qa.requests.map((request) => request.attemptId)).toEqual(["qa-attempt-1"]);
+      expect(qa.requests[0]?.claim.notionTriggerStatus).toBe("Prepped");
 
       expect(store.finishQaAttempt("task-1", "qa-attempt-1", qaReport("failed")).accepted).toBe(
         true,
@@ -103,6 +135,9 @@ describe("CoordinatorRunner", () => {
         }).accepted,
       ).toBe(true);
       await runner.runOnce();
+      expect(qa.requests.map((request) => request.attemptId)).toEqual(["qa-attempt-1"]);
+      await runner.pollNotion();
+      await runner.runOnce();
       expect(qa.requests.map((request) => request.attemptId)).toEqual([
         "qa-attempt-1",
         "qa-attempt-2",
@@ -117,7 +152,7 @@ describe("CoordinatorRunner", () => {
         { pageId: "notion-page-1", status: "Prepped" },
         { pageId: "notion-page-1", status: "QA Failed" },
         { pageId: "notion-page-1", status: "Prepped" },
-        { pageId: "notion-page-1", status: "QA Passed" },
+        { pageId: "notion-page-1", status: "In review" },
       ]);
       expect(store.getPendingNotionStatusUpdates()).toEqual([]);
       expect(store.getTask("task-1")).toMatchObject({
@@ -138,14 +173,7 @@ describe("CoordinatorRunner", () => {
 
     const store = new TaskStore(
       database,
-      createIdSequence([
-        "software-queue-1",
-        "claim-1",
-        "qa-queue-1",
-        "claim-2",
-        "software-queue-2",
-        "claim-3",
-      ]),
+      createIdSequence(["software-queue-1", "claim-1", "qa-queue-1"]),
       () => "2026-04-20T10:00:00.000Z",
     );
 
@@ -155,7 +183,7 @@ describe("CoordinatorRunner", () => {
       store,
       software,
       new RecordingLauncher(),
-      createIdSequence(["software-attempt-1", "qa-attempt-1", "software-attempt-2"]),
+      createIdSequence(["software-attempt-1"]),
     );
 
     const errors: unknown[] = [];
@@ -194,9 +222,6 @@ describe("CoordinatorRunner", () => {
       });
 
       await runner.runOnce();
-      store.finishQaAttempt("task-1", "qa-attempt-1", qaReport("failed"));
-
-      await runner.runOnce();
       expect(store.getPendingNotionStatusUpdates()).toHaveLength(1);
       expect(errors).toHaveLength(1);
 
@@ -208,7 +233,7 @@ describe("CoordinatorRunner", () => {
     }
   });
 
-  it("dispatches work and delivers the outbox while a non-overlapping poll is unresolved", async () => {
+  it("delivers the outbox without dispatching QA while a Notion poll is unresolved", async () => {
     const directory = mkdtempSync(join(tmpdir(), "product-factory-independent-poll-"));
     const database = openFactoryDatabase(join(directory, "factory.sqlite"));
 
@@ -288,7 +313,7 @@ describe("CoordinatorRunner", () => {
 
       expect(pollCalls).toBe(1);
       expect(pollStart).toBe("2026-05-01T10:59:00.000Z");
-      expect(qa.requests).toHaveLength(1);
+      expect(qa.requests).toHaveLength(0);
       expect(notion.updates).toEqual([{ pageId: "page", status: "Prepped" }]);
 
       resolvePoll?.([]);

@@ -46,6 +46,6 @@ export function finishSoftware(task: Task, attemptId: string, prepped: boolean):
       version: task.version + 1,
       activeAttempt: null,
     },
-    nextAction: { type: "enqueue", workType: "qa" },
+    nextAction: { type: "none" },
   };
 }

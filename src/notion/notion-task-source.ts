@@ -148,7 +148,7 @@ interface NotionTriggerQuery {
   start_cursor?: string;
 }
 
-export type NotionTaskStatus = "Prepped" | "QA Passed" | "QA Failed";
+export type NotionTaskStatus = "Prepped" | "In review" | "QA Passed" | "QA Failed";
 
 export interface NotionTaskStatusSink {
   updateStatus(pageId: string, status: NotionTaskStatus): Promise<void>;

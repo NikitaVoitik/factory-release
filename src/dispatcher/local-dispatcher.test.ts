@@ -128,7 +128,8 @@ describe("LocalDispatcher", () => {
     await withFixture(
       ["software-queue-1", "software-claim-1", "qa-queue-1", "qa-claim-1"],
       async ({ qaLauncher, softwareLauncher, store }) => {
-        store.createTask("task-1", taskInput("M"));
+        const input = { ...taskInput("M"), source: "notion" as const, sourceId: "page-1" };
+        store.createTask("task-1", input);
         const softwareClaim = expectClaim(store.claimNext());
         expectStarted(
           store.startClaim(
@@ -145,6 +146,7 @@ describe("LocalDispatcher", () => {
             attemptId: "software-attempt-1",
           }),
         );
+        expect(store.acceptNotionTrigger(input, "Prepped", NOW).outcome).toBe("accepted");
 
         const dispatcher = new LocalDispatcher(
           store,
@@ -186,7 +188,8 @@ describe("LocalDispatcher", () => {
         "repair-claim-1",
       ],
       async ({ qaLauncher, softwareLauncher, store }) => {
-        store.createTask("task-1", taskInput("S"));
+        const input = { ...taskInput("S"), source: "notion" as const, sourceId: "page-1" };
+        store.createTask("task-1", input);
         const softwareClaim = expectClaim(store.claimNext());
 
         expectStarted(
@@ -204,6 +207,7 @@ describe("LocalDispatcher", () => {
             attemptId: "software-attempt-1",
           }),
         );
+        expect(store.acceptNotionTrigger(input, "Prepped", NOW).outcome).toBe("accepted");
 
         const qaClaim = expectClaim(store.claimNext());
 

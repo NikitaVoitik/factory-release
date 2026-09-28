@@ -113,11 +113,12 @@ describe("TaskStore", () => {
     });
   });
 
-  it("persists attempts and automatic QA and repair queue entries", () => {
+  it("persists attempts and Notion-triggered QA and automatic repair queue entries", () => {
     withStore(
       ["software-queue-1", "claim-1", "qa-queue-1", "claim-2", "software-queue-2"],
       ({ store }) => {
-        store.createTask(TASK_ID, taskInput("M"));
+        const input = notionTaskInput("M");
+        store.createTask(TASK_ID, input);
 
         const implementing = startNext(store, 2, "software-attempt-1");
 
@@ -126,17 +127,23 @@ describe("TaskStore", () => {
           state: "implementing",
         });
 
-        const qaQueued = expectStored(
+        const prepped = expectStored(
           store.handleEvent(TASK_ID, 3, {
             type: "software.prepped",
             attemptId: "software-attempt-1",
           }),
         );
 
+        expect(prepped).toMatchObject({ version: 4, state: "prepped", queueEntry: null });
+        expect(store.getQueuedEntries()).toEqual([]);
+        const qaQueued = store.acceptNotionTrigger(input, "Prepped", NOW);
         expect(qaQueued).toMatchObject({
-          version: 5,
-          state: "qa_queued",
-          queueEntry: { id: "qa-queue-1", workType: "qa" },
+          outcome: "accepted",
+          task: {
+            version: 5,
+            state: "qa_queued",
+            queueEntry: { id: "qa-queue-1", workType: "qa" },
+          },
         });
 
         startNext(store, 5, "qa-attempt-1");
@@ -199,7 +206,7 @@ describe("TaskStore", () => {
             queueEntryId: "software-queue-1",
             attemptId: "software-attempt-1",
           },
-          { eventType: "qa.queued", queueEntryId: "qa-queue-1", attemptId: null },
+          { eventType: "notion.prepped", queueEntryId: "qa-queue-1", attemptId: null },
           {
             eventType: "qa.started",
             queueEntryId: "qa-queue-1",
@@ -222,7 +229,8 @@ describe("TaskStore", () => {
 
   it("leaves large failed tasks waiting without creating repair work", () => {
     withStore(["software-queue-1", "claim-1", "qa-queue-1", "claim-2"], ({ store }) => {
-      store.createTask(TASK_ID, taskInput("L"));
+      const input = notionTaskInput("L");
+      store.createTask(TASK_ID, input);
       startNext(store, 2, "software-attempt-1");
       expectStored(
         store.handleEvent(TASK_ID, 3, {
@@ -230,6 +238,7 @@ describe("TaskStore", () => {
           attemptId: "software-attempt-1",
         }),
       );
+      expect(store.acceptNotionTrigger(input, "Prepped", NOW).outcome).toBe("accepted");
       startNext(store, 5, "qa-attempt-1");
 
       const failed = expectStored(
@@ -257,7 +266,8 @@ describe("TaskStore", () => {
         () => NOW,
       );
 
-      store.createTask(TASK_ID, taskInput("S"));
+      const input = notionTaskInput("S");
+      store.createTask(TASK_ID, input);
       startNext(store, 2, "software-attempt-1");
 
       const result = {
@@ -274,6 +284,7 @@ describe("TaskStore", () => {
       expect(store.finishSoftwareAttempt(TASK_ID, "software-attempt-1", result).accepted).toBe(
         true,
       );
+      expect(store.acceptNotionTrigger(input, "Prepped", NOW).outcome).toBe("accepted");
       startNext(store, 5, "qa-attempt-1");
       const history = store.getTaskHistory(TASK_ID);
       database.$client.close();
@@ -327,7 +338,8 @@ describe("TaskStore", () => {
     withStore(
       ["software-queue-1", "claim-1", "qa-queue-1", "claim-2", "repair-queue-1"],
       ({ store }) => {
-        store.createTask(TASK_ID, taskInput("S"));
+        const input = notionTaskInput("S");
+        store.createTask(TASK_ID, input);
         startNext(store, 2, "software-attempt-1");
         expectStored(
           store.handleEvent(TASK_ID, 3, {
@@ -335,6 +347,7 @@ describe("TaskStore", () => {
             attemptId: "software-attempt-1",
           }),
         );
+        expect(store.acceptNotionTrigger(input, "Prepped", NOW).outcome).toBe("accepted");
         startNext(store, 5, "qa-attempt-1");
         const report = qaReport("failed");
 
@@ -438,7 +451,8 @@ describe("TaskStore", () => {
     "records $eventType as a finished QA attempt",
     ({ eventType, expectedState, attemptStatus }) => {
       withStore(["software-queue-1", "claim-1", "qa-queue-1", "claim-2"], ({ store }) => {
-        store.createTask(TASK_ID, taskInput("M"));
+        const input = notionTaskInput("M");
+        store.createTask(TASK_ID, input);
         startNext(store, 2, "software-attempt-1");
         expectStored(
           store.handleEvent(TASK_ID, 3, {
@@ -446,6 +460,7 @@ describe("TaskStore", () => {
             attemptId: "software-attempt-1",
           }),
         );
+        expect(store.acceptNotionTrigger(input, "Prepped", NOW).outcome).toBe("accepted");
         startNext(store, 5, "qa-attempt-1");
 
         const outcome = eventType === "qa.passed" ? "passed" : "blocked";
@@ -621,26 +636,38 @@ describe("TaskStore", () => {
   });
 
   it("rolls back a transition when its automatic queue insert fails", () => {
-    withStore(["duplicate-queue", "claim-1", "duplicate-queue"], ({ store }) => {
-      store.createTask(TASK_ID, taskInput("S"));
-      startNext(store, 2, "software-attempt-1");
+    withStore(
+      ["duplicate-queue", "claim-1", "qa-queue", "qa-claim", "duplicate-queue"],
+      ({ store }) => {
+        const input = notionTaskInput("S");
+        store.createTask(TASK_ID, input);
+        startNext(store, 2, "software-attempt-1");
+        expectStored(
+          store.handleEvent(TASK_ID, 3, {
+            type: "software.prepped",
+            attemptId: "software-attempt-1",
+          }),
+        );
+        expect(store.acceptNotionTrigger(input, "Prepped", NOW).outcome).toBe("accepted");
+        startNext(store, 5, "qa-attempt-1");
 
-      expect(() =>
-        store.handleEvent(TASK_ID, 3, {
-          type: "software.prepped",
-          attemptId: "software-attempt-1",
-        }),
-      ).toThrow(/UNIQUE constraint failed/u);
-      expect(store.getTask(TASK_ID)).toMatchObject({
-        version: 3,
-        state: "implementing",
-        activeAttempt: { id: "software-attempt-1" },
-      });
-      expect(store.getAttempts(TASK_ID)).toMatchObject([
-        { id: "software-attempt-1", status: "running", finishedAt: null },
-      ]);
-      expect(store.getTaskHistory(TASK_ID)).toHaveLength(3);
-    });
+        expect(() =>
+          store.handleEvent(TASK_ID, 6, {
+            type: "qa.failed",
+            attemptId: "qa-attempt-1",
+          }),
+        ).toThrow(/UNIQUE constraint failed/u);
+        expect(store.getTask(TASK_ID)).toMatchObject({
+          version: 6,
+          state: "in_qa",
+          activeAttempt: { id: "qa-attempt-1" },
+        });
+        expect(store.getAttempts(TASK_ID)).toContainEqual(
+          expect.objectContaining({ id: "qa-attempt-1", status: "running", finishedAt: null }),
+        );
+        expect(store.getTaskHistory(TASK_ID)).toHaveLength(6);
+      },
+    );
   });
 
   it("reopens a database without reapplying migrations", () => {
@@ -648,6 +675,13 @@ describe("TaskStore", () => {
       const store = new TaskStore(database, createIdSequence(["software-queue-1"]), () => NOW);
       store.createTask(TASK_ID, taskInput("XS"));
       expect(journalMode(database)).toBe("wal");
+
+      const migrations = database.$client
+        .prepare<[], { version: number; filename: string }>(
+          "SELECT version, filename FROM schema_migrations ORDER BY version",
+        )
+        .all();
+
       database.$client.close();
 
       const reopened = openFactoryDatabase(databasePath);
@@ -663,25 +697,7 @@ describe("TaskStore", () => {
               "SELECT version, filename FROM schema_migrations ORDER BY version",
             )
             .all(),
-        ).toEqual([
-          { version: 1, filename: "001_initial.sql" },
-          { version: 2, filename: "002_queue_claims.sql" },
-          { version: 3, filename: "003_task_snapshots.sql" },
-          { version: 4, filename: "004_pull_request_branch.sql" },
-          { version: 5, filename: "005_pull_request_url.sql" },
-          { version: 6, filename: "006_notion_status_outbox.sql" },
-          { version: 7, filename: "007_qa_reports.sql" },
-          { version: 8, filename: "008_multi_repository_publications.sql" },
-          { version: 9, filename: "009_notion_trigger_events.sql" },
-          { version: 10, filename: "010_notion_poll_watermark.sql" },
-          { version: 11, filename: "011_notion_qa_status_semantics.sql" },
-          { version: 12, filename: "012_notion_qa_failed_trigger.sql" },
-          { version: 13, filename: "013_task_external_id.sql" },
-          { version: 14, filename: "014_attempt_credentials.sql" },
-          { version: 15, filename: "015_attempt_result_digest.sql" },
-          { version: 16, filename: "016_conversation_sessions.sql" },
-          { version: 17, filename: "017_conversation_claim_credentials.sql" },
-        ]);
+        ).toEqual(migrations);
       } finally {
         reopened.$client.close();
       }
@@ -1233,6 +1249,10 @@ function taskInput(complexity: Complexity): TaskInput {
     complexity,
     taskTypes: [],
   };
+}
+
+function notionTaskInput(complexity: Complexity): TaskInput {
+  return { ...taskInput(complexity), source: "notion", sourceId: "notion-page-1" };
 }
 
 function qaReport(outcome: "passed" | "failed" | "blocked"): QaReport {

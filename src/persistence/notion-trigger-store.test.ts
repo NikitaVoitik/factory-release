@@ -21,6 +21,93 @@ afterEach(() => {
 });
 
 describe("Notion workflow triggers", () => {
+  it("waits for the delivered Prepped observation before queuing software-produced QA", () => {
+    const store = createStore(["software-queue", "software-claim", "qa-queue"]);
+    store.createTask("task-1", notionInput("Check the published PR"));
+    const claim = store.claimNext();
+
+    if (!claim) {
+      throw new Error("Expected software claim");
+    }
+
+    expect(
+      store.startClaim(
+        claim.id,
+        claim.claimId,
+        "software-attempt",
+        claim.taskVersion,
+        "0".repeat(64),
+      ).accepted,
+    ).toBe(true);
+    expect(
+      store.finishSoftwareAttempt("task-1", "software-attempt", {
+        outcome: "prepped",
+        publications: [
+          {
+            repository: "client",
+            branch: "factory/task-1",
+            url: "https://github.com/example-org/client/pull/42",
+          },
+        ],
+      }).accepted,
+    ).toBe(true);
+    expect(store.getTask("task-1")?.state).toBe("prepped");
+    expect(store.getQueuedEntries()).toEqual([]);
+    expect(store.getPendingNotionStatusUpdates()).toMatchObject([{ status: "Prepped" }]);
+
+    const snapshot = {
+      ...notionInput("Check the published PR"),
+      pullRequests: [
+        {
+          repository: "client" as const,
+          branch: "factory/task-1",
+          url: "https://github.com/example-org/client/pull/42",
+        },
+      ],
+    };
+
+    expect(
+      store.acceptNotionTrigger(snapshot, "Prepped", "2026-05-01T10:00:00.000Z"),
+    ).toMatchObject({
+      outcome: "accepted",
+      task: { state: "qa_queued" },
+    });
+    expect(store.getQueuedEntries()).toMatchObject([
+      { id: "qa-queue", workType: "qa", notionTriggerStatus: "Prepped" },
+    ]);
+    expect(store.acceptNotionTrigger(snapshot, "Prepped", "2026-05-01T10:00:00.000Z")).toEqual({
+      outcome: "duplicate",
+    });
+    expect(store.getQueuedEntries()).toHaveLength(1);
+  });
+
+  it.each([
+    { trigger: "Prepped", passedStatus: "In review" },
+    { trigger: "In QA", passedStatus: "QA Passed" },
+  ] as const)("routes a $trigger QA pass to $passedStatus", ({ trigger, passedStatus }) => {
+    const store = createStore(["task-1", "qa-queue", "qa-claim"]);
+    expect(
+      store.acceptNotionTrigger(
+        notionInput("Test the selected target"),
+        trigger,
+        "2026-05-01T10:00:00.000Z",
+      ).outcome,
+    ).toBe("accepted");
+    const claim = store.claimNext();
+
+    if (!claim) {
+      throw new Error("Expected QA claim");
+    }
+
+    expect(claim.notionTriggerStatus).toBe(trigger);
+    expect(
+      store.startClaim(claim.id, claim.claimId, "qa-attempt", claim.taskVersion, "0".repeat(64))
+        .accepted,
+    ).toBe(true);
+    expect(store.finishQaAttempt("task-1", "qa-attempt", passedReport()).accepted).toBe(true);
+    expect(store.getPendingNotionStatusUpdates()).toMatchObject([{ status: passedStatus }]);
+  });
+
   it("creates a new task directly in the QA queue and deduplicates its event", () => {
     const store = createStore(["task-1", "qa-queue-1"]);
     const input = notionInput("Initial snapshot");

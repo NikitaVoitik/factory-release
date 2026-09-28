@@ -160,7 +160,7 @@ export const notionStatusUpdates = sqliteTable(
       .notNull()
       .references(() => tasks.id),
     pageId: text("page_id").notNull(),
-    status: text({ enum: ["Prepped", "QA Passed", "QA Failed"] }).notNull(),
+    status: text({ enum: ["Prepped", "In review", "QA Passed", "QA Failed"] }).notNull(),
     createdAt: text("created_at").notNull(),
     deliveredAt: text("delivered_at"),
   },

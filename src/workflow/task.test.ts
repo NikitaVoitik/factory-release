@@ -85,7 +85,7 @@ describe("task progress", () => {
     });
     expect(prepped).toMatchObject({
       task: { state: "prepped", version: 4, activeAttempt: null },
-      nextAction: { type: "enqueue", workType: "qa" },
+      nextAction: { type: "none" },
     });
     expect(qaQueued.task).toMatchObject({
       state: "qa_queued",

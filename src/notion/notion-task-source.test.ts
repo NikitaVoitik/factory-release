@@ -136,28 +136,31 @@ describe("NotionApiTaskSource", () => {
     ]);
   });
 
-  it("updates the task status without exposing the access token in the body", async () => {
-    let request: Request | undefined;
+  it.each(["QA Failed", "In review"] as const)(
+    "updates the task status to %s without exposing the access token in the body",
+    async (status) => {
+      let request: Request | undefined;
 
-    const source = new NotionApiTaskSource("secret-token", async (input, init) => {
-      request = new Request(input, init);
+      const source = new NotionApiTaskSource("secret-token", async (input, init) => {
+        request = new Request(input, init);
 
-      return jsonResponse({});
-    });
+        return jsonResponse({});
+      });
 
-    await source.updateStatus(PAGE_ID, "QA Failed");
+      await source.updateStatus(PAGE_ID, status);
 
-    expect(request?.url).toBe(`https://api.notion.com/v1/pages/${PAGE_ID}`);
-    expect(request?.method).toBe("PATCH");
-    expect(request?.headers.get("authorization")).toBe("Bearer secret-token");
-    await expect(request?.json()).resolves.toEqual({
-      properties: {
-        Status: {
-          status: { name: "QA Failed" },
+      expect(request?.url).toBe(`https://api.notion.com/v1/pages/${PAGE_ID}`);
+      expect(request?.method).toBe("PATCH");
+      expect(request?.headers.get("authorization")).toBe("Bearer secret-token");
+      await expect(request?.json()).resolves.toEqual({
+        properties: {
+          Status: {
+            status: { name: status },
+          },
         },
-      },
-    });
-  });
+      });
+    },
+  );
 
   it("suppresses requests until Notion Retry-After expires without retrying", async () => {
     let now = Date.parse("2026-05-01T10:00:00.000Z");

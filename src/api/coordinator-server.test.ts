@@ -609,8 +609,8 @@ describe("coordinator task API", () => {
                 url: "https://github.com/example-org/client/pull/42",
               },
             ],
-            state: "qa_queued",
-            queueEntry: { id: "qa-queue-1", workType: "qa" },
+            state: "prepped",
+            queueEntry: null,
             activeAttempt: null,
           },
         });
@@ -677,14 +677,16 @@ describe("coordinator task API", () => {
       ["software-queue-1", "claim-1", "qa-queue-1", "claim-2"],
       ["task-1"],
       async ({ apiUrl, store }) => {
-        await fetch(
-          `${apiUrl}/tasks`,
-          jsonRequest({
-            title: "QA callback replay",
-            description: "Check the result contract.",
-            complexity: "L",
-          }),
-        );
+        const input = {
+          source: "notion" as const,
+          sourceId: "page-1",
+          title: "QA callback replay",
+          description: "Check the result contract.",
+          complexity: "L" as const,
+          taskTypes: [],
+        };
+
+        store.createTask("task-1", input);
         await fetch(`${apiUrl}/dispatch`, { method: "POST" });
         await fetch(
           `${apiUrl}/tasks/task-1/software-attempts/software-attempt-1/prepped`,
@@ -697,6 +699,9 @@ describe("coordinator task API", () => {
               },
             ],
           }),
+        );
+        expect(store.acceptNotionTrigger(input, "Prepped", "2026-04-20T10:00:01Z").outcome).toBe(
+          "accepted",
         );
         await fetch(`${apiUrl}/dispatch`, { method: "POST" });
 

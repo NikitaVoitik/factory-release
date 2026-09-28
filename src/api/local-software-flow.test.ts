@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +19,7 @@ import {
   LocalSoftwareProcessLauncher,
   type WorkerExit,
 } from "../dispatcher/local-software-process-launcher.ts";
+import type { NotionTaskStatus } from "../notion/notion-task-source.ts";
 import { openFactoryDatabase } from "../persistence/database.ts";
 import { TaskStore } from "../persistence/task-store.ts";
 import { createCoordinatorServer } from "./coordinator-server.ts";
@@ -44,16 +46,57 @@ describe("local software and QA flow", () => {
     );
 
     const runnerErrors: Error[] = [];
+    const notionPrepped = deferred<void>();
+    const notionPageId = "12345678-1234-1234-1234-123456789abc";
+    const notionUpdates: NotionTaskStatus[] = [];
 
-    const runner = new CoordinatorRunner(store, dispatcher, undefined, (error) =>
-      runnerErrors.push(error),
+    const notion = {
+      fetchTask: async () => ({
+        source: "notion" as const,
+        sourceId: notionPageId,
+        title: "Implement through a child process",
+        description: "Prove the local process boundary.",
+        complexity: "S" as const,
+        taskTypes: [],
+      }),
+      pollTriggers: async () =>
+        notionUpdates.flatMap((status, index) =>
+          status === "Prepped"
+            ? [
+                {
+                  pageId: notionPageId,
+                  status: "Prepped" as const,
+                  editedAt: new Date(Date.parse("2026-04-20T10:00:00.000Z") + index).toISOString(),
+                  pageUrl: `https://notion.so/${notionPageId}`,
+                },
+              ]
+            : [],
+        ),
+      updateStatus: async (_pageId: string, status: NotionTaskStatus) => {
+        notionUpdates.push(status);
+
+        if (status === "Prepped") {
+          notionPrepped.resolve();
+        }
+      },
+    };
+
+    const runner = new CoordinatorRunner(
+      store,
+      dispatcher,
+      notion,
+      (error) => runnerErrors.push(error),
+      1_000,
+      notion,
     );
+
+    store.initializeNotionPolling("2026-04-20T09:00:00.000Z");
 
     const server = createCoordinatorServer(
       store,
       createIdSequence(["task-1"]),
       dispatcher,
-      undefined,
+      notion,
       () => runner.wake(),
     );
 
@@ -142,18 +185,20 @@ describe("local software and QA flow", () => {
     );
 
     try {
-      const created = await fetch(`${apiUrl}/tasks`, {
+      const created = await fetch(`${apiUrl}/tasks/notion`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          title: "Implement through a child process",
-          description: "Prove the local process boundary.",
-          complexity: "S",
+          url: `https://notion.so/${notionPageId.replaceAll("-", "")}`,
         }),
       });
 
       expect(created.status).toBe(201);
       await expect(softwareWorkerExit.promise).resolves.toEqual({ code: 0, signal: null });
+      await notionPrepped.promise;
+      expect(store.getTask("task-1")?.state).toBe("prepped");
+      expect(store.getQueuedEntries()).toEqual([]);
+      await runner.pollNotion();
       await expect(qaWorkerExit.promise).resolves.toEqual({ code: 0, signal: null });
 
       const completed = await fetch(`${apiUrl}/tasks/task-1`);
@@ -198,7 +243,21 @@ describe("local software and QA flow", () => {
       });
       expect(cliOutput).toHaveLength(1);
       expect(cliOutput[0]).toContain('"summary":"The process boundary worked."');
+      expect(notionUpdates).toEqual(["Prepped", "In review"]);
       expect(runnerErrors).toEqual([]);
+
+      const receiptDirectory = join(process.cwd(), "test-results", "notion-qa-handoff");
+      mkdirSync(receiptDirectory, { recursive: true, mode: 0o700 });
+      writeFileSync(
+        join(receiptDirectory, `${randomUUID()}.json`),
+        JSON.stringify({
+          softwareAttempt: "software-attempt-1",
+          qaAttempt: "qa-attempt-1",
+          statuses: notionUpdates,
+          outcome: "qa_passed",
+        }),
+        { mode: 0o600 },
+      );
     } finally {
       await new Promise<void>((resolve, reject) => {
         server.close((error) => {
