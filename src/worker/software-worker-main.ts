@@ -8,7 +8,10 @@ import { CodexStructuredSoftwareAdapter } from "./adapters/structured-software.t
 import { codexPluginOverrides } from "./codex-plugin.ts";
 import { GitHubSoftwarePublisher } from "./software-publisher.ts";
 import * as v from "valibot";
-import { createProductSoftwareWorkspace } from "./product-software-workspace.ts";
+import {
+  createProductSoftwareWorkspace,
+  withPrivateSoftwareWorkspace,
+} from "./product-software-workspace.ts";
 
 const agentExecutable = process.env.FACTORY_SOFTWARE_AGENT_EXECUTABLE;
 
@@ -32,39 +35,42 @@ if (softwareConfig) {
   requireAgentInvocation(softwareConfig, "structured-software");
 }
 
-const agent =
-  workspaceRoot && softwareConfig
-    ? new CodexStructuredSoftwareAdapter(
-        createProductSoftwareWorkspace(workspaceRoot),
-        new GitHubSoftwarePublisher(undefined, async (publication) => {
-          if (!input.resultUrls.publication) {
-            throw new Error("Software publication result URL is required");
-          }
+if (workspaceRoot && softwareConfig) {
+  await withPrivateSoftwareWorkspace(workspaceRoot, async (path) => {
+    const agent = new CodexStructuredSoftwareAdapter(
+      createProductSoftwareWorkspace(path),
+      new GitHubSoftwarePublisher(undefined, async (publication) => {
+        if (!input.resultUrls.publication) {
+          throw new Error("Software publication result URL is required");
+        }
 
-          const response = await fetch(input.resultUrls.publication, {
-            method: "POST",
-            headers: {
-              authorization: `Bearer ${input.authorization.bearerToken}`,
-              "content-type": "application/json",
-            },
-            body: JSON.stringify(publication),
-          });
+        const response = await fetch(input.resultUrls.publication, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${input.authorization.bearerToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(publication),
+        });
 
-          if (!response.ok) {
-            throw new Error(`Coordinator rejected publication with status ${response.status}`);
-          }
-        }),
-        softwareConfig.instructions,
-        softwareConfig.codex.executable,
-        softwareConfig.codex.model ?? undefined,
-        softwareConfig.codex.reasoningEffort ?? undefined,
-        softwareConfig.codex.mcps,
-        undefined,
-        codexPluginOverrides(softwareConfig.codex.plugins),
-      )
-    : new CommandSoftwareAgent(agentExecutable ?? "", agentArgs);
+        if (!response.ok) {
+          throw new Error(`Coordinator rejected publication with status ${response.status}`);
+        }
+      }),
+      softwareConfig.instructions,
+      softwareConfig.codex.executable,
+      softwareConfig.codex.model ?? undefined,
+      softwareConfig.codex.reasoningEffort ?? undefined,
+      softwareConfig.codex.mcps,
+      undefined,
+      codexPluginOverrides(softwareConfig.codex.plugins),
+    );
 
-await runSoftwareWorker(input, {
-  agent,
-  fetch,
-});
+    await runSoftwareWorker(input, { agent, fetch });
+  });
+} else {
+  await runSoftwareWorker(input, {
+    agent: new CommandSoftwareAgent(agentExecutable ?? "", agentArgs),
+    fetch,
+  });
+}

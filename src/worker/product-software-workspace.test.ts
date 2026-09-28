@@ -1,8 +1,12 @@
+import { mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { SoftwareAgentInput } from "../dispatcher/local-software-process-launcher.ts";
 import { SOFTWARE_REPOSITORIES } from "../tasks/repositories.ts";
 import {
   ProductSoftwareWorkspace,
+  withPrivateSoftwareWorkspace,
   type SoftwareRepositoryBaseline,
 } from "./product-software-workspace.ts";
 import type { OutputCommandRunner } from "./command-runner.ts";
@@ -104,6 +108,42 @@ describe("ProductSoftwareWorkspace", () => {
     await expect(
       workspace.changed({ path: "/workspace", repositories: baselines }),
     ).resolves.toEqual(["client", "server", "parser", "social-data-package"]);
+  });
+
+  it("gives consecutive jobs private workspaces and removes each one, including failed jobs", async () => {
+    const root = await mkdtemp(join(tmpdir(), "factory-software-jobs-"));
+
+    try {
+      const first = await withPrivateSoftwareWorkspace(root, async (path) => {
+        expect((await stat(path)).mode & 0o777).toBe(0o700);
+        await writeFile(join(path, "job-A-only"), "synthetic marker");
+
+        return path;
+      });
+
+      expect(await readdir(root)).toEqual([]);
+
+      const second = await withPrivateSoftwareWorkspace(root, async (path) => {
+        expect(path).not.toBe(first);
+        expect(await readdir(path)).toEqual([]);
+        await writeFile(join(path, "job-B-only"), "synthetic marker");
+
+        return path;
+      });
+
+      expect(second).not.toBe(first);
+      expect(await readdir(root)).toEqual([]);
+
+      await expect(
+        withPrivateSoftwareWorkspace(root, async (path) => {
+          await writeFile(join(path, "failed-job-only"), "synthetic marker");
+          throw new Error("agent failed");
+        }),
+      ).rejects.toThrow("agent failed");
+      expect(await readdir(root)).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });
 

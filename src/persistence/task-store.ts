@@ -12,4 +12,5 @@ export type {
   StoreRejection,
   TaskUpdateResult,
   TransitionRecord,
+  WorkOrderStatus,
 } from "./workflow-store.ts";

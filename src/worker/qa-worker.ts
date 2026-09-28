@@ -1,11 +1,15 @@
 import { rm } from "node:fs/promises";
+import { resolve as resolvePath } from "node:path";
 import { text } from "node:stream/consumers";
 import * as v from "valibot";
 import {
   QA_WORKER_PROCESS_INPUT_SCHEMA,
+  qaArtifactDirectory,
+  qaRuntimeSelection,
   type QaAgentInput,
   type QaWorkerProcessInput,
 } from "../dispatcher/local-qa-process-launcher.ts";
+import { parseRuntimeSelection } from "../runtime-selection.ts";
 import { SpawnCommandRunner, type OutputCommandRunner } from "./command-runner.ts";
 import {
   createBlockedQaReport,
@@ -15,6 +19,7 @@ import {
 } from "./qa-report.ts";
 import type { FinalizedQaArtifacts } from "./qa-artifacts.ts";
 import { stopQaProcessGroupMembers } from "./qa-process-cleanup.ts";
+import { fetchWorkOrder, WORK_ORDER_BOOTSTRAP_SCHEMA } from "./work-order-input.ts";
 
 export interface QaAgent {
   run(input: QaAgentInput): Promise<QaAgentReport>;
@@ -143,5 +148,41 @@ export function parseQaWorkerInput(serialized: string): QaWorkerProcessInput {
 
 /* v8 ignore next -- process entrypoint adapter; parsing is tested separately */
 export async function readQaWorkerInput(): Promise<QaWorkerProcessInput> {
-  return parseQaWorkerInput(await text(process.stdin));
+  const input: unknown = JSON.parse(await text(process.stdin));
+  const workOrder = v.safeParse(WORK_ORDER_BOOTSTRAP_SCHEMA, input);
+
+  if (workOrder.success) {
+    const bootstrap = workOrder.output;
+    const { request, base } = await fetchWorkOrder(bootstrap);
+
+    if (request.claim.workType !== "qa") {
+      throw new Error("Expected a QA work order");
+    }
+
+    const path = `/tasks/${encodeURIComponent(request.task.id)}/qa-attempts/${encodeURIComponent(request.attemptId)}`;
+
+    return {
+      request,
+      authorization: bootstrap.authorization,
+      runtimeSelection: qaRuntimeSelection(
+        request,
+        parseRuntimeSelection(
+          process.env.FACTORY_QA_CLIENT_TARGET,
+          process.env.FACTORY_QA_BACKEND_TARGET,
+        ),
+      ),
+      artifactDirectory: qaArtifactDirectory(
+        resolvePath(process.env.FACTORY_QA_ARTIFACT_ROOT ?? "artifacts"),
+        request.task.id,
+        request.attemptId,
+      ),
+      resultUrls: {
+        passed: `${base}${path}/passed`,
+        failed: `${base}${path}/failed`,
+        blocked: `${base}${path}/blocked`,
+      },
+    };
+  }
+
+  return v.parse(QA_WORKER_PROCESS_INPUT_SCHEMA, input);
 }

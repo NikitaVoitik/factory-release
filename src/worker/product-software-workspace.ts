@@ -1,4 +1,4 @@
-import { mkdir } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { SoftwareAgentInput } from "../dispatcher/local-software-process-launcher.ts";
 import { SOFTWARE_REPOSITORIES, type SoftwareRepositoryName } from "../tasks/repositories.ts";
@@ -133,6 +133,20 @@ export function createProductSoftwareWorkspace(
   );
 
   return new ProductSoftwareWorkspace(workspaceRoot, repositories, commandRunner);
+}
+
+export async function withPrivateSoftwareWorkspace<Result>(
+  root: string,
+  run: (path: string) => Promise<Result>,
+): Promise<Result> {
+  await mkdir(root, { recursive: true });
+  const path = await mkdtemp(join(root, "attempt-"));
+
+  try {
+    return await run(path);
+  } finally {
+    await rm(path, { recursive: true, force: true });
+  }
 }
 
 function repositoryRecord<Value>(

@@ -676,9 +676,9 @@ describe("TaskStore", () => {
       store.createTask(TASK_ID, taskInput("XS"));
       expect(journalMode(database)).toBe("wal");
 
-      const migrations = database.$client
-        .prepare<[], { version: number; filename: string }>(
-          "SELECT version, filename FROM schema_migrations ORDER BY version",
+      const applied = database.$client
+        .prepare<[], { version: number; filename: string; applied_at: string }>(
+          "SELECT version, filename, applied_at FROM schema_migrations ORDER BY version",
         )
         .all();
 
@@ -693,11 +693,11 @@ describe("TaskStore", () => {
         });
         expect(
           reopened.$client
-            .prepare<[], { version: number; filename: string }>(
-              "SELECT version, filename FROM schema_migrations ORDER BY version",
+            .prepare<[], { version: number; filename: string; applied_at: string }>(
+              "SELECT version, filename, applied_at FROM schema_migrations ORDER BY version",
             )
             .all(),
-        ).toEqual(migrations);
+        ).toEqual(applied);
       } finally {
         reopened.$client.close();
       }

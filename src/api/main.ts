@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { S3Client } from "@aws-sdk/client-s3";
 import { config as loadDotenv } from "dotenv";
@@ -6,12 +7,17 @@ import {
   createConversationCoordinatorServer,
 } from "./conversation-turn-coordinator.ts";
 import { createCoordinatorServer } from "./coordinator-server.ts";
+import { createWorkerHttpsServer } from "./worker-https-server.ts";
 import {
   failActiveAttemptOnWorkerExit,
   LocalDispatcher,
   type WorkerHandle,
   type WorkerLauncher,
 } from "../dispatcher/local-dispatcher.ts";
+import {
+  quarantineWorkOrderOnWorkerExit,
+  WorkOrderDispatcher,
+} from "../dispatcher/work-order-dispatcher.ts";
 import { LocalQaProcessLauncher } from "../dispatcher/local-qa-process-launcher.ts";
 import { LocalSoftwareProcessLauncher } from "../dispatcher/local-software-process-launcher.ts";
 import { NotionApiTaskSource } from "../notion/notion-task-source.ts";
@@ -66,11 +72,99 @@ if (
   throw new Error("FACTORY_DEPLOY_PORT must be a distinct integer from 1 through 65535");
 }
 
+const workerHttpsPortValue = process.env.FACTORY_WORKER_HTTPS_PORT;
+
+const workerHttpsPort =
+  workerHttpsPortValue === undefined ? undefined : Number(workerHttpsPortValue);
+
+const workerTlsCertPath = process.env.FACTORY_WORKER_TLS_CERT_PATH;
+
+const workerTlsKeyPath = process.env.FACTORY_WORKER_TLS_KEY_PATH;
+
+// A Docker bridge has its own network namespace: the host's private IP cannot
+// be bound inside it. Explicitly bind all container interfaces only when the
+// host publishes this port on its private interface (and restricts ingress).
+const workerHttpsHost = process.env.FACTORY_WORKER_HTTPS_HOST ?? "127.0.0.1";
+
+if (workerHttpsHost !== "127.0.0.1" && workerHttpsHost !== "0.0.0.0") {
+  throw new Error("FACTORY_WORKER_HTTPS_HOST must be 127.0.0.1 or 0.0.0.0");
+}
+
+if (workerHttpsHost === "0.0.0.0" && workerHttpsPort === undefined) {
+  throw new Error("FACTORY_WORKER_HTTPS_HOST=0.0.0.0 requires worker HTTPS");
+}
+
+if (
+  workerHttpsPort !== undefined &&
+  (!Number.isInteger(workerHttpsPort) ||
+    workerHttpsPort < 1 ||
+    workerHttpsPort > 65_535 ||
+    workerHttpsPort === port ||
+    workerHttpsPort === deploymentPort)
+) {
+  throw new Error("FACTORY_WORKER_HTTPS_PORT must be a distinct integer from 1 through 65535");
+}
+
+if (
+  (workerHttpsPort === undefined && (workerTlsCertPath || workerTlsKeyPath)) ||
+  (workerHttpsPort !== undefined && (!workerTlsCertPath || !workerTlsKeyPath))
+) {
+  throw new Error("Worker HTTPS requires a port and both TLS certificate and key paths");
+}
+
+const workerTransport = process.env.FACTORY_WORKER_TRANSPORT ?? "local";
+
+if (workerTransport !== "local" && workerTransport !== "work-order") {
+  throw new Error("FACTORY_WORKER_TRANSPORT must be local or work-order");
+}
+
+const workerUrlValue = process.env.FACTORY_WORKER_URL;
+
+if (workerTransport === "local" && workerUrlValue) {
+  throw new Error("FACTORY_WORKER_URL requires FACTORY_WORKER_TRANSPORT=work-order");
+}
+
+if (workerTransport === "work-order" && (!workerHttpsPort || !workerUrlValue)) {
+  throw new Error("Work-order transport requires worker HTTPS and FACTORY_WORKER_URL");
+}
+
+let workOrderUrl: string | undefined;
+
+if (workerUrlValue) {
+  let url: URL;
+
+  try {
+    url = new URL(workerUrlValue);
+  } catch {
+    throw new Error("FACTORY_WORKER_URL must be an HTTPS origin with a hostname");
+  }
+
+  if (
+    url.protocol !== "https:" ||
+    !url.hostname ||
+    url.hostname === "0.0.0.0" ||
+    url.username ||
+    url.password ||
+    url.pathname !== "/" ||
+    url.search ||
+    url.hash
+  ) {
+    throw new Error("FACTORY_WORKER_URL must be an HTTPS origin with a hostname");
+  }
+
+  workOrderUrl = url.origin;
+}
+
+if (workOrderUrl && process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0") {
+  throw new Error("Work-order transport requires TLS certificate verification");
+}
+
 const database = openFactoryDatabase(databasePath);
 
 const store = new TaskStore(database);
 
-const coordinatorUrl = process.env.FACTORY_COORDINATOR_URL ?? `http://127.0.0.1:${port}`;
+const coordinatorUrl =
+  workOrderUrl ?? process.env.FACTORY_COORDINATOR_URL ?? `http://127.0.0.1:${port}`;
 
 const softwareAgentExecutable = process.env.FACTORY_SOFTWARE_AGENT_EXECUTABLE;
 
@@ -99,11 +193,16 @@ const softwareLauncher =
         coordinatorUrl,
         process.env,
         (_exit, request) => {
-          failActiveAttemptOnWorkerExit(store, request);
+          if (workOrderUrl) {
+            quarantineWorkOrderOnWorkerExit(store, request);
+          } else {
+            failActiveAttemptOnWorkerExit(store, request);
+          }
         },
         process.env.FACTORY_SOFTWARE_LOG_ROOT ??
           process.env.FACTORY_QA_ARTIFACT_ROOT ??
           "artifacts",
+        workOrderUrl,
       )
     : new UnsupportedWorkerLauncher("software");
 
@@ -116,14 +215,21 @@ const qaLauncher =
         qaRuntimeSelection,
         process.env,
         (_exit, request) => {
-          failActiveAttemptOnWorkerExit(store, request);
+          if (workOrderUrl) {
+            quarantineWorkOrderOnWorkerExit(store, request);
+          } else {
+            failActiveAttemptOnWorkerExit(store, request);
+          }
         },
+        workOrderUrl,
       )
     : new UnsupportedWorkerLauncher("QA");
 
 const dispatcher =
   softwareWorkspaceRoot || softwareAgentExecutable || qaWorkspaceRoot || qaAgentExecutable
-    ? new LocalDispatcher(store, softwareLauncher, qaLauncher)
+    ? workOrderUrl
+      ? new WorkOrderDispatcher(store, softwareLauncher, qaLauncher)
+      : new LocalDispatcher(store, softwareLauncher, qaLauncher)
     : undefined;
 
 const bucket = process.env.FACTORY_AGENT_SESSION_BUCKET;
@@ -176,7 +282,27 @@ const deploymentServer =
     ? undefined
     : createDeploymentControlServer(drain, () => runner?.wake());
 
+const workerHttpsServer =
+  workerHttpsPort !== undefined && workerTlsCertPath && workerTlsKeyPath
+    ? createWorkerHttpsServer(
+        store,
+        {
+          cert: readFileSync(workerTlsCertPath),
+          key: readFileSync(workerTlsKeyPath),
+        },
+        () => runner?.wake(),
+      )
+    : undefined;
+
 deploymentServer?.listen(deploymentPort, "127.0.0.1");
+
+if (workerHttpsServer && workerHttpsPort !== undefined) {
+  workerHttpsServer.listen(workerHttpsPort, workerHttpsHost, () => {
+    process.stdout.write(
+      `Factory worker HTTPS listening at https://${workerHttpsHost}:${workerHttpsPort}\n`,
+    );
+  });
+}
 
 server.listen(port, host, () => {
   process.stdout.write(`Factory coordinator listening at http://${host}:${port}\n`);
@@ -186,5 +312,6 @@ server.listen(port, host, () => {
 server.once("close", () => {
   runner?.stop();
   deploymentServer?.close();
+  workerHttpsServer?.close();
   sessionClient?.destroy();
 });

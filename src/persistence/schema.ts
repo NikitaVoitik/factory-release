@@ -123,6 +123,23 @@ export const attempts = sqliteTable(
   ],
 );
 
+export const workOrders = sqliteTable(
+  "work_orders",
+  {
+    attemptId: text("attempt_id")
+      .primaryKey()
+      .references(() => attempts.id),
+    taskId: text("task_id")
+      .notNull()
+      .references(() => tasks.id),
+    snapshotJson: text("snapshot_json").notNull(),
+    status: text({ enum: ["reserved", "quarantined"] }).notNull(),
+    reservedAt: text("reserved_at").notNull(),
+    quarantinedAt: text("quarantined_at"),
+  },
+  (table) => [index("work_orders_by_task").on(table.taskId, table.reservedAt)],
+);
+
 export const pullRequests = sqliteTable(
   "pull_requests",
   {
