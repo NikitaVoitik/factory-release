@@ -1,0 +1,46 @@
+name: Coordinator image
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.21.1
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+      - name: Build coordinator image
+        run: |
+          docker build --platform linux/amd64 \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -t "factory-coordinator:$GITHUB_SHA" .
+      - name: Verify container replacement preserves SQLite
+        env:
+          FACTORY_CONTAINER_SMOKE: "1"
+          FACTORY_CONTAINER_IMAGE: factory-coordinator:${{ github.sha }}
+        run: pnpm exec playwright test tests/api/coordinator-container.spec.ts --project=api --workers=1 --retries=0
+      - name: Upload synthetic receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coordinator-container-evidence
+          path: |
+            playwright-report/
+            test-results/
+          if-no-files-found: ignore
+          retention-days: 14

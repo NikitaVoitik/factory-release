@@ -1,0 +1,14 @@
+*
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!src/
+!src/**
+**/*.test.ts
+**/.env
+**/.env.*
+**/auth.json
+**/*.sqlite
+**/*.sqlite-*
+**/artifacts/**
+**/sessions/**

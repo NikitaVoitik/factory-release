@@ -188,3 +188,30 @@ not proof that the worker exited. Direct CLI access to the coordinator's SQLite 
 this guard and is not a supported deployment path. The deployed coordinator does not yet
 start conversation turns; when it gains that ability, its admission and in-memory reply
 lifecycle must join this drain before enabling conversation deployments.
+
+## Coordinator container proof
+
+`Dockerfile` packages the coordinator for Linux x86-64 with the compiled `better-sqlite3`
+addon and SQLite migrations. It runs as a non-root user. **Mount persistent storage** at
+`/var/lib/factory` (writable by UID 1000); replacing the container without the same mount
+loses its database. The image contains no `.env`, credentials, browser state, or Codex login.
+The GitHub Actions image check builds but does not publish or deploy it to AWS.
+The image defaults to loopback-only API binding. If the container must accept connections
+from outside its network namespace, set `FACTORY_HOST=0.0.0.0` explicitly and restrict the
+published port to a trusted loopback/private boundary; this API has unauthenticated
+management routes.
+
+With Docker running, exercise a real container replacement and inspect the attached synthetic
+receipt:
+
+```sh
+FACTORY_CONTAINER_SMOKE=1 pnpm exec playwright test \
+  tests/api/coordinator-container.spec.ts --project=api --workers=1
+```
+
+This opt-in test builds a disposable image, creates an isolated named volume, starts a
+coordinator, stores a synthetic task, drains and removes that container, then starts a new
+container with the same volume and verifies the task survived. It removes the volume, image,
+and containers afterward. The test explicitly binds the API to the container interface but
+publishes it to the host's loopback **only**. The deployment-control port stays on the
+**container's** loopback and is accessed through `docker exec`, not `docker -p`.
