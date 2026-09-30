@@ -168,15 +168,17 @@ describe("QA worker", () => {
         async () => undefined,
       );
 
-      await runQaWorker(qaInput(), {
-        agent: new StaticQaAgent(outcome),
-        fetch: fetchMock,
-        quiesce: async () => {
-          throw new Error("sensitive cleanup details");
-        },
-        finalizeArtifacts,
-        removeArtifacts,
-      });
+      await expect(
+        runQaWorker(qaInput(), {
+          agent: new StaticQaAgent(outcome),
+          fetch: fetchMock,
+          quiesce: async () => {
+            throw new Error("sensitive cleanup details");
+          },
+          finalizeArtifacts,
+          removeArtifacts,
+        }),
+      ).rejects.toThrow("QA process group could not be quiesced");
 
       expect(removeArtifacts).toHaveBeenCalledWith("/artifacts/task-task-1/attempt-qa-attempt-1");
       expect(finalizeArtifacts).not.toHaveBeenCalled();
@@ -207,17 +209,19 @@ describe("QA worker", () => {
   it("delivers the unavailable evidence contract when artifact removal fails", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 200 }));
 
-    await runQaWorker(qaInput(), {
-      agent: new StaticQaAgent("blocked"),
-      fetch: fetchMock,
-      quiesce: async () => {
-        throw new Error("cleanup failed");
-      },
-      finalizeArtifacts: vi.fn<typeof passthroughFinalizer>(passthroughFinalizer),
-      removeArtifacts: async () => {
-        throw new Error("removal failed");
-      },
-    });
+    await expect(
+      runQaWorker(qaInput(), {
+        agent: new StaticQaAgent("blocked"),
+        fetch: fetchMock,
+        quiesce: async () => {
+          throw new Error("cleanup failed");
+        },
+        finalizeArtifacts: vi.fn<typeof passthroughFinalizer>(passthroughFinalizer),
+        removeArtifacts: async () => {
+          throw new Error("removal failed");
+        },
+      }),
+    ).rejects.toThrow("QA process group could not be quiesced");
 
     const body = fetchMock.mock.calls[0]?.[1]?.body;
 
@@ -268,8 +272,14 @@ async function passthroughFinalizer(
     },
     manifest: {
       schemaVersion: 1,
+      taskId: "task-1",
+      attemptId: "qa-attempt-1",
       generatedAt: "2026-04-20T10:02:00.000Z",
       artifacts: [],
+      reportFiles: {
+        "report.json": { bytes: 0, sha256: "0".repeat(64) },
+        "report.md": { bytes: 0, sha256: "0".repeat(64) },
+      },
     },
     report: {
       schemaVersion: 1,

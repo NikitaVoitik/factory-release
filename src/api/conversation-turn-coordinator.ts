@@ -9,6 +9,7 @@ import type { Dispatcher } from "../dispatcher/local-dispatcher.ts";
 import type { NotionTaskSource } from "../notion/notion-task-source.ts";
 import type { ConversationStore } from "../persistence/conversation-store.ts";
 import type { TaskStore } from "../persistence/task-store.ts";
+import type { QaEvidenceVerifier } from "../worker/qa-evidence-verifier.ts";
 import * as v from "valibot";
 import { handleRequest } from "./coordinator-server.ts";
 
@@ -66,6 +67,7 @@ export function createConversationCoordinatorServer(
   dispatcher?: Dispatcher,
   notionTaskSource?: NotionTaskSource,
   stateChanged: () => void = () => undefined,
+  qaEvidenceVerifier?: QaEvidenceVerifier,
 ): Server {
   return createServer((request, response) => {
     void (async () => {
@@ -84,6 +86,7 @@ export function createConversationCoordinatorServer(
           dispatcher,
           notionTaskSource,
           stateChanged,
+          qaEvidenceVerifier,
         );
       } catch {
         send(response, 500, { error: "internal_error" });

@@ -112,8 +112,110 @@ export interface QaArtifact {
 
 export interface QaArtifactManifest {
   readonly schemaVersion: 1;
+  readonly taskId: string;
+  readonly attemptId: string;
   readonly generatedAt: string;
   readonly artifacts: readonly QaArtifact[];
+  readonly reportFiles: {
+    readonly "report.json": { readonly bytes: number; readonly sha256: string };
+    readonly "report.md": { readonly bytes: number; readonly sha256: string };
+  };
+}
+
+// Both the worker producer and coordinator verifier use these bounds.
+export const QA_EVIDENCE_MAX_FILE_BYTES = 16 * 1024 * 1024;
+
+export const QA_EVIDENCE_MAX_TOTAL_BYTES = 128 * 1024 * 1024;
+
+export const QA_EVIDENCE_MAX_FILES = 512;
+
+const SHA256_SCHEMA = v.pipe(v.string(), v.regex(/^[0-9a-f]{64}$/u));
+
+const ARTIFACT_PATH_SCHEMA = v.pipe(
+  v.string(),
+  v.check(
+    (path) =>
+      path.length > 0 &&
+      path.length <= 512 &&
+      !path.includes("\\") &&
+      !path.includes("%") &&
+      !path.split("/").some((part) => part === "" || part === "." || part === "..") &&
+      !path.startsWith("/") &&
+      !REPORT_FILES.has(path) &&
+      path !== PLAYWRIGHT_CONFIG_FILENAME,
+    "Artifact paths must be canonical relative paths",
+  ),
+);
+
+export const QA_ARTIFACT_MANIFEST_SCHEMA = v.pipe(
+  v.strictObject({
+    schemaVersion: v.literal(1),
+    taskId: v.pipe(v.string(), v.minLength(1)),
+    attemptId: v.pipe(v.string(), v.minLength(1)),
+    generatedAt: v.string(),
+    artifacts: v.pipe(
+      v.array(
+        v.strictObject({
+          id: v.string(),
+          kind: v.picklist([
+            "console",
+            "internal",
+            "network",
+            "other",
+            "screenshot",
+            "session",
+            "snapshot",
+            "video",
+          ]),
+          path: ARTIFACT_PATH_SCHEMA,
+          bytes: v.pipe(
+            v.number(),
+            v.integer(),
+            v.minValue(0),
+            v.maxValue(QA_EVIDENCE_MAX_FILE_BYTES),
+          ),
+          sha256: SHA256_SCHEMA,
+          createdAt: v.string(),
+          capturedAt: v.array(v.string()),
+        }),
+      ),
+      v.maxLength(QA_EVIDENCE_MAX_FILES),
+    ),
+    reportFiles: v.strictObject({
+      "report.json": v.strictObject({
+        bytes: v.pipe(
+          v.number(),
+          v.integer(),
+          v.minValue(0),
+          v.maxValue(QA_EVIDENCE_MAX_FILE_BYTES),
+        ),
+        sha256: SHA256_SCHEMA,
+      }),
+      "report.md": v.strictObject({
+        bytes: v.pipe(
+          v.number(),
+          v.integer(),
+          v.minValue(0),
+          v.maxValue(QA_EVIDENCE_MAX_FILE_BYTES),
+        ),
+        sha256: SHA256_SCHEMA,
+      }),
+    }),
+  }),
+  v.check(
+    (manifest) =>
+      new Set(manifest.artifacts.map((artifact) => artifact.path)).size ===
+        manifest.artifacts.length &&
+      new Set(manifest.artifacts.map((artifact) => artifact.id)).size ===
+        manifest.artifacts.length &&
+      manifest.artifacts.reduce((sum, artifact) => sum + artifact.bytes, 0) <=
+        QA_EVIDENCE_MAX_TOTAL_BYTES,
+    "Manifest paths, IDs and total size must be bounded and unique",
+  ),
+);
+
+export function parseQaArtifactManifest(serialized: string): QaArtifactManifest {
+  return v.parse(QA_ARTIFACT_MANIFEST_SCHEMA, JSON.parse(serialized));
 }
 
 export interface QaEvidenceAssessment {
@@ -210,8 +312,14 @@ export async function finalizeQaArtifacts(
   await collectNetworkDiagnostics(input.artifactDirectory);
   const credentialWarnings = await sanitizeArtifactFiles(input.artifactDirectory, secrets);
 
-  const manifest = await createManifest(input.artifactDirectory, generatedAt);
-  const assessedEvidence = assessEvidence(input, sanitizedVerdict, manifest);
+  const baseManifest = await createManifest(
+    input.artifactDirectory,
+    generatedAt,
+    input.request.task.id,
+    input.request.attemptId,
+  );
+
+  const assessedEvidence = assessQaEvidence(sanitizedVerdict, baseManifest);
 
   const evidence = {
     status:
@@ -221,7 +329,7 @@ export async function finalizeQaArtifacts(
     warnings: [...assessedEvidence.warnings, ...credentialWarnings],
   };
 
-  const report = createPackagedReport(input, sanitizedVerdict, manifest, evidence, generatedAt);
+  const report = createPackagedReport(input, sanitizedVerdict, baseManifest, evidence, generatedAt);
 
   const publishableReport =
     sanitizedVerdict.outcome === "passed" && evidence.status === "incomplete"
@@ -246,17 +354,28 @@ export async function finalizeQaArtifacts(
     evidencePackage,
   };
 
+  const reportJson = Buffer.from(`${JSON.stringify(report, null, 2)}\n`);
+  const reportMarkdown = Buffer.from(renderQaReportMarkdown(report, baseManifest));
+
+  const manifest = v.parse(QA_ARTIFACT_MANIFEST_SCHEMA, {
+    ...baseManifest,
+    reportFiles: {
+      "report.json": {
+        bytes: reportJson.length,
+        sha256: createHash("sha256").update(reportJson).digest("hex"),
+      },
+      "report.md": {
+        bytes: reportMarkdown.length,
+        sha256: createHash("sha256").update(reportMarkdown).digest("hex"),
+      },
+    },
+  });
+
+  await writeFile(join(input.artifactDirectory, QA_REPORT_JSON_FILENAME), reportJson);
+  await writeFile(join(input.artifactDirectory, QA_REPORT_MARKDOWN_FILENAME), reportMarkdown);
   await writeFile(
     join(input.artifactDirectory, QA_MANIFEST_FILENAME),
     `${JSON.stringify(manifest, null, 2)}\n`,
-  );
-  await writeFile(
-    join(input.artifactDirectory, QA_REPORT_JSON_FILENAME),
-    `${JSON.stringify(report, null, 2)}\n`,
-  );
-  await writeFile(
-    join(input.artifactDirectory, QA_REPORT_MARKDOWN_FILENAME),
-    renderQaReportMarkdown(report, manifest),
   );
 
   return { deliveryReport, manifest, report };
@@ -580,7 +699,9 @@ function normalizedDirectory(path: string): string | null {
 async function createManifest(
   artifactDirectory: string,
   generatedAt: Date,
-): Promise<QaArtifactManifest> {
+  taskId: string,
+  attemptId: string,
+): Promise<Omit<QaArtifactManifest, "reportFiles">> {
   const files = (await listFiles(artifactDirectory)).filter((path) => {
     const relativePath = toRelativePath(artifactDirectory, path);
 
@@ -619,6 +740,8 @@ async function createManifest(
 
   return {
     schemaVersion: 1,
+    taskId,
+    attemptId,
     generatedAt: generatedAt.toISOString(),
     artifacts,
   };
@@ -739,10 +862,9 @@ function artifactKind(artifactDirectory: string, path: string): QaArtifactKind {
   return "other";
 }
 
-function assessEvidence(
-  input: QaWorkerProcessInput,
+export function assessQaEvidence(
   verdict: QaAgentReport,
-  manifest: QaArtifactManifest,
+  manifest: Pick<QaArtifactManifest, "artifacts">,
 ): QaEvidenceAssessment {
   const warnings: string[] = [];
   const mode = qaModeForTask();
@@ -775,7 +897,7 @@ function assessEvidence(
 function createPackagedReport(
   input: QaWorkerProcessInput,
   verdict: QaAgentReport,
-  manifest: QaArtifactManifest,
+  manifest: Pick<QaArtifactManifest, "artifacts">,
   evidence: QaEvidenceAssessment,
   generatedAt: Date,
 ): QaPackagedReport {
@@ -812,7 +934,10 @@ function createPackagedReport(
   };
 }
 
-function evidenceIdsForCheck(check: QaCheck, manifest: QaArtifactManifest): readonly string[] {
+function evidenceIdsForCheck(
+  check: QaCheck,
+  manifest: Pick<QaArtifactManifest, "artifacts">,
+): readonly string[] {
   const claimedPaths = new Set(check.evidence);
   const startedAt = Date.parse(check.startedAt);
   const completedAt = check.completedAt ? Date.parse(check.completedAt) : Number.POSITIVE_INFINITY;
@@ -839,7 +964,10 @@ function evidenceIdsForCheck(check: QaCheck, manifest: QaArtifactManifest): read
     .map((artifact) => artifact.id);
 }
 
-function renderQaReportMarkdown(report: QaPackagedReport, manifest: QaArtifactManifest): string {
+function renderQaReportMarkdown(
+  report: QaPackagedReport,
+  manifest: Pick<QaArtifactManifest, "artifacts">,
+): string {
   const artifactById = new Map(manifest.artifacts.map((artifact) => [artifact.id, artifact]));
 
   const lines = [

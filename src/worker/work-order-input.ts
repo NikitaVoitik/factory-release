@@ -29,5 +29,6 @@ export async function fetchWorkOrder(input: WorkOrderBootstrap) {
     throw new Error("Work-order locator and snapshot attempt do not match");
   }
 
-  return { request, base: new URL(".", url).href.replace(/\/$/u, "") };
+  // Result callbacks are siblings of /work-orders, not children of it.
+  return { request, base: url.origin };
 }

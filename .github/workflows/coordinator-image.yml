@@ -40,6 +40,17 @@ jobs:
             tests/api/coordinator-container.spec.ts \
             tests/api/worker-https.spec.ts \
             tests/api/work-order-process.spec.ts \
+            tests/api/worker-lease.spec.ts \
+            tests/api/worker-bootstrap.spec.ts \
+            tests/api/worker-lifecycle.spec.ts \
+            tests/api/work-order-callback.spec.ts \
+            tests/api/reusable-worker-start.spec.ts \
+            tests/api/qa-ec2-control-plane.spec.ts \
+            tests/api/cloud-ec2-startup.spec.ts \
+            tests/api/qa-remote-evidence.spec.ts \
+            tests/api/reusable-worker-boot.spec.ts \
+            tests/api/reusable-worker-stop.spec.ts \
+            tests/api/reusable-worker-cycle.spec.ts \
             tests/api/worker-docker-boundary.spec.ts \
             --project=api --workers=1 --retries=0
       - name: Assume image publisher role

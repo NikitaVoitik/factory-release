@@ -20,16 +20,19 @@ import type {
   NotionTriggerStatus,
 } from "../notion/notion-task-source.ts";
 import type { TaskInput } from "../tasks/task-input.ts";
+import { requireReusableWorkerId } from "../reusable-worker-id.ts";
 import type { QaReport } from "../worker/qa-report.ts";
 import type { FactoryDatabase } from "./database.ts";
 import {
   attempts,
+  codexCloudAttempts,
   notionPollState,
   notionStatusUpdates,
   notionTriggerEvents,
   pullRequests,
   qaReports,
   queueEntries,
+  reusableWorkers,
   tasks,
   transitions,
   workOrders,
@@ -66,6 +69,15 @@ export interface WorkOrderStatus {
   readonly attemptId: string;
   readonly status: "reserved" | "quarantined" | "completed";
 }
+
+export type ReusableWorker = typeof reusableWorkers.$inferSelect;
+
+export interface ReservedReusableWorkOrder {
+  readonly workOrder: LaunchRequest;
+  readonly lease: ReusableWorker;
+}
+
+export type CodexCloudAttempt = typeof codexCloudAttempts.$inferSelect;
 
 export interface AttemptRecord {
   readonly id: string;
@@ -840,7 +852,7 @@ export class TaskStore {
     });
   }
 
-  private claimNextInTransaction(): QueueClaim | null {
+  private claimNextInTransaction(workType?: WorkType): QueueClaim | null {
     const entry = this.database
       .select({
         id: queueEntries.id,
@@ -856,7 +868,11 @@ export class TaskStore {
       })
       .from(queueEntries)
       .innerJoin(tasks, eq(tasks.id, queueEntries.taskId))
-      .where(eq(queueEntries.status, "queued"))
+      .where(
+        workType
+          ? and(eq(queueEntries.status, "queued"), eq(queueEntries.workType, workType))
+          : eq(queueEntries.status, "queued"),
+      )
       .orderBy(asc(queueEntries.createdAt), asc(queueEntries.id))
       .limit(1)
       .get();
@@ -884,49 +900,103 @@ export class TaskStore {
 
   reserveNextWorkOrder(attemptId: string, credentialDigest: string): LaunchRequest | null {
     return this.database.transaction(
-      (): LaunchRequest | null => {
-        const claim = this.claimNextInTransaction();
+      () => this.reserveNextWorkOrderInTransaction(attemptId, credentialDigest),
+      { behavior: "immediate" },
+    );
+  }
 
-        if (!claim) {
+  private reserveNextWorkOrderInTransaction(
+    attemptId: string,
+    credentialDigest: string,
+    workType?: WorkType,
+  ): LaunchRequest | null {
+    const claim = this.claimNextInTransaction(workType);
+
+    if (!claim) {
+      return null;
+    }
+
+    const task = this.getTask(claim.taskId);
+
+    if (!task) {
+      throw new Error("Claimed task disappeared during work-order reservation");
+    }
+
+    const snapshot: LaunchRequest = {
+      claim,
+      attemptId,
+      task,
+      qaReport:
+        claim.workType === "software" ? (this.getLatestQaReport(task.id)?.report ?? null) : null,
+    };
+
+    const started = this.startClaimInTransaction(
+      claim.id,
+      claim.claimId,
+      attemptId,
+      claim.taskVersion,
+      credentialDigest,
+    );
+
+    if (!started.accepted) {
+      throw new Error(`Work-order reservation rejected: ${started.reason}`);
+    }
+
+    this.database
+      .insert(workOrders)
+      .values({
+        attemptId,
+        taskId: task.id,
+        snapshotJson: JSON.stringify(snapshot),
+        status: "reserved",
+        reservedAt: this.readClock(),
+      })
+      .run();
+
+    return snapshot;
+  }
+
+  reserveNextCloudWorkOrder(
+    attemptId: string,
+    credentialDigest: string,
+    environmentId: string,
+  ): LaunchRequest | null {
+    if (!environmentId.trim()) {
+      throw new Error("Codex Cloud environment ID is required");
+    }
+
+    return this.database.transaction(
+      () => {
+        const snapshot = this.reserveNextWorkOrderInTransaction(
+          attemptId,
+          credentialDigest,
+          "software",
+        );
+
+        if (!snapshot) {
           return null;
         }
 
-        const task = this.getTask(claim.taskId);
+        const snapshotJson = this.database
+          .select({ snapshotJson: workOrders.snapshotJson })
+          .from(workOrders)
+          .where(eq(workOrders.attemptId, attemptId))
+          .get()?.snapshotJson;
 
-        if (!task) {
-          throw new Error("Claimed task disappeared during work-order reservation");
-        }
-
-        const snapshot: LaunchRequest = {
-          claim,
-          attemptId,
-          task,
-          qaReport:
-            claim.workType === "software"
-              ? (this.getLatestQaReport(task.id)?.report ?? null)
-              : null,
-        };
-
-        const started = this.startClaimInTransaction(
-          claim.id,
-          claim.claimId,
-          attemptId,
-          claim.taskVersion,
-          credentialDigest,
-        );
-
-        if (!started.accepted) {
-          throw new Error(`Work-order reservation rejected: ${started.reason}`);
+        if (!snapshotJson) {
+          throw new Error("Reserved cloud work order has no snapshot");
         }
 
         this.database
-          .insert(workOrders)
+          .insert(codexCloudAttempts)
           .values({
             attemptId,
-            taskId: task.id,
-            snapshotJson: JSON.stringify(snapshot),
-            status: "reserved",
-            reservedAt: this.readClock(),
+            taskId: snapshot.task.id,
+            environmentId,
+            branch: `factory/codex-${attemptId}`,
+            snapshotDigest: createHash("sha256").update(snapshotJson).digest("hex"),
+            status: "submitting",
+            createdAt: this.readClock(),
           })
           .run();
 
@@ -934,6 +1004,490 @@ export class TaskStore {
       },
       { behavior: "immediate" },
     );
+  }
+
+  getCloudAttempt(attemptId: string): CodexCloudAttempt | null {
+    return (
+      this.database
+        .select()
+        .from(codexCloudAttempts)
+        .where(eq(codexCloudAttempts.attemptId, attemptId))
+        .get() ?? null
+    );
+  }
+
+  getPendingCloudAttempts(): readonly CodexCloudAttempt[] {
+    return this.database
+      .select({
+        attemptId: codexCloudAttempts.attemptId,
+        taskId: codexCloudAttempts.taskId,
+        environmentId: codexCloudAttempts.environmentId,
+        branch: codexCloudAttempts.branch,
+        snapshotDigest: codexCloudAttempts.snapshotDigest,
+        status: codexCloudAttempts.status,
+        cloudTaskId: codexCloudAttempts.cloudTaskId,
+        cloudTaskUrl: codexCloudAttempts.cloudTaskUrl,
+        createdAt: codexCloudAttempts.createdAt,
+        submittedAt: codexCloudAttempts.submittedAt,
+      })
+      .from(codexCloudAttempts)
+      .innerJoin(attempts, eq(attempts.id, codexCloudAttempts.attemptId))
+      .where(
+        and(
+          inArray(codexCloudAttempts.status, ["submitting", "submitted"]),
+          eq(attempts.status, "running"),
+        ),
+      )
+      .orderBy(asc(codexCloudAttempts.createdAt), asc(codexCloudAttempts.attemptId))
+      .all();
+  }
+
+  getCloudSnapshot(attemptId: string): LaunchRequest | null {
+    const row = this.database
+      .select({
+        snapshot: workOrders.snapshotJson,
+        digest: codexCloudAttempts.snapshotDigest,
+        orderStatus: workOrders.status,
+      })
+      .from(codexCloudAttempts)
+      .innerJoin(workOrders, eq(workOrders.attemptId, codexCloudAttempts.attemptId))
+      .where(eq(codexCloudAttempts.attemptId, attemptId))
+      .get();
+
+    if (
+      !row ||
+      row.orderStatus !== "reserved" ||
+      createHash("sha256").update(row.snapshot).digest("hex") !== row.digest
+    ) {
+      return null;
+    }
+
+    return v.parse(WORKER_LAUNCH_REQUEST_SCHEMA, JSON.parse(row.snapshot));
+  }
+
+  recordCloudSubmission(attemptId: string, cloudTaskId: string, cloudTaskUrl: string): boolean {
+    return (
+      this.database
+        .update(codexCloudAttempts)
+        .set({
+          status: "submitted",
+          cloudTaskId,
+          cloudTaskUrl,
+          submittedAt: this.readClock(),
+        })
+        .where(
+          and(
+            eq(codexCloudAttempts.attemptId, attemptId),
+            eq(codexCloudAttempts.status, "submitting"),
+            sql`EXISTS (SELECT 1 FROM work_orders WHERE work_orders.attempt_id = ${attemptId} AND work_orders.status = 'reserved')`,
+          ),
+        )
+        .run().changes === 1
+    );
+  }
+
+  quarantineCloudAttempt(attemptId: string): boolean {
+    return this.database.transaction(
+      () => {
+        const updated = this.database
+          .update(codexCloudAttempts)
+          .set({ status: "quarantined" })
+          .where(
+            and(
+              eq(codexCloudAttempts.attemptId, attemptId),
+              inArray(codexCloudAttempts.status, ["submitting", "submitted"]),
+            ),
+          )
+          .run();
+
+        if (updated.changes === 1) {
+          this.quarantineWorkOrder(attemptId);
+        }
+
+        return updated.changes === 1;
+      },
+      { behavior: "immediate" },
+    );
+  }
+
+  finishVerifiedCloudSoftwareAttempt(
+    attemptId: string,
+    publications: Extract<SoftwareAttemptResult, { outcome: "prepped" }>["publications"],
+  ): TaskUpdateResult {
+    return this.database.transaction(
+      () => {
+        const cloud = this.getCloudAttempt(attemptId);
+
+        if (
+          cloud?.status !== "submitted" ||
+          !this.getCloudSnapshot(attemptId) ||
+          publications.length === 0 ||
+          publications.some((publication) => publication.branch !== cloud.branch)
+        ) {
+          return { accepted: false, reason: "attempt_quarantined" };
+        }
+
+        return this.finishSoftwareAttempt(cloud.taskId, attemptId, {
+          outcome: "prepped",
+          publications,
+        });
+      },
+      { behavior: "immediate" },
+    );
+  }
+
+  registerReusableWorker(workerId: string, instanceId: string): boolean {
+    requireReusableWorkerId(workerId);
+
+    if (!instanceId) {
+      throw new Error("A reusable worker needs an instance ID");
+    }
+
+    const inserted = this.database
+      .insert(reusableWorkers)
+      .values({
+        workerId,
+        instanceId,
+        state: "stopped",
+        generation: 0,
+        attemptId: null,
+        bootId: null,
+        lastBootId: null,
+        bootstrapVersion: null,
+        clearedVersion: null,
+        updatedAt: this.readClock(),
+      })
+      .onConflictDoNothing()
+      .run();
+
+    return inserted.changes === 1;
+  }
+
+  getReusableWorker(workerId: string): ReusableWorker | null {
+    return (
+      this.database
+        .select()
+        .from(reusableWorkers)
+        .where(eq(reusableWorkers.workerId, workerId))
+        .get() ?? null
+    );
+  }
+
+  reserveNextReusableWorkOrder(
+    workerId: string,
+    attemptId: string,
+    credentialDigest: string,
+  ): ReservedReusableWorkOrder | null {
+    return this.reserveReusableWorkOrder(workerId, attemptId, credentialDigest);
+  }
+
+  reserveNextQaReusableWorkOrder(
+    workerId: string,
+    attemptId: string,
+    credentialDigest: string,
+  ): ReservedReusableWorkOrder | null {
+    return this.reserveReusableWorkOrder(workerId, attemptId, credentialDigest, "qa");
+  }
+
+  private reserveReusableWorkOrder(
+    workerId: string,
+    attemptId: string,
+    credentialDigest: string,
+    workType?: WorkType,
+  ): ReservedReusableWorkOrder | null {
+    return this.database.transaction(
+      (): ReservedReusableWorkOrder | null => {
+        const worker = this.getReusableWorker(workerId);
+
+        if (worker?.state !== "stopped") {
+          return null;
+        }
+
+        const workOrder = this.reserveNextWorkOrderInTransaction(
+          attemptId,
+          credentialDigest,
+          workType,
+        );
+
+        if (!workOrder) {
+          return null;
+        }
+
+        const updated = this.database
+          .update(reusableWorkers)
+          .set({
+            state: "starting",
+            generation: worker.generation + 1,
+            attemptId,
+            bootstrapVersion: null,
+            updatedAt: this.readClock(),
+          })
+          .where(and(eq(reusableWorkers.workerId, workerId), eq(reusableWorkers.state, "stopped")))
+          .run();
+
+        if (updated.changes !== 1) {
+          throw new Error("Stopped worker could not be reserved with its work order");
+        }
+
+        const lease = this.getReusableWorker(workerId);
+
+        if (!lease) {
+          throw new Error("Reserved worker disappeared");
+        }
+
+        return { workOrder, lease };
+      },
+      { behavior: "immediate" },
+    );
+  }
+
+  recordReusableWorkerBootstrapVersion(
+    workerId: string,
+    attemptId: string,
+    generation: number,
+    version: number,
+  ): boolean {
+    return this.database.transaction(
+      () => {
+        const worker = this.getReusableWorker(workerId);
+
+        if (
+          worker?.state !== "starting" ||
+          worker.attemptId !== attemptId ||
+          worker.generation !== generation ||
+          worker.bootstrapVersion !== null ||
+          !Number.isSafeInteger(version) ||
+          version <= (worker.clearedVersion ?? 0)
+        ) {
+          return false;
+        }
+
+        const updated = this.database
+          .update(reusableWorkers)
+          .set({ bootstrapVersion: version, updatedAt: this.readClock() })
+          .where(
+            and(
+              eq(reusableWorkers.workerId, workerId),
+              eq(reusableWorkers.attemptId, attemptId),
+              eq(reusableWorkers.generation, generation),
+              eq(reusableWorkers.state, "starting"),
+              isNull(reusableWorkers.bootstrapVersion),
+            ),
+          )
+          .run();
+
+        return updated.changes === 1;
+      },
+      { behavior: "immediate" },
+    );
+  }
+
+  acknowledgeReusableWorkerBoot(
+    workerId: string,
+    attemptId: string,
+    generation: number,
+    bootId: string,
+    observedBootstrapVersion?: number,
+  ): boolean {
+    return this.database.transaction(
+      () => {
+        const worker = this.getReusableWorker(workerId);
+
+        if (
+          !bootId ||
+          worker?.attemptId !== attemptId ||
+          worker.generation !== generation ||
+          !["starting", "running", "stopping"].includes(worker.state)
+        ) {
+          return false;
+        }
+
+        if (this.isQuarantinedWorkOrder(attemptId)) {
+          this.quarantineReusableWorkerInTransaction(workerId, attemptId, generation);
+
+          return false;
+        }
+
+        if (
+          worker.bootstrapVersion === null ||
+          !Number.isSafeInteger(observedBootstrapVersion) ||
+          worker.bootstrapVersion !== observedBootstrapVersion
+        ) {
+          this.quarantineReusableWorkerInTransaction(workerId, attemptId, generation);
+
+          return false;
+        }
+
+        if (worker.bootId === bootId && worker.state !== "starting") {
+          return true;
+        }
+
+        if (worker.state !== "starting" || worker.lastBootId === bootId) {
+          this.quarantineReusableWorkerInTransaction(workerId, attemptId, generation);
+
+          return false;
+        }
+
+        const updated = this.database
+          .update(reusableWorkers)
+          .set({ state: "running", bootId, updatedAt: this.readClock() })
+          .where(
+            and(
+              eq(reusableWorkers.workerId, workerId),
+              eq(reusableWorkers.attemptId, attemptId),
+              eq(reusableWorkers.generation, generation),
+              eq(reusableWorkers.state, "starting"),
+            ),
+          )
+          .run();
+
+        return updated.changes === 1;
+      },
+      { behavior: "immediate" },
+    );
+  }
+
+  acknowledgeReusableWorkerCleanup(
+    workerId: string,
+    attemptId: string,
+    generation: number,
+    bootId: string,
+  ): boolean {
+    return this.database.transaction(
+      () => {
+        const worker = this.getReusableWorker(workerId);
+
+        const attempt = this.database
+          .select({ status: attempts.status, resultDigest: attempts.resultDigest })
+          .from(attempts)
+          .where(eq(attempts.id, attemptId))
+          .get();
+
+        if (
+          worker?.state !== "running" ||
+          worker.attemptId !== attemptId ||
+          worker.generation !== generation ||
+          !bootId ||
+          worker.bootId !== bootId ||
+          !attempt ||
+          attempt.status === "running" ||
+          !attempt.resultDigest
+        ) {
+          return false;
+        }
+
+        if (this.isQuarantinedWorkOrder(attemptId)) {
+          this.quarantineReusableWorkerInTransaction(workerId, attemptId, generation);
+
+          return false;
+        }
+
+        const updated = this.database
+          .update(reusableWorkers)
+          .set({ state: "stopping", updatedAt: this.readClock() })
+          .where(
+            and(
+              eq(reusableWorkers.workerId, workerId),
+              eq(reusableWorkers.attemptId, attemptId),
+              eq(reusableWorkers.generation, generation),
+              eq(reusableWorkers.bootId, bootId),
+              eq(reusableWorkers.state, "running"),
+            ),
+          )
+          .run();
+
+        return updated.changes === 1;
+      },
+      { behavior: "immediate" },
+    );
+  }
+
+  // The caller must independently observe this exact EC2 instance as stopped.
+  // With a published mailbox, it must also replace the slot with an inactive
+  // marker and pass that newer SSM version. Neither a callback nor timeout
+  // proves that the host stopped or the old credential was cleared.
+  confirmReusableWorkerStopped(
+    workerId: string,
+    attemptId: string,
+    generation: number,
+    observedInstanceId: string,
+    clearedVersion?: number,
+  ): boolean {
+    return this.database.transaction(
+      () => {
+        const worker = this.getReusableWorker(workerId);
+
+        if (
+          worker?.state !== "stopping" ||
+          worker.instanceId !== observedInstanceId ||
+          worker.attemptId !== attemptId ||
+          worker.generation !== generation ||
+          !worker.bootId ||
+          worker.bootstrapVersion === null ||
+          !Number.isSafeInteger(clearedVersion) ||
+          clearedVersion === undefined ||
+          clearedVersion <= worker.bootstrapVersion
+        ) {
+          return false;
+        }
+
+        const updated = this.database
+          .update(reusableWorkers)
+          .set({
+            state: "stopped",
+            attemptId: null,
+            bootId: null,
+            lastBootId: worker.bootId,
+            bootstrapVersion: null,
+            clearedVersion: clearedVersion ?? worker.clearedVersion,
+            updatedAt: this.readClock(),
+          })
+          .where(
+            and(
+              eq(reusableWorkers.workerId, workerId),
+              eq(reusableWorkers.attemptId, attemptId),
+              eq(reusableWorkers.generation, generation),
+              eq(reusableWorkers.state, "stopping"),
+            ),
+          )
+          .run();
+
+        return updated.changes === 1;
+      },
+      { behavior: "immediate" },
+    );
+  }
+
+  quarantineReusableWorker(workerId: string, attemptId: string, generation: number): boolean {
+    return this.database.transaction(
+      () => this.quarantineReusableWorkerInTransaction(workerId, attemptId, generation),
+      { behavior: "immediate" },
+    );
+  }
+
+  private quarantineReusableWorkerInTransaction(
+    workerId: string,
+    attemptId: string,
+    generation: number,
+  ): boolean {
+    const updated = this.database
+      .update(reusableWorkers)
+      .set({ state: "quarantined", updatedAt: this.readClock() })
+      .where(
+        and(
+          eq(reusableWorkers.workerId, workerId),
+          eq(reusableWorkers.attemptId, attemptId),
+          eq(reusableWorkers.generation, generation),
+          inArray(reusableWorkers.state, ["starting", "running", "stopping"]),
+        ),
+      )
+      .run();
+
+    if (updated.changes === 1) {
+      this.quarantineWorkOrder(attemptId, true);
+    }
+
+    return updated.changes === 1;
   }
 
   getWorkOrder(attemptId: string, bearerToken: string): LaunchRequest | null {
@@ -978,7 +1532,7 @@ export class TaskStore {
       : null;
   }
 
-  quarantineWorkOrder(attemptId: string): boolean {
+  quarantineWorkOrder(attemptId: string, includeTerminal = false): boolean {
     const updated = this.database
       .update(workOrders)
       .set({ status: "quarantined", quarantinedAt: this.readClock() })
@@ -986,7 +1540,9 @@ export class TaskStore {
         and(
           eq(workOrders.attemptId, attemptId),
           eq(workOrders.status, "reserved"),
-          sql`EXISTS (SELECT 1 FROM attempts WHERE attempts.id = ${attemptId} AND attempts.status = 'running')`,
+          includeTerminal
+            ? undefined
+            : sql`EXISTS (SELECT 1 FROM attempts WHERE attempts.id = ${attemptId} AND attempts.status = 'running')`,
         ),
       )
       .run();
@@ -1246,6 +1802,16 @@ export class TaskStore {
         .from(workOrders)
         .where(eq(workOrders.attemptId, attemptId))
         .get()?.status === "quarantined"
+    );
+  }
+
+  getQaReport(taskId: string, attemptId: string): QaReportRecord | null {
+    return (
+      this.database
+        .select()
+        .from(qaReports)
+        .where(and(eq(qaReports.taskId, taskId), eq(qaReports.attemptId, attemptId)))
+        .get() ?? null
     );
   }
 

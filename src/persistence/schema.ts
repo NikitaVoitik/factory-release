@@ -140,6 +140,62 @@ export const workOrders = sqliteTable(
   (table) => [index("work_orders_by_task").on(table.taskId, table.reservedAt)],
 );
 
+export const codexCloudAttempts = sqliteTable(
+  "codex_cloud_attempts",
+  {
+    attemptId: text("attempt_id")
+      .primaryKey()
+      .references(() => attempts.id),
+    taskId: text("task_id")
+      .notNull()
+      .references(() => tasks.id),
+    environmentId: text("environment_id").notNull(),
+    branch: text().notNull().unique(),
+    snapshotDigest: text("snapshot_digest").notNull(),
+    status: text({ enum: ["submitting", "submitted", "quarantined"] }).notNull(),
+    cloudTaskId: text("cloud_task_id").unique(),
+    cloudTaskUrl: text("cloud_task_url").unique(),
+    createdAt: text("created_at").notNull(),
+    submittedAt: text("submitted_at"),
+  },
+  (table) => [index("codex_cloud_attempts_by_status").on(table.status, table.createdAt)],
+);
+
+export const reusableWorkers = sqliteTable(
+  "reusable_workers",
+  {
+    workerId: text("worker_id").primaryKey(),
+    instanceId: text("instance_id").notNull().unique(),
+    state: text({ enum: ["stopped", "starting", "running", "stopping", "quarantined"] }).notNull(),
+    generation: integer().notNull(),
+    attemptId: text("attempt_id")
+      .unique()
+      .references(() => attempts.id),
+    bootId: text("boot_id"),
+    lastBootId: text("last_boot_id"),
+    bootstrapVersion: integer("bootstrap_version"),
+    clearedVersion: integer("cleared_version"),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [
+    check("nonnegative_worker_generation", sql`${table.generation} >= 0`),
+    check(
+      "positive_bootstrap_versions",
+      sql`(${table.bootstrapVersion} IS NULL OR ${table.bootstrapVersion} > 0)
+          AND (${table.clearedVersion} IS NULL OR ${table.clearedVersion} > 0)`,
+    ),
+    check(
+      "worker_lease_matches_state",
+      sql`(
+        (${table.state} = 'stopped' AND ${table.attemptId} IS NULL AND ${table.bootId} IS NULL AND ${table.bootstrapVersion} IS NULL)
+        OR (${table.state} = 'starting' AND ${table.attemptId} IS NOT NULL AND ${table.bootId} IS NULL)
+        OR (${table.state} IN ('running', 'stopping') AND ${table.attemptId} IS NOT NULL AND ${table.bootId} IS NOT NULL)
+        OR (${table.state} = 'quarantined' AND ${table.attemptId} IS NOT NULL)
+      )`,
+    ),
+  ],
+);
+
 export const pullRequests = sqliteTable(
   "pull_requests",
   {

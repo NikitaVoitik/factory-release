@@ -19,6 +19,7 @@ import {
 } from "./qa-report.ts";
 import type { FinalizedQaArtifacts } from "./qa-artifacts.ts";
 import { stopQaProcessGroupMembers } from "./qa-process-cleanup.ts";
+import { uploadQaS3Evidence } from "./qa-s3-evidence.ts";
 import { fetchWorkOrder, WORK_ORDER_BOOTSTRAP_SCHEMA } from "./work-order-input.ts";
 
 export interface QaAgent {
@@ -50,10 +51,14 @@ export async function runQaWorker(
   }
 
   let deliveryReport: QaReport | undefined;
+  let quiescenceFailed = false;
+  let remoteEvidenceFailed = false;
+  const remoteEvidence = process.env.FACTORY_QA_EVIDENCE_MODE === "s3";
 
   try {
     await (dependencies.quiesce ?? stopQaProcessGroupMembers)();
   } catch {
+    quiescenceFailed = true;
     await (dependencies.removeArtifacts ?? removeArtifactDirectory)(input.artifactDirectory).catch(
       () => undefined,
     );
@@ -74,27 +79,43 @@ export async function runQaWorker(
     try {
       const finalized = await dependencies.finalizeArtifacts(input, verdict);
 
-      deliveryReport = finalized.deliveryReport;
+      deliveryReport = remoteEvidence
+        ? await uploadQaS3Evidence(input, finalized)
+        : finalized.deliveryReport;
     } catch {
-      const warning = "The factory could not finalize the QA evidence package.";
+      if (remoteEvidence) {
+        remoteEvidenceFailed = true;
+        deliveryReport = {
+          ...createBlockedQaReport(
+            "QA evidence could not be durably uploaded and verified.",
+            verdict.repositories,
+          ),
+          evidencePackage: {
+            status: "unavailable",
+            warnings: ["The factory could not publish a verified QA evidence package."],
+          },
+        };
+      } else {
+        const warning = "The factory could not finalize the QA evidence package.";
 
-      const publishableReport =
-        verdict.outcome === "passed"
-          ? createBlockedQaReport(
-              "QA produced a passing verdict, but the factory could not finalize its evidence package.",
-            )
-          : verdict;
+        const publishableReport =
+          verdict.outcome === "passed"
+            ? createBlockedQaReport(
+                "QA produced a passing verdict, but the factory could not finalize its evidence package.",
+              )
+            : verdict;
 
-      deliveryReport = {
-        ...publishableReport,
-        evidencePackage: {
-          status: "incomplete",
-          warnings: [warning],
-          directory: input.artifactDirectory,
-          report: "report.json",
-          manifest: "manifest.json",
-        },
-      };
+        deliveryReport = {
+          ...publishableReport,
+          evidencePackage: {
+            status: "incomplete",
+            warnings: [warning],
+            directory: input.artifactDirectory,
+            report: "report.json",
+            manifest: "manifest.json",
+          },
+        };
+      }
     }
   }
 
@@ -109,6 +130,16 @@ export async function runQaWorker(
 
   if (!response.ok) {
     throw new Error(`Coordinator rejected QA worker result with status ${response.status}`);
+  }
+
+  // Deliver the blocked verdict, but never signal a clean child exit when
+  // descendants may still be running. Reusable hosts must retain their lease.
+  if (quiescenceFailed) {
+    throw new Error("QA process group could not be quiesced");
+  }
+
+  if (remoteEvidenceFailed) {
+    throw new Error("QA evidence upload could not be verified");
   }
 }
 

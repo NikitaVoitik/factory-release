@@ -62,7 +62,39 @@ export const QA_CHECK_SCHEMA = v.strictObject({
   completedAt: v.nullable(ISO_TIMESTAMP),
 });
 
-export const QA_EVIDENCE_PACKAGE_SCHEMA = v.variant("status", [
+export const QA_S3_MANIFEST_REF_SCHEMA = v.strictObject({
+  bucket: v.pipe(v.string(), v.regex(/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/u)),
+  key: v.pipe(
+    v.string(),
+    v.regex(/^qa\/[^/]+\/[^/]+\/[0-9a-f]{64}-[0-9a-f-]{36}\/manifest\.json$/u),
+    v.check((key) => {
+      try {
+        return key
+          .split("/")
+          .slice(1, 3)
+          .every((segment) => {
+            const decoded = decodeURIComponent(segment);
+
+            return decoded !== "." && decoded !== ".." && encodeURIComponent(decoded) === segment;
+          });
+      } catch {
+        return false;
+      }
+    }, "Manifest task and attempt keys must use canonical encoding"),
+  ),
+  sha256: v.pipe(v.string(), v.regex(/^[0-9a-f]{64}$/u)),
+  versionId: v.optional(REQUIRED_TEXT),
+});
+
+// This is the untrusted coordinator callback boundary; Valibot validates the input.
+export function parseQaS3ManifestRef(
+  // eslint-disable-next-line anti-slop/no-unknown-parameters
+  value: unknown,
+): v.InferOutput<typeof QA_S3_MANIFEST_REF_SCHEMA> {
+  return v.parse(QA_S3_MANIFEST_REF_SCHEMA, value);
+}
+
+export const QA_EVIDENCE_PACKAGE_SCHEMA = v.union([
   v.strictObject({
     status: v.picklist(["complete", "incomplete"]),
     warnings: v.array(REQUIRED_TEXT),
@@ -73,6 +105,11 @@ export const QA_EVIDENCE_PACKAGE_SCHEMA = v.variant("status", [
   v.strictObject({
     status: v.literal("unavailable"),
     warnings: v.array(REQUIRED_TEXT),
+  }),
+  v.strictObject({
+    status: v.picklist(["complete", "incomplete"]),
+    warnings: v.array(REQUIRED_TEXT),
+    manifestRef: QA_S3_MANIFEST_REF_SCHEMA,
   }),
 ]);
 

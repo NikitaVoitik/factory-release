@@ -1,0 +1,311 @@
+import { createHash } from "node:crypto";
+import { createServer } from "node:http";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, expect, it, vi } from "vitest";
+import * as v from "valibot";
+import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launcher.ts";
+import { finalizeQaArtifacts, parseQaArtifactManifest } from "./qa-artifacts.ts";
+import { parseQaReport, parseQaS3ManifestRef } from "./qa-report.ts";
+import { runQaWorker } from "./qa-worker.ts";
+
+const directories: string[] = [];
+
+const servers: Array<ReturnType<typeof createServer>> = [];
+
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  await Promise.all(
+    servers.splice(0).map((server) => new Promise<void>((done) => server.close(() => done()))),
+  );
+  await Promise.all(
+    directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })),
+  );
+});
+
+/* eslint-disable vitest/no-conditional-expect -- each scenario checks its distinct upload or callback outcome against the same fake-S3 boundary */
+it.each(["success", "corrupt", "lost-response", "callback-unavailable"] as const)(
+  "publishes QA evidence at the worker boundary: %s",
+  async (scenario) => {
+    const directory = await mkdtemp(join(tmpdir(), "qa-evidence-"));
+    directories.push(directory);
+    await writeFile(join(directory, "evidence.txt"), "safe evidence\n");
+    await mkdir(join(directory, "screenshots"));
+    await mkdir(join(directory, "video"));
+    await writeFile(join(directory, "screenshots", "browser.png"), "offline screenshot");
+    await writeFile(join(directory, "video", "browser.webm"), "offline video");
+    const objects = new Map<string, Buffer>();
+    const operations: string[] = [];
+
+    const server = createServer((request, response) => {
+      void (async () => {
+        const key = decodeURIComponent((request.url ?? "").split("?")[0] ?? "");
+
+        if (request.method === "PUT") {
+          const chunks: Buffer[] = [];
+
+          for await (const chunk of request) {
+            if (!Buffer.isBuffer(chunk)) {
+              throw new Error("Expected binary S3 fixture request");
+            }
+
+            chunks.push(chunk);
+          }
+
+          const data = Buffer.concat(chunks);
+          operations.push(`PUT ${key}`);
+
+          if (request.headers["if-none-match"] !== "*" || objects.has(key)) {
+            response.writeHead(412).end();
+
+            return;
+          }
+
+          objects.set(
+            key,
+            scenario === "corrupt" && key.endsWith("/evidence.txt") ? Buffer.from("bad") : data,
+          );
+
+          if (scenario === "lost-response" && key.endsWith("/evidence.txt")) {
+            request.socket.destroy();
+
+            return;
+          }
+
+          response.writeHead(200, { "content-type": "application/xml", etag: '"fake"' }).end();
+        } else if (request.method === "GET") {
+          operations.push(`GET ${key}`);
+          const data = objects.get(key);
+
+          if (!data) {
+            response.writeHead(404).end("<Error><Code>NoSuchKey</Code></Error>");
+
+            return;
+          }
+
+          response.writeHead(200, { "content-length": data.length }).end(data);
+        } else {
+          response.writeHead(405).end();
+        }
+      })().catch(() => response.writeHead(500).end());
+    });
+
+    servers.push(server);
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    const address = server.address();
+
+    if (!address || !(address instanceof Object)) {
+      throw new Error("Missing fake S3 address");
+    }
+
+    vi.stubEnv("FACTORY_QA_EVIDENCE_MODE", "s3");
+    vi.stubEnv("FACTORY_QA_EVIDENCE_BUCKET", "private-evidence");
+    vi.stubEnv("FACTORY_QA_EVIDENCE_REGION", "us-east-1");
+    vi.stubEnv("AWS_ENDPOINT_URL_S3", `http://127.0.0.1:${address.port}`);
+    vi.stubEnv("AWS_ACCESS_KEY_ID", "offline-access-key");
+    vi.stubEnv("AWS_SECRET_ACCESS_KEY", "offline-secret-key");
+    vi.stubEnv("AWS_EC2_METADATA_DISABLED", "true");
+    let callback: unknown;
+
+    const run = runQaWorker(workerInput(directory), {
+      agent: {
+        run: async () => ({
+          outcome: "blocked",
+          summary: "QA blocked.",
+          blockingReason: "QA blocked.",
+          checks: [],
+          repositories: [],
+        }),
+      },
+      quiesce: async () => {
+        operations.push("quiesce");
+      },
+      finalizeArtifacts: finalizeQaArtifacts,
+      fetch: vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+        operations.push("callback");
+        callback = JSON.parse(v.parse(v.string(), init?.body));
+
+        return new Response(null, { status: scenario === "callback-unavailable" ? 503 : 200 });
+      }),
+    });
+
+    if (scenario === "success") {
+      await run;
+      const report = parseQaReport(JSON.stringify(callback));
+      expect(report.evidencePackage.status).toBe("complete");
+
+      if (!("manifestRef" in report.evidencePackage)) {
+        throw new Error("Missing remote manifest");
+      }
+
+      expect(report.evidencePackage).not.toHaveProperty("directory");
+      const { bucket, key, sha256 } = report.evidencePackage.manifestRef;
+      expect(bucket).toBe("private-evidence");
+      expect(key).toMatch(/^qa\/task-1\/attempt-1\/[0-9a-f]{64}-[0-9a-f-]+\/manifest\.json$/);
+      const bytes = objects.get(`/private-evidence/${key}`);
+
+      if (!bytes) {
+        throw new Error("Missing published QA manifest");
+      }
+
+      expect(createHash("sha256").update(bytes).digest("hex")).toBe(sha256);
+      expect(
+        parseQaArtifactManifest(bytes.toString("utf8")).artifacts.some(
+          (artifact) => artifact.path === "evidence.txt",
+        ),
+      ).toBe(true);
+      const packaged = parseQaArtifactManifest(bytes.toString("utf8"));
+
+      for (const name of ["report.json", "report.md"] as const) {
+        const file = objects.get(`/private-evidence/${key.replace("manifest.json", name)}`);
+
+        if (!file) {
+          throw new Error(`Missing published QA report file ${name}`);
+        }
+
+        expect(packaged.reportFiles[name]).toEqual({
+          bytes: file.length,
+          sha256: createHash("sha256").update(file).digest("hex"),
+        });
+      }
+
+      expect(operations.at(-1)).toBe("callback");
+      expect(operations.indexOf(`PUT /private-evidence/${key}`)).toBeGreaterThan(
+        operations.indexOf(`GET /private-evidence/${key.replace("manifest.json", "evidence.txt")}`),
+      );
+      expect(operations.indexOf(`GET /private-evidence/${key}`)).toBeGreaterThan(
+        operations.indexOf(`PUT /private-evidence/${key}`),
+      );
+    } else if (scenario === "callback-unavailable") {
+      await expect(run).rejects.toThrow("Coordinator rejected");
+    } else {
+      await expect(run).rejects.toThrow("QA evidence");
+      const report = parseQaReport(JSON.stringify(callback));
+      expect(report.outcome).toBe("blocked");
+      expect(report.evidencePackage.status).toBe("unavailable");
+      expect(report.evidencePackage).not.toHaveProperty("manifestRef");
+      expect(operations.some((operation) => operation.endsWith("/manifest.json"))).toBe(false);
+    }
+  },
+);
+/* eslint-enable vitest/no-conditional-expect */
+
+it("retains local evidence delivery by default", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "qa-local-"));
+  directories.push(directory);
+  let callback: unknown;
+  await runQaWorker(workerInput(directory), {
+    agent: {
+      run: async () => ({
+        outcome: "blocked",
+        summary: "QA blocked.",
+        blockingReason: "QA blocked.",
+        checks: [],
+        repositories: [],
+      }),
+    },
+    quiesce: async () => undefined,
+    finalizeArtifacts: finalizeQaArtifacts,
+    fetch: vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      callback = JSON.parse(v.parse(v.string(), init?.body));
+
+      return new Response(null, { status: 200 });
+    }),
+  });
+  expect(parseQaReport(JSON.stringify(callback)).evidencePackage).toMatchObject({ directory });
+});
+
+it("rejects foreign manifest references, duplicate paths and traversal before reading evidence", () => {
+  const valid = {
+    bucket: "private-evidence",
+    key:
+      "qa/task-1/attempt-1/" +
+      "a".repeat(64) +
+      "-11111111-1111-4111-8111-111111111111/manifest.json",
+    sha256: "a".repeat(64),
+  };
+
+  expect(() => parseQaS3ManifestRef({ ...valid, key: "foreign/manifest.json" })).toThrow(
+    "Invalid format",
+  );
+  expect(() =>
+    parseQaS3ManifestRef({ ...valid, key: valid.key.replace("attempt-1", "../other") }),
+  ).toThrow("Invalid format");
+
+  const artifact = {
+    id: "other-001",
+    kind: "other",
+    path: "evidence.txt",
+    bytes: 4,
+    sha256: "b".repeat(64),
+    createdAt: "2026-04-20T10:00:00Z",
+    capturedAt: [],
+  };
+
+  const manifest = {
+    schemaVersion: 1,
+    taskId: "task-1",
+    attemptId: "attempt-1",
+    generatedAt: "2026-04-20T10:00:00Z",
+    artifacts: [artifact, artifact],
+    reportFiles: {
+      "report.json": { bytes: 2, sha256: "a".repeat(64) },
+      "report.md": { bytes: 2, sha256: "b".repeat(64) },
+    },
+  };
+
+  expect(() => parseQaArtifactManifest(JSON.stringify(manifest))).toThrow(
+    "Manifest paths, IDs and total size",
+  );
+  expect(() =>
+    parseQaArtifactManifest(
+      JSON.stringify({ ...manifest, artifacts: [{ ...artifact, path: "../secret" }] }),
+    ),
+  ).toThrow("Artifact paths must be canonical");
+});
+
+function workerInput(artifactDirectory: string): QaWorkerProcessInput {
+  return {
+    artifactDirectory,
+    authorization: { bearerToken: "offline-worker-token" },
+    runtimeSelection: { client: "local", backend: "staging" },
+    request: {
+      attemptId: "attempt-1",
+      claim: {
+        id: "queue-1",
+        taskId: "task-1",
+        workType: "qa",
+        status: "claimed",
+        claimId: "claim-1",
+        createdAt: "2026-04-20T10:00:00Z",
+        claimedAt: "2026-04-20T10:00:00Z",
+        consumedAt: null,
+        taskVersion: 1,
+      },
+      task: {
+        id: "task-1",
+        source: "notion",
+        sourceId: "page-1",
+        externalId: "TASK-1",
+        title: "Task",
+        summary: "Summary",
+        description: "Description",
+        complexity: "S",
+        taskTypes: ["Bug"],
+        pullRequests: [],
+        state: "qa_queued",
+        version: 1,
+        queueEntry: { id: "queue-1", workType: "qa" },
+        activeAttempt: null,
+        createdAt: "2026-04-20T10:00:00Z",
+        updatedAt: "2026-04-20T10:00:00Z",
+      },
+    },
+    resultUrls: {
+      passed: "http://coordinator.test/passed",
+      failed: "http://coordinator.test/failed",
+      blocked: "http://coordinator.test/blocked",
+    },
+  };
+}
