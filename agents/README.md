@@ -1,5 +1,71 @@
 # Agent launch configurations
 
+## Cloud software and EC2 QA readiness
+
+The structured task dispatcher has two explicit execution modes:
+
+- `FACTORY_EXECUTION_MODE=local` is the safe default. It preserves the local
+  software and QA process launchers; it does not start an EC2 worker.
+- `FACTORY_EXECUTION_MODE=codex-cloud-ec2` selects Codex Cloud for software and
+  one pinned EC2 slot for QA. It requires the configuration below and does not
+  automatically fall back to local software or the retained old software EC2
+  setup when a Cloud submission fails.
+
+This selection applies to structured task dispatch. The named conversational
+commands documented below remain local; they are not Cloud conversation APIs.
+
+Configure a published, accessible `FACTORY_CODEX_CLOUD_ENVIRONMENT_ID` and an
+explicit `FACTORY_CODEX_CLOUD_BASE_BRANCH`. Authenticate the Codex CLI through
+its supported login flow and GitHub through `gh`; do not copy ChatGPT credential
+files to a VM or commit credentials. A login status alone does not establish that
+the selected Cloud environment is accessible. Cloud submission is an external
+side effect: uncertain receipts are fenced rather than automatically resubmitted.
+Completion requires independently verified open PRs on the attempt-specific
+branch in approved repositories, not a task status alone.
+
+For QA, set `FACTORY_QA_WORKER_ID`, `FACTORY_QA_INSTANCE_ID`,
+`FACTORY_QA_WORKER_REGION`, and `FACTORY_QA_BOOTSTRAP_KMS_KEY_ARN`. The mailbox is
+derived as `/product/factory/workers/<worker-id>/bootstrap`; the worker ID and IAM
+policy must match. Require `FACTORY_WORKER_TRANSPORT=work-order`, a private
+CA-trusted `FACTORY_WORKER_URL` HTTPS origin, and the HTTPS listener's port,
+certificate, and key. Management HTTP stays loopback-only. EC2 `running` is not
+worker readiness: the worker must authenticate and acknowledge the exact lease.
+Accepted results alone do not authorize stopping the host; same-boot cleanup
+acknowledgement is also required.
+
+Set `FACTORY_QA_EVIDENCE_MODE=s3`, `FACTORY_QA_EVIDENCE_BUCKET`, and
+`FACTORY_QA_EVIDENCE_REGION` on both coordinator and QA worker. Credentials use
+the standard AWS chain. The worker uploads artifacts and reports before the
+manifest; the coordinator checks the namespace, manifest and object hashes,
+lengths, and uploaded report's agreement with the callback before accepting
+completion. A passing callback cannot use unavailable or incomplete evidence.
+The draft assumes a fresh unversioned bucket; enabling versioning also requires
+reviewed object-version read permissions and noncurrent-version retention.
+
+### Local validation without launching AWS
+
+The CLI does not load `.env` automatically. Keep `.env.example`'s `local`
+defaults for ordinary local runs. The real-process integration tests provide
+their own synthetic credentials, loopback AWS endpoints, and fake Cloud/GitHub
+executables; do not substitute live credentials or enable production remote
+mode merely to run them.
+
+```sh
+pnpm check
+pnpm exec vitest run src/dispatcher/codex-cloud-dispatcher.integration.test.ts
+pnpm exec playwright test tests/api/qa-ec2-control-plane.spec.ts \
+  tests/api/qa-remote-evidence.spec.ts --project=api --workers=1 --retries=0
+```
+
+These checks prove deterministic local boundaries, not Cloud access or an AWS
+deployment. The infrastructure repository's `AWS/factory-worker-slot-offline.md`
+lists the remaining image, authentication, private DNS/TLS, IAM/KMS, credential
+delivery, evidence retention, and clean-stop gates. Its Terraform draft is
+review-only: initial apply starts a running, billable QA instance. No apply or
+live Cloud task is part of offline verification.
+
+## Named local agents
+
 Each named agent uses `<name>.json` from this directory. The factory reads and validates the
 file when a new invocation starts; changes do not affect a run already in progress. Set
 `FACTORY_AGENT_CONFIG_ROOT` to use a different authoritative directory. Changing an isolated
@@ -249,6 +315,119 @@ timings measure prepared-host startup **once**, not an availability target,
 real task execution, or safe automatic reuse. A retained worker still needs
 an exclusive instance lease, credential handoff, verified cleanup/stop, and
 the private coordinator connection.
+
+## Offline reusable-worker lease boundary
+
+The `reusable_workers` SQLite record binds one logical worker and pinned EC2
+instance ID to an attempt and increasing lease generation. Reserving a queued
+work order and changing that worker from `stopped` to `starting` share one
+transaction; a coordinator restart cannot forget the start intent or assign
+the same worker again. A matching new boot ID moves it to `running`. An
+accepted task result **does not free the host**: matching-boot cleanup
+acknowledgement records stop intent, and the caller must independently verify
+that the pinned EC2 instance is stopped before clearing the lease. Unknown
+starts, unexpected boots, and interrupted work remain quarantined, with late
+callbacks fenced. The process-level synthetic
+`tests/api/worker-lease.spec.ts` attaches a nonsecret restart receipt.
+
+This is an **offline lease and HTTPS contract**, not a production EC2 launcher
+or proof that an instance stopped. The authenticated boot/cleanup routes below
+accept attempt-token claims, but there is no real worker boot service, actual
+EC2-state observer, retained worker, or automated recovery of an interrupted
+workspace. Do not call the stop-confirm method from a task-result callback
+or use this record to dispatch real remote work until those boundaries have
+separate verification.
+
+## Offline SSM worker bootstrap contract
+
+`src/worker/ssm-bootstrap.ts` defines one fixed Parameter Store path per
+worker: `/product/factory/workers/<worker-id>/bootstrap`. Publishing requires
+an explicit KMS **key ARN** and writes a `SecureString`
+containing only `{attemptId, bearerToken}`; task data remains behind the
+authenticated HTTPS work-order GET. The host reads only the current parameter
+with decryption. After an independently confirmed stop, the coordinator
+overwrites the slot with an inactive marker, not a new task, and cannot clear
+the lease unless the returned SSM version is newer than the active version.
+Boot acknowledgement must present a matching, durably recorded published
+version; an unrecorded write or mismatch quarantines the attempt. The mailbox
+owns an SSM client with retries disabled for non-idempotent writes, even if
+the supplied client configuration includes a retry strategy. Unknown SSM
+writes must leave the lease held until reconciled, never trigger a blind retry
+or reassignment. Worker IDs use the same restricted format at lease
+registration and in the fixed parameter name; reject an invalid ID before
+reserving work.
+
+The synthetic `tests/api/worker-bootstrap.spec.ts` exercises the real SSM
+SDK against a loopback fake endpoint and attaches a **nonsecret** receipt. It
+does not call AWS, create a CMK, or verify that an ARN identifies a
+customer-managed rather than AWS-managed key. Provisioning must establish
+dedicated CMK ownership and its IAM/KMS policy. Overwriting a `SecureString`
+does **not** erase older versions: future worker IAM must deny
+`GetParameterHistory`, and the coordinator must review stale-slot recovery
+and retention before deployment. The SDK mailbox is not wired to an EC2
+launcher or a real worker boot service; no worker can run a remote job from
+this contract yet.
+
+## Offline worker lifecycle HTTPS boundary
+
+Only the restricted worker HTTPS listener accepts
+`POST /tasks/:taskId/:workType-attempts/:attemptId/boot` with
+`{workerId, bootId, bootstrapVersion}` and
+`POST /tasks/:taskId/:workType-attempts/:attemptId/cleanup` with
+`{workerId, bootId}` (`workType` is `software` or `qa`). Both require the
+matching task/attempt/work-type bearer token and a current matching worker
+lease. The coordinator derives the lease generation from SQLite rather than
+accepting a worker-supplied generation. Boot acknowledgement requires the
+recorded mailbox version; a mismatch quarantines the attempt. Cleanup
+acknowledgement only records stop intent after an accepted result for that
+attempt and a cleanup claim matching the acknowledged boot ID; it does not
+release the worker. The result callback itself carries **no boot identity**:
+a token holder can submit a result before boot acknowledgement, so this
+contract does not establish that the result came from the reported boot.
+The required `tests/api/worker-lifecycle.spec.ts` exercises these routes through
+a real coordinator and synthetic HTTPS worker process with a nonsecret receipt.
+
+These messages are claims by whoever holds the attempt token, not hardware
+attestation or proof that files were deleted. The boot runtime and injected
+start/stop coordinators below are **not installed** on a retained worker or
+wired into `src/api/main.ts`: there is no live EC2 adapter, verified remote
+workspace-cleanliness evidence, independent live stop observation or automatic
+interrupted-workspace recovery. Do not assign remote jobs or call
+`confirmReusableWorkerStopped` from a cleanup callback.
+
+## Offline stopped-worker cycle
+
+`ReusableWorkerStartCoordinator.startNext` reserves the worker and pinned work
+order, publishes `{attemptId, bearerToken}` to its fixed SSM mailbox, records
+the returned version and asks an **injected** control plane to start the pinned
+instance. Unknown SSM/Start responses quarantine instead of releasing a
+reservation or retrying blindly. `runReusableWorker` is a one-attempt boot
+runtime: it reads that slot, verifies TLS when fetching the work order, sends
+boot acknowledgement, runs the existing software or QA child, then sends
+cleanup acknowledgement only after normal child completion. Its process
+entrypoint accepts static worker ID and coordinator HTTPS origin; bearer tokens
+are read from SSM, not passed as command-line arguments.
+
+The worker HTTPS listener can optionally hand a **newly accepted** cleanup
+acknowledgement to `ReusableWorkerStopCoordinator` after flushing its response.
+That coordinator requests one Stop for the pinned instance, independently
+describes it as stopped, writes a newer inactive mailbox marker, and only then
+releases the lease. Recovery observes the instance read-only; an old `stopping`
+lease must not be used to replay Stop after coordinator restart because there
+is no durable “Stop sent” record. A failed or ambiguous operation holds or
+quarantines the lease for manual reconciliation.
+
+The required `tests/api/reusable-worker-cycle.spec.ts` composes these real
+factory components with **fake local SSM and EC2 responses**. Its nonsecret
+receipt shows two separate synthetic software attempts using the same
+instance ID, increasing lease generations and an inactive mailbox between
+attempts. Separate required process tests cover uncertain start, rejected
+boot, interrupted child, stop observation and HTTPS callback routing. This
+proves an offline protocol, **not** a live worker, a true EC2 stopped state,
+clean-workspace attestation, result-to-boot provenance, or deployed IAM/TLS.
+The current `src/api/main.ts` still selects local launchers; enabling remote
+dispatch requires a separately reviewed AWS adapter, host installation and
+deployment plan. No AWS interactions belong to these offline tests.
 
 ## Coordinator deployment drain
 

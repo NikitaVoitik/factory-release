@@ -29,8 +29,57 @@ import { CoordinatorRunner } from "../coordinator/coordinator-runner.ts";
 import { createDeploymentControlServer, DeploymentDrain } from "../coordinator/deployment-drain.ts";
 import { createNotionPollingConfig } from "../config-values.ts";
 import { S3SessionStore } from "../conversation/s3-session-store.ts";
+import { S3QaEvidenceVerifier } from "../worker/qa-evidence-verifier.ts";
+import { CodexCloudDispatcher } from "../dispatcher/codex-cloud-dispatcher.ts";
+import { Ec2WorkerControlPlane } from "../dispatcher/ec2-worker-control-plane.ts";
+import { QaReusableWorkerDispatcher } from "../dispatcher/qa-reusable-worker-dispatcher.ts";
+import { ReusableWorkerStartCoordinator } from "../dispatcher/reusable-worker-start-coordinator.ts";
+import { ReusableWorkerStopCoordinator } from "../dispatcher/reusable-worker-stop-coordinator.ts";
+import { WorkerBootstrapMailbox } from "../worker/ssm-bootstrap.ts";
+import { requireReusableWorkerId } from "../reusable-worker-id.ts";
 
 loadDotenv({ quiet: true });
+
+const executionMode = process.env.FACTORY_EXECUTION_MODE ?? "local";
+
+if (executionMode !== "local" && executionMode !== "codex-cloud-ec2") {
+  throw new Error("FACTORY_EXECUTION_MODE must be local or codex-cloud-ec2");
+}
+
+function requiredRemoteSetting(name: string): string {
+  const value = process.env[name]?.trim();
+
+  if (!value) {
+    throw new Error(`Codex Cloud / EC2 mode requires ${name}`);
+  }
+
+  return value;
+}
+
+const remoteConfig =
+  executionMode === "codex-cloud-ec2"
+    ? {
+        environmentId: requiredRemoteSetting("FACTORY_CODEX_CLOUD_ENVIRONMENT_ID"),
+        baseBranch: requiredRemoteSetting("FACTORY_CODEX_CLOUD_BASE_BRANCH"),
+        workerId: requiredRemoteSetting("FACTORY_QA_WORKER_ID"),
+        instanceId: requiredRemoteSetting("FACTORY_QA_INSTANCE_ID"),
+        region: requiredRemoteSetting("FACTORY_QA_WORKER_REGION"),
+        keyArn: requiredRemoteSetting("FACTORY_QA_BOOTSTRAP_KMS_KEY_ARN"),
+      }
+    : undefined;
+
+if (remoteConfig) {
+  requireReusableWorkerId(remoteConfig.workerId);
+
+  if (
+    !/^i-[a-f0-9]{8}(?:[a-f0-9]{9})?$/u.test(remoteConfig.instanceId) ||
+    !/^arn:aws(?:-us-gov|-cn)?:kms:[a-z0-9-]+:[0-9]{12}:key\/[a-zA-Z0-9-]+$/u.test(
+      remoteConfig.keyArn,
+    )
+  ) {
+    throw new Error("Codex Cloud / EC2 mode requires a pinned EC2 instance and KMS key ARN");
+  }
+}
 
 class UnsupportedWorkerLauncher implements WorkerLauncher {
   private readonly workType: string;
@@ -159,6 +208,37 @@ if (workOrderUrl && process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0") {
   throw new Error("Work-order transport requires TLS certificate verification");
 }
 
+const qaEvidenceMode = process.env.FACTORY_QA_EVIDENCE_MODE ?? "local";
+
+if (qaEvidenceMode !== "local" && qaEvidenceMode !== "s3") {
+  throw new Error("FACTORY_QA_EVIDENCE_MODE must be local or s3");
+}
+
+const qaEvidenceBucket = process.env.FACTORY_QA_EVIDENCE_BUCKET;
+
+const qaEvidenceRegion = process.env.FACTORY_QA_EVIDENCE_REGION;
+
+if (
+  qaEvidenceMode === "s3" &&
+  (!qaEvidenceBucket || !qaEvidenceRegion || workerHttpsPort === undefined)
+) {
+  throw new Error("Remote QA evidence requires a bucket, region and worker HTTPS listener");
+}
+
+if (remoteConfig && (workerTransport !== "work-order" || qaEvidenceMode !== "s3")) {
+  throw new Error("Codex Cloud / EC2 mode requires work-order HTTPS transport and S3 QA evidence");
+}
+
+const qaEvidenceClient =
+  qaEvidenceMode === "s3" && qaEvidenceRegion
+    ? new S3Client({ region: qaEvidenceRegion, forcePathStyle: true, maxAttempts: 1 })
+    : undefined;
+
+const qaEvidenceVerifier =
+  qaEvidenceClient && qaEvidenceBucket
+    ? new S3QaEvidenceVerifier(qaEvidenceBucket, qaEvidenceClient)
+    : undefined;
+
 const database = openFactoryDatabase(databasePath);
 
 const store = new TaskStore(database);
@@ -186,7 +266,7 @@ const notion = notionConfig.token
   : undefined;
 
 const softwareLauncher =
-  softwareWorkspaceRoot || softwareAgentExecutable
+  !remoteConfig && (softwareWorkspaceRoot || softwareAgentExecutable)
     ? new LocalSoftwareProcessLauncher(
         process.execPath,
         [fileURLToPath(new URL("../worker/software-worker-main.ts", import.meta.url))],
@@ -207,7 +287,7 @@ const softwareLauncher =
     : new UnsupportedWorkerLauncher("software");
 
 const qaLauncher =
-  qaWorkspaceRoot || qaAgentExecutable
+  !remoteConfig && (qaWorkspaceRoot || qaAgentExecutable)
     ? new LocalQaProcessLauncher(
         process.execPath,
         [fileURLToPath(new URL("../worker/qa-worker-main.ts", import.meta.url))],
@@ -225,12 +305,70 @@ const qaLauncher =
       )
     : new UnsupportedWorkerLauncher("QA");
 
-const dispatcher =
-  softwareWorkspaceRoot || softwareAgentExecutable || qaWorkspaceRoot || qaAgentExecutable
+const localDispatcher =
+  !remoteConfig &&
+  (softwareWorkspaceRoot || softwareAgentExecutable || qaWorkspaceRoot || qaAgentExecutable)
     ? workOrderUrl
       ? new WorkOrderDispatcher(store, softwareLauncher, qaLauncher)
       : new LocalDispatcher(store, softwareLauncher, qaLauncher)
     : undefined;
+
+const controlPlane = remoteConfig
+  ? new Ec2WorkerControlPlane(remoteConfig.instanceId, { region: remoteConfig.region })
+  : undefined;
+
+const bootstrapMailbox = remoteConfig
+  ? new WorkerBootstrapMailbox({ region: remoteConfig.region })
+  : undefined;
+
+const stopCoordinator =
+  remoteConfig && controlPlane && bootstrapMailbox
+    ? new ReusableWorkerStopCoordinator(store, {
+        stopInstance: (instanceId) => controlPlane.stopInstance(instanceId),
+        describeInstance: (instanceId) => controlPlane.describeInstance(instanceId),
+        mailbox: bootstrapMailbox,
+        keyArn: remoteConfig.keyArn,
+      })
+    : undefined;
+
+const remoteQa =
+  remoteConfig && controlPlane && bootstrapMailbox && stopCoordinator
+    ? new QaReusableWorkerDispatcher(
+        store,
+        remoteConfig.workerId,
+        remoteConfig.instanceId,
+        new ReusableWorkerStartCoordinator(
+          store,
+          bootstrapMailbox,
+          controlPlane,
+          remoteConfig.keyArn,
+        ),
+        stopCoordinator,
+        controlPlane,
+      )
+    : undefined;
+
+const cloudDispatcher =
+  remoteConfig && remoteQa
+    ? new CodexCloudDispatcher(store, {
+        environmentId: remoteConfig.environmentId,
+        baseBranch: remoteConfig.baseBranch,
+        qaDispatcher: remoteQa,
+        codexExecutable: process.env.FACTORY_CODEX_EXECUTABLE,
+        githubExecutable: process.env.FACTORY_GITHUB_EXECUTABLE,
+      })
+    : undefined;
+
+const dispatcher =
+  remoteQa && cloudDispatcher
+    ? {
+        async dispatchNext() {
+          await remoteQa.reconcile();
+
+          return cloudDispatcher.dispatchNext();
+        },
+      }
+    : localDispatcher;
 
 const bucket = process.env.FACTORY_AGENT_SESSION_BUCKET;
 
@@ -246,10 +384,10 @@ const turns =
       )
     : undefined;
 
-const drain = new DeploymentDrain(
-  database,
-  dispatcher,
-  () => softwareLauncher.activeWorkerCount() + qaLauncher.activeWorkerCount(),
+const drain = new DeploymentDrain(database, dispatcher, () =>
+  remoteQa
+    ? remoteQa.activeWorkerCount()
+    : softwareLauncher.activeWorkerCount() + qaLauncher.activeWorkerCount(),
 );
 
 const runner = dispatcher
@@ -272,9 +410,15 @@ const server = turns
       dispatcher ? drain : undefined,
       notion,
       () => runner?.wake(),
+      qaEvidenceVerifier,
     )
-  : createCoordinatorServer(store, undefined, dispatcher ? drain : undefined, notion, () =>
-      runner?.wake(),
+  : createCoordinatorServer(
+      store,
+      undefined,
+      dispatcher ? drain : undefined,
+      notion,
+      () => runner?.wake(),
+      qaEvidenceVerifier,
     );
 
 const deploymentServer =
@@ -291,6 +435,13 @@ const workerHttpsServer =
           key: readFileSync(workerTlsKeyPath),
         },
         () => runner?.wake(),
+        remoteQa
+          ? async (lease) => {
+              await remoteQa.onCleanupAcknowledged(lease);
+              runner?.wake();
+            }
+          : undefined,
+        qaEvidenceVerifier,
       )
     : undefined;
 
@@ -314,4 +465,7 @@ server.once("close", () => {
   deploymentServer?.close();
   workerHttpsServer?.close();
   sessionClient?.destroy();
+  qaEvidenceClient?.destroy();
+  controlPlane?.destroy();
+  bootstrapMailbox?.destroy();
 });

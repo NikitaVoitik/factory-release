@@ -308,7 +308,7 @@ describe("QA reports", () => {
           evidencePackage: { ...unavailable, directory: "/unsafe" },
         }),
       ),
-    ).toThrow("Invalid key");
+    ).toThrow("Invalid type");
   });
 });
 

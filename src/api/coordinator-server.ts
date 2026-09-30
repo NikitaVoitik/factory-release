@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { text } from "node:stream/consumers";
+import { isDeepStrictEqual } from "node:util";
 import * as v from "valibot";
 import type { DispatchResult, Dispatcher, LaunchRequest } from "../dispatcher/local-dispatcher.ts";
 import type { NotionTaskSource } from "../notion/notion-task-source.ts";
@@ -13,6 +14,7 @@ import type {
 import type { Task } from "../task.ts";
 import { PULL_REQUEST_REFERENCE_SCHEMA, TASK_INPUT_SCHEMA } from "../tasks/task-input.ts";
 import { taskBranch } from "../worker/git-repository.ts";
+import type { QaEvidenceVerifier } from "../worker/qa-evidence-verifier.ts";
 import { parseQaReport } from "../worker/qa-report.ts";
 
 type CreateId = () => string;
@@ -34,6 +36,7 @@ export function createCoordinatorServer(
   dispatcher?: Dispatcher,
   notionTaskSource?: NotionTaskSource,
   stateChanged: StateChanged = () => undefined,
+  qaEvidenceVerifier?: QaEvidenceVerifier,
 ): Server {
   return createServer((request, response) => {
     void handleRequest(
@@ -44,6 +47,7 @@ export function createCoordinatorServer(
       dispatcher,
       notionTaskSource,
       stateChanged,
+      qaEvidenceVerifier,
     );
   });
 }
@@ -56,6 +60,7 @@ export async function handleRequest(
   dispatcher: Dispatcher | undefined,
   notionTaskSource: NotionTaskSource | undefined,
   stateChanged: StateChanged,
+  qaEvidenceVerifier?: QaEvidenceVerifier,
 ): Promise<void> {
   try {
     const url = new URL(request.url ?? "/", "http://coordinator.local");
@@ -212,6 +217,30 @@ export async function handleRequest(
         sendJson(response, 400, { error: "invalid_qa_report" });
 
         return;
+      }
+
+      const previous = store.getQaReport(qaResult.taskId, qaResult.attemptId);
+
+      const replay = previous !== null && isDeepStrictEqual(previous.report, report);
+
+      if (qaEvidenceVerifier && !replay) {
+        let verified: boolean;
+
+        try {
+          verified = await qaEvidenceVerifier.verify(qaResult.taskId, qaResult.attemptId, report);
+        } catch {
+          // A failed S3 read is not evidence that a remote upload is sound.
+          // Keep the attempt running; do not log provider responses or payloads.
+          sendJson(response, 503, { error: "qa_evidence_unavailable" });
+
+          return;
+        }
+
+        if (!verified) {
+          sendJson(response, 409, { error: "invalid_qa_evidence" });
+
+          return;
+        }
       }
 
       const result = store.finishQaAttempt(qaResult.taskId, qaResult.attemptId, report);
