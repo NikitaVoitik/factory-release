@@ -8,6 +8,12 @@ import type { SoftwareRepositoryName } from "../tasks/repositories.ts";
 
 const NOTION_VERSION = "2025-09-03";
 
+// Documented rejecting Notion statuses, not a blanket "all 4xx are safe" rule.
+// Request timeout (408), unknown statuses and server failures remain uncertain.
+const NO_WRITE_HTTP_STATUSES = new Set([400, 401, 403, 404, 409, 429]);
+
+export class NotionNoWriteError extends Error {}
+
 const RICH_TEXT_SCHEMA = v.object({
   plain_text: v.string(),
 });
@@ -73,6 +79,17 @@ const BLOCK_SCHEMA = v.object({
 
 const BLOCK_PAGE_SCHEMA = v.object({
   results: v.array(BLOCK_SCHEMA),
+  has_more: v.boolean(),
+  next_cursor: v.nullable(v.string()),
+});
+
+const COMMENT_SCHEMA = v.object({
+  id: v.pipe(v.string(), v.nonEmpty()),
+  rich_text: v.array(RICH_TEXT_SCHEMA),
+});
+
+const COMMENT_PAGE_SCHEMA = v.object({
+  results: v.array(COMMENT_SCHEMA),
   has_more: v.boolean(),
   next_cursor: v.nullable(v.string()),
 });
@@ -233,6 +250,60 @@ export class NotionApiTaskSource implements NotionTaskSource {
         },
       }),
     });
+  }
+
+  async hasExactQaEvidenceComment(pageId: string, expectedText: string): Promise<boolean> {
+    let cursor: string | null = null;
+    const seen = new Set<string>();
+
+    for (let pageNumber = 0; pageNumber < 10; pageNumber += 1) {
+      const query = new URLSearchParams({ block_id: pageId, page_size: "100" });
+
+      if (cursor) {
+        query.set("start_cursor", cursor);
+      }
+
+      const page = v.parse(
+        v.pipe(v.string(), v.parseJson(), COMMENT_PAGE_SCHEMA),
+        // eslint-disable-next-line no-await-in-loop -- bounded Notion cursor traversal
+        await this.request(`/v1/comments?${query}`),
+      );
+
+      if (page.results.some((comment) => text(comment.rich_text) === expectedText)) {
+        return true;
+      }
+
+      if (!page.has_more) {
+        return false;
+      }
+
+      if (!page.next_cursor || seen.has(page.next_cursor)) {
+        throw new Error("Notion comment pagination has no advancing cursor");
+      }
+
+      seen.add(page.next_cursor);
+      cursor = page.next_cursor;
+    }
+
+    throw new Error("Notion QA evidence corroboration exceeded 10 comment pages");
+  }
+
+  async postQaEvidenceComment(pageId: string, expectedText: string): Promise<void> {
+    const comment = v.parse(
+      v.pipe(v.string(), v.parseJson(), COMMENT_SCHEMA),
+      await this.request("/v1/comments", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          parent: { page_id: pageId },
+          rich_text: [{ type: "text", text: { content: expectedText } }],
+        }),
+      }),
+    );
+
+    if (text(comment.rich_text) !== expectedText) {
+      throw new Error("Notion did not acknowledge the exact QA evidence comment");
+    }
   }
 
   private async readPageMarkdown(pageId: string, fallback: string): Promise<string> {
@@ -434,7 +505,7 @@ export class NotionApiTaskSource implements NotionTaskSource {
     const now = this.readClock();
 
     if (now < this.nextAllowedRequestAt) {
-      throw new Error(
+      throw new NotionNoWriteError(
         `Notion requests are rate limited until ${new Date(this.nextAllowedRequestAt).toISOString()}`,
       );
     }
@@ -452,6 +523,10 @@ export class NotionApiTaskSource implements NotionTaskSource {
     if (!response.ok) {
       if (response.status === 429) {
         this.nextAllowedRequestAt = retryAfterTime(response.headers.get("retry-after"), now);
+      }
+
+      if (NO_WRITE_HTTP_STATUSES.has(response.status)) {
+        throw new NotionNoWriteError(`Notion returned ${response.status} for ${path}`);
       }
 
       throw new Error(`Notion returned ${response.status} for ${path}`);

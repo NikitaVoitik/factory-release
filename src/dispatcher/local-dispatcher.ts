@@ -3,12 +3,14 @@ import { createAttemptCredential, digestAttemptCredential } from "../attempt-cre
 import { type QueueClaim, type TaskStore } from "../persistence/task-store.ts";
 import type { Task } from "../task.ts";
 import type { QaReport } from "../worker/qa-report.ts";
+import type { QaEvidenceLink } from "../notion/qa-evidence-delivery.ts";
 
 export interface LaunchRequest {
   readonly claim: QueueClaim;
   readonly attemptId: string;
   readonly task: Task;
   readonly qaReport?: QaReport | null;
+  readonly qaEvidence?: QaEvidenceLink | null;
 }
 
 export interface WorkerHandle {
@@ -49,7 +51,10 @@ export type DispatchResult =
     };
 
 export interface Dispatcher {
-  dispatchNext(): Promise<DispatchResult>;
+  /** Settle existing work without admitting a new reservation. */
+  reconcile?(): Promise<void>;
+  /** Admission is checked again after asynchronous preflight, before reservation. */
+  dispatchNext(canAdmit?: () => boolean): Promise<DispatchResult>;
 }
 
 type CreateId = () => string;
@@ -111,6 +116,7 @@ export class LocalDispatcher {
             claim.workType === "software"
               ? (this.store.getLatestQaReport(task.id)?.report ?? null)
               : null,
+          qaEvidence: this.store.getLatestQaEvidenceLink(task.id),
         },
         { bearerToken },
       );

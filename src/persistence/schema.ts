@@ -294,6 +294,19 @@ export const qaReports = sqliteTable(
   (table) => [index("qa_reports_by_task").on(table.taskId, table.createdAt)],
 );
 
+export const notionQaEvidenceComments = sqliteTable("notion_qa_evidence_comments", {
+  attemptId: text("attempt_id")
+    .primaryKey()
+    .references(() => qaReports.attemptId),
+  taskId: text("task_id")
+    .notNull()
+    .references(() => tasks.id),
+  pageId: text("page_id").notNull(),
+  url: text().notNull(),
+  postIntentToken: text("post_intent_token"),
+  deliveredAt: text("delivered_at"),
+});
+
 export const transitions = sqliteTable(
   "transitions",
   {

@@ -1,0 +1,191 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { expect, test } from "vitest";
+import * as v from "valibot";
+import { digestAttemptCredential } from "../attempt-credential.ts";
+import { openFactoryDatabase } from "../persistence/database.ts";
+import { TaskStore } from "../persistence/task-store.ts";
+import { NotionApiTaskSource } from "./notion-task-source.ts";
+import { NotionQaEvidenceDelivery } from "./qa-evidence-delivery.ts";
+
+const COMMENT_POST = v.object({
+  parent: v.object({ page_id: v.string() }),
+  rich_text: v.array(v.object({ text: v.object({ content: v.string() }) })),
+});
+
+// Separate regression owner for transport liveness: the existing primary proof
+// covers lost-response corroboration, but cannot catch definitely rejected writes
+// becoming permanently uncertain. No new production injection seams are needed.
+test.each([
+  "local-throttle",
+  "http-429",
+  "http-403",
+  "network-loss",
+  "http-500",
+  "http-408",
+  "invalid-success",
+] as const)(
+  "comment delivery distinguishes safe recovery from uncertainty: %s",
+  async (scenario) => {
+    const database = openFactoryDatabase(":memory:");
+    const store = new TaskStore(database);
+    const errors: Error[] = [];
+    const comments: Array<{ id: string; rich_text: Array<{ plain_text: string }> }> = [];
+    let now = 1_000;
+    let recovered = false;
+    let postRequests = 0;
+    let throttleRequests = 0;
+
+    const source = new NotionApiTaskSource(
+      "synthetic-token",
+      async (_url, init) => {
+        if (init?.method === "PATCH") {
+          throttleRequests += 1;
+
+          return new Response("synthetic-private-body", {
+            status: 429,
+            headers: { "retry-after": "1" },
+          });
+        }
+
+        if (init?.method !== "POST") {
+          if (scenario === "local-throttle" && !recovered && throttleRequests === 0) {
+            // A concurrent status request establishes a shared throttle after the
+            // comment read started but before delivery can send its comment POST.
+            // eslint-disable-next-line vitest/no-conditional-expect -- only this scenario injects the concurrent throttle and must establish its actual rejection
+            await expect(source.updateStatus("synthetic-page", "QA Passed")).rejects.toThrow(
+              "Notion returned 429",
+            );
+          }
+
+          return Response.json({ results: comments, has_more: false, next_cursor: null });
+        }
+
+        postRequests += 1;
+        const body = v.parse(COMMENT_POST, JSON.parse(v.parse(v.string(), init.body)));
+
+        const comment = {
+          id: "synthetic-comment",
+          rich_text: body.rich_text.map((part) => ({ plain_text: part.text.content })),
+        };
+
+        if (!recovered) {
+          switch (scenario) {
+            case "http-429":
+              return new Response("synthetic-private-body", {
+                status: 429,
+                headers: { "retry-after": "1" },
+              });
+            case "http-403":
+              return new Response("synthetic-private-body", { status: 403 });
+            case "network-loss":
+              throw new Error("synthetic-private-network-details");
+            case "http-500":
+              return new Response("synthetic-private-body", { status: 500 });
+            case "http-408":
+              return new Response("synthetic-private-body", { status: 408 });
+            case "invalid-success":
+              return Response.json({ id: "synthetic-comment", rich_text: [] });
+            case "local-throttle":
+              throw new Error("The locally throttled POST must never reach fetch");
+          }
+        }
+
+        comments.push(comment);
+
+        return Response.json(comment);
+      },
+      undefined,
+      undefined,
+      () => now,
+    );
+
+    try {
+      const accepted = store.acceptNotionTrigger(
+        {
+          source: "notion",
+          sourceId: "synthetic-page",
+          externalId: "ECM-17",
+          title: "Synthetic rejection recovery",
+          description: "Synthetic transport-only evidence",
+          complexity: "S",
+          taskTypes: [],
+        },
+        "In QA",
+        "2026-10-01T10:00:00Z",
+      );
+
+      if (accepted.outcome !== "accepted") {
+        throw new Error("Expected accepted task");
+      }
+
+      const snapshot = store.reserveNextWorkOrder(
+        "qa-recovery",
+        digestAttemptCredential("synthetic-worker"),
+      );
+
+      if (!snapshot) {
+        throw new Error("Expected QA work order");
+      }
+
+      expect(
+        store.finishQaAttempt(snapshot.task.id, snapshot.attemptId, {
+          outcome: "blocked",
+          summary: "Synthetic blocked result",
+          blockingReason: "Synthetic boundary",
+          checks: [],
+          repositories: [],
+          evidencePackage: {
+            status: "complete",
+            warnings: [],
+            manifestRef: {
+              bucket: "synthetic-evidence",
+              key: `qa/${snapshot.task.id}/${snapshot.attemptId}/${"a".repeat(64)}-11111111-1111-4111-8111-111111111111/manifest.json`,
+              sha256: "a".repeat(64),
+            },
+          },
+        }).accepted,
+      ).toBe(true);
+
+      const delivery = () =>
+        new NotionQaEvidenceDelivery(
+          store,
+          source,
+          { bucket: "synthetic-evidence", origin: "https://evidence.example" },
+          (error) => errors.push(error),
+        );
+
+      await delivery().sync();
+      expect(postRequests).toBe(scenario === "local-throttle" ? 0 : 1);
+      expect(
+        store.getQaEvidenceComment(snapshot.task.id, snapshot.attemptId)?.deliveredAt,
+      ).toBeNull();
+      recovered = true;
+      now += 1_001; // Controlled clock advancement, not a sleep or retry loop.
+
+      // Two coordinators compete after recovery; only one may own a new POST.
+      await Promise.all([delivery().sync(), delivery().sync()]);
+      const definitelyRejected = ["local-throttle", "http-429", "http-403"].includes(scenario);
+
+      expect(comments).toHaveLength(definitelyRejected ? 1 : 0);
+      expect(postRequests).toBe(definitelyRejected && scenario !== "local-throttle" ? 2 : 1);
+      expect(
+        Boolean(store.getQaEvidenceComment(snapshot.task.id, snapshot.attemptId)?.deliveredAt),
+      ).toBe(definitelyRejected);
+      expect(errors.map((error) => error.message).join("\n")).not.toContain("synthetic-private");
+
+      const receiptDirectory = join(process.cwd(), "test-results", "notion-qa-evidence");
+      await mkdir(receiptDirectory, { recursive: true });
+      await writeFile(
+        join(receiptDirectory, `recovery-${scenario}.json`),
+        JSON.stringify(
+          { scenario, definitelyRejected, postRequests, acknowledgedComments: comments.length },
+          null,
+          2,
+        ),
+      );
+    } finally {
+      database.$client.close();
+    }
+  },
+);

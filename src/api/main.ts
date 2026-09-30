@@ -21,6 +21,10 @@ import {
 import { LocalQaProcessLauncher } from "../dispatcher/local-qa-process-launcher.ts";
 import { LocalSoftwareProcessLauncher } from "../dispatcher/local-software-process-launcher.ts";
 import { NotionApiTaskSource } from "../notion/notion-task-source.ts";
+import {
+  createQaEvidenceDownloadConfig,
+  NotionQaEvidenceDelivery,
+} from "../notion/qa-evidence-delivery.ts";
 import { openFactoryDatabase } from "../persistence/database.ts";
 import { ConversationStore } from "../persistence/conversation-store.ts";
 import { TaskStore } from "../persistence/task-store.ts";
@@ -218,6 +222,19 @@ const qaEvidenceBucket = process.env.FACTORY_QA_EVIDENCE_BUCKET;
 
 const qaEvidenceRegion = process.env.FACTORY_QA_EVIDENCE_REGION;
 
+const qaEvidenceDownload = createQaEvidenceDownloadConfig();
+
+if (
+  qaEvidenceDownload &&
+  (qaEvidenceMode !== "s3" ||
+    qaEvidenceDownload.bucket !== qaEvidenceBucket ||
+    !process.env.NOTION_ACCESS_TOKEN?.trim())
+) {
+  throw new Error(
+    "QA evidence download requires verified S3 evidence mode, its matching bucket and Notion integration",
+  );
+}
+
 if (
   qaEvidenceMode === "s3" &&
   (!qaEvidenceBucket || !qaEvidenceRegion || workerHttpsPort === undefined)
@@ -264,6 +281,11 @@ const notionConfig = createNotionPollingConfig();
 const notion = notionConfig.token
   ? new NotionApiTaskSource(notionConfig.token, fetch, undefined, notionConfig.dataSourceId)
   : undefined;
+
+const qaEvidenceDelivery =
+  qaEvidenceDownload && notion
+    ? new NotionQaEvidenceDelivery(store, notion, qaEvidenceDownload, console.error)
+    : undefined;
 
 const softwareLauncher =
   !remoteConfig && (softwareWorkspaceRoot || softwareAgentExecutable)
@@ -359,16 +381,7 @@ const cloudDispatcher =
       })
     : undefined;
 
-const dispatcher =
-  remoteQa && cloudDispatcher
-    ? {
-        async dispatchNext() {
-          await remoteQa.reconcile();
-
-          return cloudDispatcher.dispatchNext();
-        },
-      }
-    : localDispatcher;
+const dispatcher = cloudDispatcher ?? localDispatcher;
 
 const bucket = process.env.FACTORY_AGENT_SESSION_BUCKET;
 
@@ -390,17 +403,20 @@ const drain = new DeploymentDrain(database, dispatcher, () =>
     : softwareLauncher.activeWorkerCount() + qaLauncher.activeWorkerCount(),
 );
 
-const runner = dispatcher
-  ? new CoordinatorRunner(
-      store,
-      drain,
-      notion,
-      console.error,
-      1_000,
-      notion,
-      notionConfig.intervalMs,
-    )
-  : undefined;
+const runner =
+  dispatcher || qaEvidenceDelivery
+    ? new CoordinatorRunner(
+        store,
+        drain,
+        notion,
+        console.error,
+        1_000,
+        notion,
+        notionConfig.intervalMs,
+        undefined,
+        qaEvidenceDelivery,
+      )
+    : undefined;
 
 const server = turns
   ? createConversationCoordinatorServer(

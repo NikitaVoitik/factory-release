@@ -1,5 +1,6 @@
 import type { Dispatcher } from "../dispatcher/local-dispatcher.ts";
 import type { NotionTaskStatusSink, NotionTriggerSource } from "../notion/notion-task-source.ts";
+import type { NotionQaEvidenceDelivery } from "../notion/qa-evidence-delivery.ts";
 import type { TaskStore } from "../persistence/task-store.ts";
 
 type ReportError = (error: Error) => void;
@@ -22,6 +23,7 @@ export class CoordinatorRunner {
   private lifecycle: "idle" | "running" | "stopped" = "idle";
   private generation = 0;
   private readonly readClock: () => string;
+  private readonly qaEvidenceDelivery: Pick<NotionQaEvidenceDelivery, "sync"> | undefined;
 
   constructor(
     store: TaskStore,
@@ -32,6 +34,7 @@ export class CoordinatorRunner {
     notionTriggerSource?: NotionTriggerSource,
     notionPollIntervalMs = 1_000,
     readClock: () => string = () => new Date().toISOString(),
+    qaEvidenceDelivery?: Pick<NotionQaEvidenceDelivery, "sync">,
   ) {
     this.store = store;
     this.dispatcher = dispatcher;
@@ -41,6 +44,7 @@ export class CoordinatorRunner {
     this.notionTriggerSource = notionTriggerSource;
     this.notionPollIntervalMs = notionPollIntervalMs;
     this.readClock = readClock;
+    this.qaEvidenceDelivery = qaEvidenceDelivery;
   }
 
   start(): void {
@@ -110,6 +114,8 @@ export class CoordinatorRunner {
 
   async runOnce(): Promise<void> {
     try {
+      await this.dispatcher.reconcile?.();
+      await this.qaEvidenceDelivery?.sync();
       await this.dispatcher.dispatchNext();
     } catch (error) {
       this.reportError(new Error(String(error)));
