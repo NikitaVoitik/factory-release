@@ -1,25 +1,24 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { expect, test } from "@playwright/test";
-import { createWorkerHttpsServer } from "../../src/api/worker-https-server.ts";
-import { digestAttemptCredential } from "../../src/attempt-credential.ts";
+import { expect, test } from "vitest";
+import { createWorkerHttpsServer } from "../api/worker-https-server.ts";
+import { digestAttemptCredential } from "../attempt-credential.ts";
 import {
   LocalSoftwareProcessLauncher,
   type WorkerExit,
-} from "../../src/dispatcher/local-software-process-launcher.ts";
-import type { WorkerHandle } from "../../src/dispatcher/local-dispatcher.ts";
-import { openFactoryDatabase } from "../../src/persistence/database.ts";
-import { TaskStore } from "../../src/persistence/task-store.ts";
+} from "./local-software-process-launcher.ts";
+import type { WorkerHandle } from "./local-dispatcher.ts";
+import { openFactoryDatabase } from "../persistence/database.ts";
+import { TaskStore } from "../persistence/task-store.ts";
 
 const execute = promisify(execFile);
 
-const softwareWorker = fileURLToPath(
-  new URL("../../src/worker/software-worker-main.ts", import.meta.url),
-);
+const softwareWorker = fileURLToPath(new URL("../worker/software-worker-main.ts", import.meta.url));
 
 interface WorkOrderCallbackReceipt {
   callbackPath?: string;
@@ -29,9 +28,7 @@ interface WorkOrderCallbackReceipt {
 
 // A fetched work order must use the coordinator origin, not /work-orders, for
 // its result callback. The existing interrupted-process proof never posts one.
-test("a software worker fetched over HTTPS posts its result to the coordinator root", async ({
-  request: _request,
-}, testInfo) => {
+test("a software worker fetched over HTTPS posts its result to the coordinator root", async () => {
   const root = await mkdtemp(join(tmpdir(), "factory-work-order-callback-"));
   const keyPath = join(root, "server.key");
   const certPath = join(root, "server.crt");
@@ -134,9 +131,11 @@ test("a software worker fetched over HTTPS posts its result to the coordinator r
     receipt.result = "accepted";
   } finally {
     try {
-      await testInfo.attach("work-order-callback-receipt", {
-        body: JSON.stringify(receipt),
-        contentType: "application/json",
+      // Retain only synthetic outcomes, never credentials, certificates, or database contents.
+      const directory = join(process.cwd(), "test-results", "work-order-callback");
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      await writeFile(join(directory, `${randomUUID()}.json`), JSON.stringify(receipt, null, 2), {
+        mode: 0o600,
       });
     } finally {
       worker?.abort();
@@ -151,4 +150,4 @@ test("a software worker fetched over HTTPS posts its result to the coordinator r
       await rm(root, { recursive: true, force: true });
     }
   }
-});
+}, 30_000);
