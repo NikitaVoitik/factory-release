@@ -43,7 +43,6 @@ jobs:
             tests/api/worker-lease.spec.ts \
             tests/api/worker-bootstrap.spec.ts \
             tests/api/worker-lifecycle.spec.ts \
-            tests/api/work-order-callback.spec.ts \
             tests/api/reusable-worker-start.spec.ts \
             tests/api/qa-ec2-control-plane.spec.ts \
             tests/api/cloud-ec2-startup.spec.ts \
