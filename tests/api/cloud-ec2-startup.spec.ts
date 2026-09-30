@@ -43,6 +43,38 @@ test("main defaults to local and incomplete remote opt-in fails before binding",
       ).rejects.toThrow(/FACTORY_EXECUTION_MODE|Codex Cloud/u);
     }
 
+    for (const evidence of [
+      {},
+      {
+        FACTORY_QA_EVIDENCE_MODE: "s3",
+        FACTORY_QA_EVIDENCE_BUCKET: "other-bucket",
+        FACTORY_QA_EVIDENCE_REGION: "us-east-1",
+      },
+      {
+        FACTORY_QA_EVIDENCE_MODE: "s3",
+        FACTORY_QA_EVIDENCE_BUCKET: "synthetic-evidence",
+        FACTORY_QA_EVIDENCE_REGION: "us-east-1",
+      },
+    ]) {
+      // eslint-disable-next-line no-await-in-loop -- each process owns a distinct loopback port
+      const configurationPort = await unusedPort();
+      // eslint-disable-next-line no-await-in-loop -- fail before any listener or external request
+      await expect(
+        execute(process.execPath, [main], {
+          cwd: root,
+          env: {
+            PATH: process.env.PATH,
+            HOME: root,
+            FACTORY_PORT: String(configurationPort),
+            FACTORY_QA_EVIDENCE_DOWNLOAD_BUCKET: "synthetic-evidence",
+            FACTORY_QA_EVIDENCE_DOWNLOAD_ORIGIN: "https://evidence.example",
+            ...evidence,
+          },
+          timeout: 5_000,
+        }),
+      ).rejects.toThrow(/QA evidence download requires/u);
+    }
+
     const port = await unusedPort();
 
     const child = spawn(process.execPath, [main], {

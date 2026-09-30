@@ -17,6 +17,7 @@ import {
   type CodexReasoningEffort,
 } from "../codex-mcp.ts";
 import { CodexRuntime } from "../codex-runtime.ts";
+import { qaEvidencePrompt } from "../../notion/qa-evidence-delivery.ts";
 
 export class CodexStructuredSoftwareAdapter implements SoftwareAgent {
   private readonly workspace: SoftwareWorkspace;
@@ -139,6 +140,7 @@ export function createSoftwarePrompt(input: SoftwareAgentInput, instructions: st
     "<task-description>",
     task.description,
     "</task-description>",
+    ...qaEvidencePrompt(input.request.qaEvidence),
     ...(qaReport
       ? [
           "",

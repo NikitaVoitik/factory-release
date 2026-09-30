@@ -8,6 +8,7 @@ import {
   type CodexMcpConfiguration,
 } from "../codex-mcp.ts";
 import { CodexRuntime } from "../codex-runtime.ts";
+import { qaEvidencePrompt } from "../../notion/qa-evidence-delivery.ts";
 import {
   PRODUCT_REPOSITORIES,
   type PreparedQaWorkspaces,
@@ -304,6 +305,7 @@ export function createQaPrompt(
     "<task-description>",
     task.description,
     "</task-description>",
+    ...qaEvidencePrompt(input.request.qaEvidence),
     "",
     "Outcome rules:",
     '- Return "passed" only when deterministic checks demonstrate the requested behavior works.',

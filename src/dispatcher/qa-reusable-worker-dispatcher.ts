@@ -71,8 +71,8 @@ export class QaReusableWorkerDispatcher implements Dispatcher {
     }
   }
 
-  async dispatchNext(): Promise<DispatchResult> {
-    if (this.store.getReusableWorker(this.workerId)?.state !== "stopped") {
+  async dispatchNext(canAdmit: () => boolean = () => true): Promise<DispatchResult> {
+    if (!canAdmit() || this.store.getReusableWorker(this.workerId)?.state !== "stopped") {
       return { type: "paused" };
     }
 
@@ -85,6 +85,12 @@ export class QaReusableWorkerDispatcher implements Dispatcher {
         return { type: "paused" };
       }
     } catch {
+      return { type: "paused" };
+    }
+
+    // Describe is asynchronous. Draining may have closed admission while it
+    // was in flight; the reservation below is the synchronous admission point.
+    if (!canAdmit()) {
       return { type: "paused" };
     }
 

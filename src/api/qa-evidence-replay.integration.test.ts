@@ -1,14 +1,15 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, test } from "@playwright/test";
-import { createCoordinatorServer } from "../../src/api/coordinator-server.ts";
-import { digestAttemptCredential } from "../../src/attempt-credential.ts";
-import { openFactoryDatabase } from "../../src/persistence/database.ts";
-import { qaReports } from "../../src/persistence/schema.ts";
-import { TaskStore } from "../../src/persistence/task-store.ts";
-import type { TaskInput } from "../../src/tasks/task-input.ts";
-import type { QaReport } from "../../src/worker/qa-report.ts";
+import { expect, test } from "vitest";
+import { createCoordinatorServer } from "./coordinator-server.ts";
+import { digestAttemptCredential } from "../attempt-credential.ts";
+import { openFactoryDatabase } from "../persistence/database.ts";
+import { qaReports } from "../persistence/schema.ts";
+import { TaskStore } from "../persistence/task-store.ts";
+import type { TaskInput } from "../tasks/task-input.ts";
+import type { QaReport } from "../worker/qa-report.ts";
 
 interface QaReplayReceipt {
   statuses: number[];
@@ -19,9 +20,7 @@ interface QaReplayReceipt {
 // The evidence shortcut must recognize the callback's persisted attempt, not
 // just the task's latest report. Authentication and result digests still decide
 // whether that callback may be acknowledged.
-test("an older exact QA callback survives an evidence outage after a newer report", async ({
-  request,
-}, testInfo) => {
+test("an older exact QA callback survives an evidence outage after a newer report", async () => {
   const root = await mkdtemp(join(tmpdir(), "factory-qa-evidence-replay-"));
   const database = openFactoryDatabase(join(root, "factory.sqlite"));
   const store = new TaskStore(database);
@@ -103,12 +102,16 @@ test("an older exact QA callback survives an evidence outage after a newer repor
     };
 
     const post = async (attemptId: string, report: QaReport, credential = token) => {
-      const response = await request.post(
-        `${origin}/tasks/${taskId}/qa-attempts/${attemptId}/passed`,
-        { headers: { authorization: `Bearer ${credential}` }, data: report },
-      );
+      const response = await fetch(`${origin}/tasks/${taskId}/qa-attempts/${attemptId}/passed`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${credential}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(report),
+      });
 
-      receipt.statuses.push(response.status());
+      receipt.statuses.push(response.status);
 
       return response;
     };
@@ -116,12 +119,12 @@ test("an older exact QA callback survives an evidence outage after a newer repor
     const reportA = reportFor(taskId, "attempt-a");
     const reportB = reportFor(taskId, "attempt-b");
     start("attempt-a");
-    expect((await post("attempt-a", reportA)).status()).toBe(200);
+    expect((await post("attempt-a", reportA)).status).toBe(200);
     expect(store.acceptNotionTrigger(input, "In QA", "2026-09-30T11:00:00.000Z").outcome).toBe(
       "accepted",
     );
     start("attempt-b");
-    expect((await post("attempt-b", reportB)).status()).toBe(200);
+    expect((await post("attempt-b", reportB)).status).toBe(200);
     expect(store.getLatestQaReport(taskId)?.attemptId).toBe("attempt-b");
     expect(receipt.evidenceReads).toEqual(["attempt-a", "attempt-b"]);
 
@@ -130,23 +133,23 @@ test("an older exact QA callback survives an evidence outage after a newer repor
     const updates = store.getPendingNotionStatusUpdates();
     unavailable = true;
 
-    expect((await post("attempt-a", reportA, "synthetic-wrong-token")).status()).toBe(401);
+    expect((await post("attempt-a", reportA, "synthetic-wrong-token")).status).toBe(401);
     expect(receipt.evidenceReads).toEqual(["attempt-a", "attempt-b"]);
     const replay = await post("attempt-a", reportA);
-    expect(replay.status()).toBe(200);
+    expect(replay.status).toBe(200);
     expect(await replay.json()).toEqual({ task });
     expect(receipt.evidenceReads).toEqual(["attempt-a", "attempt-b"]);
 
     const changed = { ...reportA, summary: "Changed callback, not an exact replay" };
     const rejected = await post("attempt-a", changed);
-    expect(rejected.status()).toBe(503);
+    expect(rejected.status).toBe(503);
     expect(await rejected.json()).toEqual({ error: "qa_evidence_unavailable" });
     expect(receipt.evidenceReads).toEqual(["attempt-a", "attempt-b", "attempt-a"]);
 
     // Even valid evidence cannot overwrite a completed attempt's result digest.
     unavailable = false;
     const conflicting = await post("attempt-a", changed);
-    expect(conflicting.status()).toBe(409);
+    expect(conflicting.status).toBe(409);
     expect(receipt.evidenceReads).toEqual(["attempt-a", "attempt-b", "attempt-a", "attempt-a"]);
     expect(database.select().from(qaReports).all()).toEqual(persisted);
     expect(store.getTask(taskId)).toEqual(task);
@@ -155,11 +158,11 @@ test("an older exact QA callback survives an evidence outage after a newer repor
     receipt.reportsUnchanged = true;
   } finally {
     try {
-      const receiptPath = testInfo.outputPath("qa-evidence-replay-receipt.json");
-      await writeFile(receiptPath, JSON.stringify(receipt, null, 2));
-      await testInfo.attach("qa-evidence-replay-receipt", {
-        path: receiptPath,
-        contentType: "application/json",
+      // Keep synthetic outcomes only, never credentials, report bodies, or database contents.
+      const directory = join(process.cwd(), "test-results", "qa-evidence-replay");
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      await writeFile(join(directory, `${randomUUID()}.json`), JSON.stringify(receipt, null, 2), {
+        mode: 0o600,
       });
     } finally {
       await new Promise<void>((resolve, reject) =>

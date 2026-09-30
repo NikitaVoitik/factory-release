@@ -27,6 +27,7 @@ import {
   attempts,
   codexCloudAttempts,
   notionPollState,
+  notionQaEvidenceComments,
   notionStatusUpdates,
   notionTriggerEvents,
   pullRequests,
@@ -928,6 +929,7 @@ export class TaskStore {
       task,
       qaReport:
         claim.workType === "software" ? (this.getLatestQaReport(task.id)?.report ?? null) : null,
+      qaEvidence: this.getLatestQaEvidenceLink(task.id),
     };
 
     const started = this.startClaimInTransaction(
@@ -1818,10 +1820,25 @@ export class TaskStore {
   getLatestQaReport(taskId: string): QaReportRecord | null {
     return (
       this.database
-        .select()
+        .select({
+          attemptId: qaReports.attemptId,
+          taskId: qaReports.taskId,
+          report: qaReports.report,
+          createdAt: qaReports.createdAt,
+        })
         .from(qaReports)
+        .innerJoin(
+          transitions,
+          and(
+            eq(transitions.taskId, qaReports.taskId),
+            eq(transitions.attemptId, qaReports.attemptId),
+            inArray(transitions.eventType, ["qa.passed", "qa.failed", "qa.blocked"]),
+          ),
+        )
         .where(eq(qaReports.taskId, taskId))
-        .orderBy(desc(qaReports.createdAt), desc(qaReports.attemptId))
+        // Task versions are durable acceptance order. Neither clocks nor UUID
+        // sorting establish which report superseded another in the same tick.
+        .orderBy(desc(transitions.taskVersion))
         .limit(1)
         .get() ?? null
     );
@@ -1834,6 +1851,115 @@ export class TaskStore {
       .where(isNull(notionStatusUpdates.deliveredAt))
       .orderBy(asc(notionStatusUpdates.id))
       .all();
+  }
+
+  getNotionQaEvidenceCandidates() {
+    return this.database
+      .select({
+        taskId: qaReports.taskId,
+        attemptId: qaReports.attemptId,
+        report: qaReports.report,
+        pageId: tasks.sourceId,
+      })
+      .from(qaReports)
+      .innerJoin(tasks, eq(tasks.id, qaReports.taskId))
+      .leftJoin(
+        notionQaEvidenceComments,
+        eq(notionQaEvidenceComments.attemptId, qaReports.attemptId),
+      )
+      .where(and(eq(tasks.source, "notion"), isNull(notionQaEvidenceComments.deliveredAt)))
+      .orderBy(asc(qaReports.createdAt), asc(qaReports.attemptId))
+      .all();
+  }
+
+  getQaEvidenceComment(taskId: string, attemptId: string) {
+    return (
+      this.database
+        .select()
+        .from(notionQaEvidenceComments)
+        .where(
+          and(
+            eq(notionQaEvidenceComments.taskId, taskId),
+            eq(notionQaEvidenceComments.attemptId, attemptId),
+          ),
+        )
+        .get() ?? null
+    );
+  }
+
+  ensureQaEvidenceComment(taskId: string, attemptId: string, pageId: string, url: string) {
+    this.database
+      .insert(notionQaEvidenceComments)
+      .values({ taskId, attemptId, pageId, url })
+      .onConflictDoNothing()
+      .run();
+    const record = this.getQaEvidenceComment(taskId, attemptId);
+
+    if (!record) {
+      throw new Error("QA evidence comment does not match accepted attempt");
+    }
+
+    return record;
+  }
+
+  claimQaEvidenceCommentPost(attemptId: string): string | null {
+    const token = randomUUID();
+
+    const claimed =
+      this.database
+        .update(notionQaEvidenceComments)
+        .set({ postIntentToken: token })
+        .where(
+          and(
+            eq(notionQaEvidenceComments.attemptId, attemptId),
+            isNull(notionQaEvidenceComments.postIntentToken),
+            isNull(notionQaEvidenceComments.deliveredAt),
+          ),
+        )
+        .run().changes === 1;
+
+    return claimed ? token : null;
+  }
+
+  releaseQaEvidenceCommentPost(attemptId: string, token: string): boolean {
+    return (
+      this.database
+        .update(notionQaEvidenceComments)
+        .set({ postIntentToken: null })
+        .where(
+          and(
+            eq(notionQaEvidenceComments.attemptId, attemptId),
+            eq(notionQaEvidenceComments.postIntentToken, token),
+            isNull(notionQaEvidenceComments.deliveredAt),
+          ),
+        )
+        .run().changes === 1
+    );
+  }
+
+  markQaEvidenceCommentDelivered(attemptId: string): void {
+    this.database
+      .update(notionQaEvidenceComments)
+      .set({ deliveredAt: this.readClock() })
+      .where(
+        and(
+          eq(notionQaEvidenceComments.attemptId, attemptId),
+          isNull(notionQaEvidenceComments.deliveredAt),
+        ),
+      )
+      .run();
+  }
+
+  getLatestQaEvidenceLink(taskId: string) {
+    const latest = this.getLatestQaReport(taskId);
+
+    if (!latest) {
+      return null;
+    }
+
+    const comment = this.getQaEvidenceComment(taskId, latest.attemptId);
+
+    return comment ? { taskId, attemptId: latest.attemptId, url: comment.url } : null;
   }
 
   getNotionTriggerEvents(pageId?: string): readonly NotionTriggerEventRecord[] {

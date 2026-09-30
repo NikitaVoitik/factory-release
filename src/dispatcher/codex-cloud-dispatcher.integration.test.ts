@@ -188,7 +188,7 @@ process.stdout.write(JSON.stringify([entries[endpoint.split("/")[2]] ?? []]));
     database.$client.close();
     database = openFactoryDatabase(dbPath);
     const completed = new TaskStore(database);
-    await new CodexCloudDispatcher(completed, options).dispatchNext();
+    await new CodexCloudDispatcher(completed, options).reconcile();
     expect(completed.getTask("confirmed")?.state).toBe("prepped");
     expect(
       completed
@@ -295,7 +295,9 @@ require("node:http").get("http://127.0.0.1:${address.port}/submission-barrier", 
     }
 
     expect(reserved.status).toBe("submitting");
-    expect(await new CodexCloudDispatcher(observer, options).dispatchNext()).toEqual({
+    const observingDispatcher = new CodexCloudDispatcher(observer, options);
+    await observingDispatcher.reconcile();
+    expect(await observingDispatcher.dispatchNext()).toEqual({
       type: "queue_empty",
     });
     receipt.afterOtherCoordinator = observer.getCloudAttempt(reserved.attemptId)?.status;

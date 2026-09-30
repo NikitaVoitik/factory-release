@@ -8,6 +8,7 @@ import { attempts, conversationSessions } from "../persistence/schema.ts";
 export class DeploymentDrain implements Dispatcher {
   private draining = false;
   private launching = 0;
+  private reconciliation: Promise<void> | undefined;
   private readonly database: FactoryDatabase;
   private readonly dispatcher: Dispatcher | undefined;
   private readonly activeWorkers: () => number | null;
@@ -22,6 +23,28 @@ export class DeploymentDrain implements Dispatcher {
     this.activeWorkers = activeWorkers;
   }
 
+  reconcile(): Promise<void> {
+    const dispatcher = this.dispatcher;
+
+    if (!dispatcher?.reconcile) {
+      return Promise.resolve();
+    }
+
+    // Runner and management requests share one reconciliation owner. In
+    // particular, two observers must not race the non-idempotent mailbox clear.
+    if (!this.reconciliation) {
+      const pending = Promise.resolve()
+        .then(() => dispatcher.reconcile?.())
+        .finally(() => {
+          this.reconciliation = undefined;
+        });
+
+      this.reconciliation = pending;
+    }
+
+    return this.reconciliation;
+  }
+
   async dispatchNext(): Promise<DispatchResult> {
     if (this.draining || !this.dispatcher) {
       return { type: "paused" };
@@ -31,7 +54,7 @@ export class DeploymentDrain implements Dispatcher {
     this.launching += 1;
 
     try {
-      return await this.dispatcher.dispatchNext();
+      return await this.dispatcher.dispatchNext(() => !this.draining);
     } finally {
       this.launching -= 1;
     }
@@ -67,10 +90,12 @@ export class DeploymentDrain implements Dispatcher {
       ready:
         this.draining &&
         this.launching === 0 &&
+        this.reconciliation === undefined &&
         activeAttempts === 0 &&
         activeConversations === 0 &&
         activeWorkers === 0,
       launching: this.launching,
+      reconciling: this.reconciliation === undefined ? 0 : 1,
       activeAttempts,
       activeConversations,
       activeWorkers,

@@ -66,6 +66,7 @@ export async function handleRequest(
     const url = new URL(request.url ?? "/", "http://coordinator.local");
 
     if (request.method === "POST" && url.pathname === "/dispatch" && dispatcher) {
+      await dispatcher.reconcile?.();
       const result = await dispatcher.dispatchNext();
       sendJson(response, result.type === "paused" ? 503 : 200, result);
 

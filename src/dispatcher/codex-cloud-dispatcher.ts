@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { createAttemptCredential, digestAttemptCredential } from "../attempt-credential.ts";
 import type { TaskStore, CodexCloudAttempt } from "../persistence/workflow-store.ts";
 import { SOFTWARE_REPOSITORIES } from "../tasks/repositories.ts";
+import { qaEvidencePrompt } from "../notion/qa-evidence-delivery.ts";
 import type { LaunchRequest, Dispatcher, DispatchResult } from "./local-dispatcher.ts";
 import { cloudTaskId, listCloudTasks, readCommand, type CloudTask } from "./codex-cloud-cli.ts";
 import { verifiedCloudPublications } from "./codex-cloud-github.ts";
@@ -32,8 +33,11 @@ export class CodexCloudDispatcher implements Dispatcher {
     this.options = options;
   }
 
-  async dispatchNext(): Promise<DispatchResult> {
-    await this.reconcile();
+  async dispatchNext(canAdmit: () => boolean = () => true): Promise<DispatchResult> {
+    if (!canAdmit()) {
+      return { type: "paused" };
+    }
+
     const next = this.store.getQueuedEntries()[0];
 
     if (!next) {
@@ -43,7 +47,7 @@ export class CodexCloudDispatcher implements Dispatcher {
     if (next.workType === "qa") {
       // The QA adapter must call reserveNextQaReusableWorkOrder. A queue peek
       // alone does not protect against another SQLite writer changing the head.
-      return this.options.qaDispatcher.dispatchNext();
+      return this.options.qaDispatcher.dispatchNext(canAdmit);
     }
 
     const attemptId = randomUUID();
@@ -105,7 +109,9 @@ export class CodexCloudDispatcher implements Dispatcher {
     return { type: "started", claim: request.claim, attemptId: request.attemptId, task };
   }
 
-  private async reconcile(): Promise<void> {
+  async reconcile(): Promise<void> {
+    await this.options.qaDispatcher.reconcile?.();
+
     for (const cloud of this.store.getPendingCloudAttempts()) {
       if (cloud.status === "submitting") {
         // The submission owner may still be waiting for its receipt. A peek
@@ -193,6 +199,8 @@ function cloudPrompt(request: LaunchRequest, branch: string): string {
         pullRequests: request.task.pullRequests,
       },
       qaReport: request.qaReport ?? null,
+      qaEvidence: request.qaEvidence ?? null,
     }),
+    ...qaEvidencePrompt(request.qaEvidence),
   ].join("\n\n");
 }

@@ -84,6 +84,15 @@ export const WORKER_LAUNCH_REQUEST_SCHEMA = v.object({
     updatedAt: v.string(),
   }),
   qaReport: v.optional(v.nullable(QA_REPORT_SCHEMA)),
+  qaEvidence: v.optional(
+    v.nullable(
+      v.object({
+        taskId: v.string(),
+        attemptId: v.string(),
+        url: v.pipe(v.string(), v.url()),
+      }),
+    ),
+  ),
 });
 
 export const SOFTWARE_WORKER_PROCESS_INPUT_SCHEMA = v.object({
