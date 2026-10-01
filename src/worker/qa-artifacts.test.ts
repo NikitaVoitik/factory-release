@@ -65,7 +65,7 @@ describe("QA artifacts", () => {
       });
       expect(generated.browser.contextOptions.recordHar).toEqual({
         path: join(artifactDirectory, "internal/network.har"),
-        content: "omit",
+        content: "embed",
         mode: "minimal",
       });
       expect(generated).not.toHaveProperty("saveVideo");

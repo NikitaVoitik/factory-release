@@ -183,7 +183,7 @@ export async function prepareQaArtifactDirectory(
         },
         recordHar: {
           path: join(artifactDirectory, PLAYWRIGHT_NETWORK_HAR_FILENAME),
-          content: "omit",
+          content: "embed",
           mode: "minimal",
         },
       },
