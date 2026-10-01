@@ -173,6 +173,7 @@ it.each([
       ...setup(),
       workspace: "product-qa",
       invocations: {
+        "structured-qa": { input: "qa-task-snapshot", completion: "qa-evidence-report" },
         "structured-software": { input: "software-task-snapshot", completion: "github-pr" },
       },
     }),
@@ -247,4 +248,27 @@ it("keeps QA and software completion contracts indivisible and rejects unavailab
   expect(() => requireAgentInvocation(software, "structured-qa")).toThrow("not supported");
   expect(requireAgentInvocation(reviewer, "conversation").completion).toBe("reply");
   expect(() => requireAgentInvocation(reviewer, "structured-software")).toThrow("not supported");
+});
+
+it("allows QA text conversations without weakening the structured evidence contract", async () => {
+  const directory = await configDirectory();
+  await writeFile(
+    join(directory, "qa.json"),
+    JSON.stringify({
+      ...setup(),
+      workspace: "product-qa",
+      invocations: {
+        "structured-qa": { input: "qa-task-snapshot", completion: "qa-evidence-report" },
+        conversation: { input: "message", completion: "reply" },
+      },
+    }),
+  );
+
+  const config = await loadAgentConfig("qa", directory);
+  expect(requireAgentInvocation(config, "conversation")).toEqual({
+    input: "message",
+    completion: "reply",
+  });
+  expect(requireAgentInvocation(config, "structured-qa").completion).toBe("qa-evidence-report");
+  expect(parseAgentConfigSnapshot("qa", JSON.stringify(config))).toEqual(config);
 });

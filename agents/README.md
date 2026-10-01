@@ -81,6 +81,12 @@ native receipts without a pin require explicit recovery, not automatic adoption
 of the current login. No tokens, cookies, refresh tokens, or user messages are
 stored in receipts or diagnostics.
 
+The combined migration history keeps published Slack migration 025 and checkpoint
+migration 026, with Cloud actor pins in migration 027. Databases from the earlier
+CLI deployment recorded auth as `025_cloud_auth_actor.sql`; startup atomically
+moves that known migration receipt to 027 without reapplying its SQL or changing
+its original timestamp. Unknown or conflicting migration identities fail closed.
+
 For the installed modern product configuration use exact ID
 `00000000-0000-4000-8000-000000000000~asenvcfg_a65b198fa65481919c15a614659f90a1`
 and `FACTORY_CODEX_CLOUD_BASE_BRANCH=main`. Its configured extra repository does
@@ -171,6 +177,15 @@ file when a new invocation starts; changes do not affect a run already in progre
 `FACTORY_AGENT_CONFIG_ROOT` to use a different authoritative directory. Changing an isolated
 worktree's config does not change the authoritative copy until those edits are brought over.
 
+The shipped roles are `software` (implementation and general conversation) and `qa`
+(testing, verification and QA clarification). Jev prefers software for greetings or unclear
+intent and QA for testing requests, choosing only currently eligible roles. Custom roles can
+still use the supported config contract; no analyst role is shipped.
+
+Existing analyst conversations retain their saved analyst config snapshot. Removing that
+config does not turn them into software conversations or reselect their role on follow-ups.
+Start a new Slack thread or local conversation to use the current software/QA setup.
+
 - `instructions`: the assistant's shared role guidance, prepended to its **user prompt**, not a
   Codex system/developer instruction. Task details and result handling belong to the invocation.
 - `codex.executable`: Codex CLI executable.
@@ -185,24 +200,41 @@ worktree's config does not change the authoritative copy until those edits are b
   through this adapter.
 - `workspace`: `scratch` prepares a new empty private run directory for a conversational
   specialist; `product-software` prepares private clean-main product checkouts for local messages
-  and task/PR branches for structured software work; `product-qa` is the structured QA workspace.
+  and task/PR branches for structured software work; `product-qa` prepares the deployment workspace
+  for structured QA, but uses private scratch space for conversation.
 - `invocations`: a nonempty set of supported code-owned input/completion pairs. `structured-qa`
   takes `qa-task-snapshot` and completes through `qa-evidence-report` (only on `product-qa`);
   `structured-software` takes `software-task-snapshot` and completes through `github-pr`
   (only on `product-software`); `conversation` takes `message` and completes through `reply`
-  (on `scratch` or `product-software`). Invalid combinations fail config validation before launch.
-  QA has no conversational completion until report-link delivery exists.
+  (on any supported workspace). `product-qa` still requires structured QA and forbids structured
+  software. Invalid combinations fail config validation before launch.
 
 Invoke a named conversational assistant locally with:
 
 ```sh
-pnpm factory agent run analyst --message-file /path/to/request.md
+pnpm factory agent run software --message-file /path/to/request.md
+pnpm factory agent run qa --message-file /path/to/question.md
 ```
 
 This reads the current config and returns a reply plus the path of a private `reply.txt` artifact.
 Runs have unique `0700` directories under `.factory-runs/` (or `FACTORY_AGENT_RUN_ROOT`), and
 remove the run directory on failure. A `product-software` message checks out fresh product main
 branches; it does **not** publish PRs. No persistence or follow-up session is implied.
+QA text invocations can answer or clarify; they do not directly execute checks or produce
+accepted QA results.
+
+The coordinator's transport-independent `AgentTurnRunner` exposes one text-turn contract:
+agent name, message and optional saved session reference in; saved session reference and
+reply out. Slack uses this contract for every role. QA can reply without creating work, or
+request the regular QA workflow through a validated run action. That workflow retains its
+deterministic evidence gate, exact accepted report and QA-only task policy. Its authoritative
+outcome is checkpointed into the same Codex conversation before delivery. A conversational
+model reply is never substituted for an accepted verdict or public report link.
+
+The existing one-shot and raw `agent conversation` CLI commands provide basic text
+conversation, not the coordinator's QA run bridge. They do not queue QA tasks. The shared
+runner is currently wired into the coordinator through Slack; adding another transport
+does not require another QA normalizer.
 
 ### Operating bounds
 
@@ -239,7 +271,7 @@ and AWS credentials through the standard chain (for example `AWS_PROFILE=product
 The CLI does not automatically load `.env`. Then use:
 
 ```sh
-pnpm factory agent conversation start analyst --message-file /path/to/request.md
+pnpm factory agent conversation start software --message-file /path/to/request.md
 pnpm factory agent conversation continue <conversation-id> --message-file /path/to/reply.md
 pnpm factory agent conversation remote-continue <conversation-id> --message-file /path/to/reply.md
 ```
@@ -401,8 +433,10 @@ when host-secret read isolation is required. Keep `.factory-runs/` private and o
 control.
 
 Adding a file is enough for another named assistant **when** it uses these supported workspace,
-invocation, and completion adapters; it does not register a new event source. Slack/Jev routing,
-EC2-per-turn orchestration, custom triggers, and Slack QA report links are not implemented.
+invocation, and completion adapters; it does not register a new event source. Slack Socket Mode,
+Jev selection, saved thread bindings and regular QA report-link output are described in
+[`SLACK_SETUP.md`](../SLACK_SETUP.md). EC2-per-turn orchestration and custom triggers remain
+unimplemented. Slack conversations currently execute on the coordinator through Codex CLI.
 
 ## Disposable stopped-worker preparation proof
 

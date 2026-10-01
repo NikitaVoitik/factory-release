@@ -4,6 +4,7 @@ import { dirname, resolve as resolvePath } from "node:path";
 import * as v from "valibot";
 import { QA_REPORT_SCHEMA } from "../worker/qa-report.ts";
 import { SOFTWARE_REPOSITORIES } from "../tasks/repositories.ts";
+import { TASK_SOURCES } from "../tasks/task-input.ts";
 import type {
   LaunchRequest,
   WorkerAuthorization,
@@ -28,7 +29,7 @@ export const WORKER_LAUNCH_REQUEST_SCHEMA = v.object({
   }),
   task: v.object({
     id: v.string(),
-    source: v.picklist(["notion", "cli"]),
+    source: v.picklist(TASK_SOURCES),
     sourceId: v.nullable(v.string()),
     externalId: v.nullable(v.string()),
     title: v.string(),

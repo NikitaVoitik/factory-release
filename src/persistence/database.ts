@@ -32,8 +32,9 @@ export const MIGRATIONS = [
   { version: 22, filename: "022_notion_qa_evidence_comments.sql" },
   { version: 23, filename: "023_cloud_publication_observation.sql" },
   { version: 24, filename: "024_cloud_cli_backend.sql" },
-  { version: 25, filename: "025_cloud_auth_actor.sql" },
+  { version: 25, filename: "025_slack_threads.sql" },
   { version: 26, filename: "026_larger_conversation_snapshots.sql" },
+  { version: 27, filename: "027_cloud_auth_actor.sql" },
 ] as const;
 
 export type FactoryDatabase = BetterSQLite3Database<typeof schema> & {
@@ -68,12 +69,47 @@ function migrate(database: Database.Database): void {
     ) STRICT;
   `);
 
-  const appliedVersions = new Set(
-    database
-      .prepare<[], { version: number }>("SELECT version FROM schema_migrations")
-      .all()
-      .map((row) => row.version),
-  );
+  const reconcileHistory = database.transaction(() => {
+    const history = database
+      .prepare<[], { version: number; filename: string }>(
+        "SELECT version, filename FROM schema_migrations",
+      )
+      .all();
+
+    const legacyAuth = history.find(
+      (row) => row.version === 25 && row.filename === "025_cloud_auth_actor.sql",
+    );
+
+    if (legacyAuth) {
+      if (
+        history.some((row) => row.version === 27 || row.filename === "027_cloud_auth_actor.sql")
+      ) {
+        throw new Error("Conflicting migration history for the legacy Cloud auth actor");
+      }
+
+      // main published Slack as 025 while the CLI deployment used 025 for auth.
+      // Move only that known receipt: preserve its timestamp and never replay SQL.
+      database
+        .prepare(
+          "UPDATE schema_migrations SET version = 27, filename = '027_cloud_auth_actor.sql' WHERE version = 25",
+        )
+        .run();
+      legacyAuth.version = 27;
+      legacyAuth.filename = "027_cloud_auth_actor.sql";
+    }
+
+    for (const row of history) {
+      const expected = MIGRATIONS.find((migration) => migration.version === row.version);
+
+      if (expected && row.filename !== expected.filename) {
+        throw new Error(`Migration history mismatch at version ${row.version}`);
+      }
+    }
+
+    return new Set(history.map((row) => row.version));
+  });
+
+  const appliedVersions = reconcileHistory.immediate();
 
   for (const { version, filename } of MIGRATIONS) {
     if (appliedVersions.has(version)) {
@@ -87,12 +123,16 @@ function migrate(database: Database.Database): void {
       const applyMigration = database.transaction(() => {
         // Another coordinator may have applied it since the initial snapshot.
         const alreadyApplied = database
-          .prepare<[number], { version: number }>(
-            "SELECT version FROM schema_migrations WHERE version = ?",
+          .prepare<[number], { filename: string }>(
+            "SELECT filename FROM schema_migrations WHERE version = ?",
           )
           .get(version);
 
         if (alreadyApplied) {
+          if (alreadyApplied.filename !== filename) {
+            throw new Error(`Migration history mismatch at version ${version}`);
+          }
+
           return;
         }
 

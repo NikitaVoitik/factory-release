@@ -49,10 +49,10 @@ export async function runNamedAgent(
 
     if (config.workspace === "product-software") {
       await createProductWorkspaceResolver(workspace).prepare();
-    } else if (config.workspace !== "scratch") {
-      throw new Error(`Workspace ${config.workspace} cannot complete a message invocation`);
     }
 
+    // Scratch and QA message invocations keep this empty private workspace;
+    // only the structured QA worker uses the real deployment checkout.
     const artifactPath = join(runDirectory, "reply.txt");
 
     const codex = new CodexRuntime(

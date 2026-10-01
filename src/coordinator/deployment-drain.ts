@@ -107,6 +107,7 @@ export class DeploymentDrain implements Dispatcher {
 export function createDeploymentControlServer(
   drain: DeploymentDrain,
   onResume: () => void,
+  onDrain: () => void = () => undefined,
 ): Server {
   return createServer((request, response) => {
     if (request.url !== "/drain") {
@@ -116,6 +117,7 @@ export function createDeploymentControlServer(
     }
 
     if (request.method === "POST") {
+      onDrain();
       drain.begin();
     } else if (request.method === "DELETE") {
       drain.cancel();

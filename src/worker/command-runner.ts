@@ -19,7 +19,13 @@ export class SpawnCommandRunner implements OutputCommandRunner {
       readonly signal: string | null;
     }>((resolve, reject) => {
       child.once("error", reject);
-      child.once("exit", (code, signal) => resolve({ code, signal }));
+      // A command may finish without consuming stdin; its exit status remains authoritative.
+      child.stdin.once("error", (error: NodeJS.ErrnoException) => {
+        if (error.code !== "EPIPE") {
+          reject(error);
+        }
+      });
+      child.once("close", (code, signal) => resolve({ code, signal }));
     });
 
     child.stdin.end(input);
@@ -42,7 +48,13 @@ export class SpawnCommandRunner implements OutputCommandRunner {
       readonly signal: string | null;
     }>((resolve, reject) => {
       child.once("error", reject);
-      child.once("exit", (code, signal) => resolve({ code, signal }));
+      // Wait for stdout to close as well, so successful output is fully captured.
+      child.stdin.once("error", (error: NodeJS.ErrnoException) => {
+        if (error.code !== "EPIPE") {
+          reject(error);
+        }
+      });
+      child.once("close", (code, signal) => resolve({ code, signal }));
     });
 
     child.stdin.end(input);

@@ -1,5 +1,5 @@
 import { access } from "node:fs/promises";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import * as v from "valibot";
 import type { QaWorkerProcessInput } from "../../dispatcher/local-qa-process-launcher.ts";
 import type { QaWorkspaceResolver } from "../product-workspace-resolver.ts";
@@ -8,6 +8,8 @@ import type { OutputCommandRunner } from "../command-runner.ts";
 import type { ResolvedRuntime, RuntimePolicy } from "../runtime-policy.ts";
 
 describe("CodexStructuredQaAdapter", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
   it("prepares repositories and invokes Codex with QA MCP overrides", async () => {
     const workspaceResolver = new RecordingWorkspaceResolver();
     const commandRunner = new RecordingOutputCommandRunner(passedVerdict());
@@ -66,59 +68,73 @@ describe("CodexStructuredQaAdapter", () => {
     expect((await agent.run(qaInput())).repositories).toHaveLength(9);
   });
 
-  it("launches the official Playwright MCP with attempt-scoped output", async () => {
-    const commandRunner = new RecordingOutputCommandRunner(passedVerdict());
+  it.each([undefined, "/private/qa-secrets.env"])(
+    "launches the official Playwright MCP with attempt-scoped output and secrets file %s",
+    async (secretsFile) => {
+      vi.stubEnv("PLAYWRIGHT_MCP_SECRETS_FILE", secretsFile);
+      const commandRunner = new RecordingOutputCommandRunner(passedVerdict());
 
-    const agent = new CodexStructuredQaAdapter(
-      new RecordingWorkspaceResolver(),
-      new StaticRuntimePolicy(),
-      "QA identity supplied by the profile.",
-      "codex",
-      undefined,
-      undefined,
-      { enabled: ["playwright"], disabled: [] },
-      commandRunner,
-      async () => PASSED_JOURNAL,
-      async () => "/artifacts/task-task-1/attempt-qa-attempt-1/internal/playwright-mcp.json",
-      ["plugins.example.enabled=true", 'mcp_servers.playwright.command="profile-command"'],
-    );
+      const agent = new CodexStructuredQaAdapter(
+        new RecordingWorkspaceResolver(),
+        new StaticRuntimePolicy(),
+        "QA identity supplied by the profile.",
+        "codex",
+        undefined,
+        undefined,
+        { enabled: ["playwright"], disabled: [] },
+        commandRunner,
+        async () => PASSED_JOURNAL,
+        async () => "/artifacts/task-task-1/attempt-qa-attempt-1/internal/playwright-mcp.json",
+        ["plugins.example.enabled=true", 'mcp_servers.playwright.command="profile-command"'],
+      );
 
-    await agent.run(qaInput());
+      await agent.run(qaInput());
 
-    const call = commandRunner.calls[0];
+      const call = commandRunner.calls[0];
 
-    const playwrightArgs = call?.args.find((argument) =>
-      argument.startsWith("mcp_servers.playwright.args="),
-    );
+      const playwrightArgs = call?.args.find((argument) =>
+        argument.startsWith("mcp_servers.playwright.args="),
+      );
 
-    expect(call?.args).toContain(
-      `mcp_servers.playwright.command=${JSON.stringify(process.execPath)}`,
-    );
-    expect(call?.args).toContain(
-      `mcp_servers.playwright.env.PWTEST_SOCKETS_DIR=${JSON.stringify("/tmp")}`,
-    );
-    expect(call?.args).toContain("plugins.example.enabled=true");
-    expect(call?.args.indexOf("mcp_servers.playwright.enabled=true")).toBeLessThan(
-      call?.args.indexOf('mcp_servers.playwright.command="profile-command"') ?? -1,
-    );
-    expect(call?.args.indexOf('mcp_servers.playwright.command="profile-command"')).toBeLessThan(
-      call?.args.indexOf(`mcp_servers.playwright.command=${JSON.stringify(process.execPath)}`) ??
-        -1,
-    );
-    expect(playwrightArgs).toBeDefined();
+      expect(call?.args).toContain(
+        `mcp_servers.playwright.command=${JSON.stringify(process.execPath)}`,
+      );
+      expect(call?.args).toContain(
+        `mcp_servers.playwright.env.PWTEST_SOCKETS_DIR=${JSON.stringify("/tmp")}`,
+      );
+      expect(call?.args).toContain("plugins.example.enabled=true");
 
-    const args = v.parse(
-      v.array(v.string()),
-      JSON.parse(playwrightArgs?.split("=", 2)[1] ?? "null"),
-    );
+      const secretsOverride = call?.args.find((argument) =>
+        argument.startsWith("mcp_servers.playwright.env.PLAYWRIGHT_MCP_SECRETS_FILE="),
+      );
 
-    expect(args).toEqual([
-      expect.stringMatching(/[/\\]node_modules[/\\]@playwright[/\\]mcp[/\\]cli\.js$/u),
-      "--config",
-      "/artifacts/task-task-1/attempt-qa-attempt-1/internal/playwright-mcp.json",
-    ]);
-    await expect(access(args[0] ?? "")).resolves.toBeUndefined();
-  });
+      expect(secretsOverride).toBe(
+        secretsFile
+          ? `mcp_servers.playwright.env.PLAYWRIGHT_MCP_SECRETS_FILE=${JSON.stringify(secretsFile)}`
+          : undefined,
+      );
+      expect(call?.args.indexOf("mcp_servers.playwright.enabled=true")).toBeLessThan(
+        call?.args.indexOf('mcp_servers.playwright.command="profile-command"') ?? -1,
+      );
+      expect(call?.args.indexOf('mcp_servers.playwright.command="profile-command"')).toBeLessThan(
+        call?.args.indexOf(`mcp_servers.playwright.command=${JSON.stringify(process.execPath)}`) ??
+          -1,
+      );
+      expect(playwrightArgs).toBeDefined();
+
+      const args = v.parse(
+        v.array(v.string()),
+        JSON.parse(playwrightArgs?.split("=", 2)[1] ?? "null"),
+      );
+
+      expect(args).toEqual([
+        expect.stringMatching(/[/\\]node_modules[/\\]@playwright[/\\]mcp[/\\]cli\.js$/u),
+        "--config",
+        "/artifacts/task-task-1/attempt-qa-attempt-1/internal/playwright-mcp.json",
+      ]);
+      await expect(access(args[0] ?? "")).resolves.toBeUndefined();
+    },
+  );
 
   it("builds a bounded QA prompt from the task and PR snapshot", async () => {
     const prepared = await new RecordingWorkspaceResolver().prepare(qaInput());

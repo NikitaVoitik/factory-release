@@ -36,6 +36,8 @@
     "@aws-sdk/client-s3": "3.1140.0",
     "@aws-sdk/client-ssm": "3.1140.0",
     "@playwright/mcp": "0.0.82",
+    "@slack/socket-mode": "3.0.1",
+    "@slack/web-api": "8.1.1",
     "better-sqlite3": "13.0.3",
     "dotenv": "17.3.1",
     "drizzle-orm": "0.45.2",

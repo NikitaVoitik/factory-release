@@ -9,6 +9,67 @@ import type { NotionQaTriggerStatus, NotionTriggerStatus } from "../notion/notio
 
 const COMPLEXITIES = TASK_COMPLEXITIES satisfies readonly Complexity[];
 
+export const slackThreads = sqliteTable(
+  "slack_threads",
+  {
+    id: text().primaryKey(),
+    workspaceId: text("workspace_id").notNull(),
+    channelId: text("channel_id").notNull(),
+    threadTs: text("thread_ts").notNull(),
+    initialText: text("initial_text").notNull(),
+    agentName: text("agent_name"),
+    sessionRef: text("session_ref"),
+    incorporatedTs: text("incorporated_ts"),
+    state: text({ enum: ["idle", "selecting", "executing", "posting", "blocked"] }).notNull(),
+    claimId: text("claim_id"),
+    capturedTs: text("captured_ts"),
+    issue: text(),
+  },
+  (table) => [
+    uniqueIndex("unique_slack_thread").on(table.workspaceId, table.channelId, table.threadTs),
+  ],
+);
+
+export const slackMessages = sqliteTable(
+  "slack_messages",
+  {
+    threadId: text("thread_id")
+      .notNull()
+      .references(() => slackThreads.id),
+    workspaceId: text("workspace_id").notNull(),
+    eventId: text("event_id").notNull(),
+    ts: text().notNull(),
+    userId: text("user_id").notNull(),
+    text: text().notNull(),
+    initialMention: integer("initial_mention", { mode: "boolean" }).notNull(),
+    incorporated: integer({ mode: "boolean" }).notNull().default(false),
+  },
+  (table) => [
+    uniqueIndex("unique_slack_event").on(table.workspaceId, table.eventId),
+    uniqueIndex("unique_slack_message").on(table.threadId, table.ts),
+    index("slack_messages_by_thread").on(table.threadId),
+  ],
+);
+
+export const slackPendingReceipts = sqliteTable(
+  "slack_pending_receipts",
+  {
+    threadId: text("thread_id").notNull(),
+    workspaceId: text("workspace_id").notNull(),
+    eventId: text("event_id").notNull(),
+    ts: text().notNull(),
+    userId: text("user_id").notNull(),
+    text: text().notNull(),
+    receivedAt: integer("received_at").notNull(),
+    expiresAt: integer("expires_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("unique_slack_pending_event").on(table.workspaceId, table.eventId),
+    uniqueIndex("unique_slack_pending_message").on(table.threadId, table.ts),
+    index("slack_pending_receipts_by_thread").on(table.threadId),
+  ],
+);
+
 const TASK_STATES = [
   "received",
   "software_queued",

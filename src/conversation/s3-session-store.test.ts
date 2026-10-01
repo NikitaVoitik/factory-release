@@ -108,6 +108,8 @@ describe("S3SessionStore at the Codex filesystem and S3 HTTP boundary", () => {
     await rm(directory, { recursive: true, force: true });
   });
 
+  // Two uploads and a restore transfer over 195 MiB. This is a bulk-I/O
+  // correctness regression, not a five-second throughput requirement.
   it("transfers actual JSONL bytes to an immutable key and restores private bytes", async () => {
     const largeSession = Buffer.concat([bytes, Buffer.alloc(65 * 1024 * 1024, 32)]);
     await writeFile(sourcePath, largeSession);
@@ -136,7 +138,7 @@ describe("S3SessionStore at the Codex filesystem and S3 HTTP boundary", () => {
     expect(followingAttempt.key).not.toBe(snapshot.key);
     expect(uploads[1]?.ifNoneMatch).toBe("*");
     expect(objects.get(key)?.length).toBe(largeSession.length);
-  });
+  }, 30_000);
 
   it("rejects invalid source identity, unrelated files, symlinks, and non-files before upload", async () => {
     const link = join(dirname(sourcePath), `rollout-2026-03-18T10-20-30-${otherThreadId}.jsonl`);

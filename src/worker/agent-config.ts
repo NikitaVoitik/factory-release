@@ -109,7 +109,6 @@ export function parseAgentConfigSnapshot(name: string, serialized: string): Agen
     (config.invocations["structured-qa"] || config.workspace === "product-qa") &&
     (config.workspace !== "product-qa" ||
       !config.invocations["structured-qa"] ||
-      config.invocations.conversation ||
       config.invocations["structured-software"])
   ) {
     throw new Error(`Agent ${name} requires the complete structured QA workflow on product-qa`);

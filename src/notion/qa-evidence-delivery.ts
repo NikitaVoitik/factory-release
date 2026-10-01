@@ -1,55 +1,18 @@
 import { createHash } from "node:crypto";
 import type { TaskStore } from "../persistence/task-store.ts";
 import { NotionNoWriteError, type NotionApiTaskSource } from "./notion-task-source.ts";
+import {
+  resolveQaEvidenceLink,
+  validateQaEvidenceDownload,
+  type QaEvidenceDownload,
+  type QaEvidenceLink,
+} from "../worker/qa-evidence-link.ts";
 
-export interface QaEvidenceDownload {
-  readonly bucket: string;
-  readonly origin: string;
-}
-
-export interface QaEvidenceLink {
-  readonly taskId: string;
-  readonly attemptId: string;
-  readonly url: string;
-}
-
-export function createQaEvidenceDownloadConfig(
-  environment: NodeJS.ProcessEnv = process.env,
-): QaEvidenceDownload | undefined {
-  const bucket = environment.FACTORY_QA_EVIDENCE_DOWNLOAD_BUCKET;
-  const origin = environment.FACTORY_QA_EVIDENCE_DOWNLOAD_ORIGIN;
-
-  if (!bucket && !origin) {
-    return undefined;
-  }
-
-  if (!bucket || !origin) {
-    throw new Error("QA evidence download bucket and HTTPS origin must be configured together");
-  }
-
-  return validateDownload({ bucket, origin });
-}
-
-function validateDownload(config: QaEvidenceDownload): QaEvidenceDownload {
-  const url = new URL(config.origin);
-
-  if (
-    url.protocol !== "https:" ||
-    url.username ||
-    url.password ||
-    url.search ||
-    url.hash ||
-    url.pathname !== "/" ||
-    (config.origin !== url.origin && config.origin !== `${url.origin}/`) ||
-    !config.bucket.trim()
-  ) {
-    throw new Error(
-      "QA evidence download requires a bucket and HTTPS origin only, without credentials, path, query or fragment",
-    );
-  }
-
-  return { bucket: config.bucket, origin: url.origin };
-}
+export {
+  createQaEvidenceDownloadConfig,
+  type QaEvidenceDownload,
+  type QaEvidenceLink,
+} from "../worker/qa-evidence-link.ts";
 
 /** Existing accepted reports are the outbox source of truth, including blocked
  * results with verified evidence. The durable row freezes the URL and POST intent.
@@ -72,7 +35,7 @@ export class NotionQaEvidenceDelivery {
     this.store = store;
     this.notion = notion;
     this.reportError = reportError;
-    this.download = download ? validateDownload(download) : undefined;
+    this.download = download ? validateQaEvidenceDownload(download) : undefined;
   }
 
   async sync(): Promise<void> {
@@ -81,33 +44,17 @@ export class NotionQaEvidenceDelivery {
     }
 
     for (const candidate of this.store.getNotionQaEvidenceCandidates()) {
-      const evidence = candidate.report.evidencePackage;
+      const link = resolveQaEvidenceLink(candidate, this.download);
 
-      if (
-        !candidate.pageId ||
-        !("manifestRef" in evidence) ||
-        evidence.manifestRef.bucket !== this.download.bucket
-      ) {
+      if (!candidate.pageId || !link) {
         continue;
       }
-
-      const ref = evidence.manifestRef;
-      const expectedPrefix = `qa/${encodeURIComponent(candidate.taskId)}/${encodeURIComponent(candidate.attemptId)}/`;
-
-      if (!ref.key.startsWith(expectedPrefix) || !ref.key.endsWith("/manifest.json")) {
-        continue;
-      }
-
-      // Keys already contain encoded task/attempt identifiers; encode each literal
-      // S3 segment once more for its HTTP representation (including percent signs).
-      const key = ref.key.slice(0, -"manifest.json".length) + "report.md";
-      const url = `${this.download.origin}/${key.split("/").map(encodeURIComponent).join("/")}`;
 
       const record = this.store.ensureQaEvidenceComment(
         candidate.taskId,
         candidate.attemptId,
         candidate.pageId,
-        url,
+        link.url,
       );
 
       const marker = createHash("sha256")

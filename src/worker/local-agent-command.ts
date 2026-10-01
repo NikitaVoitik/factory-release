@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { join } from "node:path";
+import { isCoordinatorOnlyEnvironmentVariable } from "../dispatcher/worker-environment.ts";
 import type { CommandRunner } from "./command-runner.ts";
 
 const DEFAULT_RUN_MS = 2 * 60 * 60_000;
@@ -149,7 +150,7 @@ const BASE_ENVIRONMENT = [
   "FACTORY_AGENT_RUN_TIMEOUT_MS",
 ];
 
-/** No coordinator/Notion environment or arbitrary inherited secrets enter Codex. */
+/** No coordinator-only settings or arbitrary inherited secrets enter Codex. */
 export function localAgentEnvironment(
   source: NodeJS.ProcessEnv,
   runDirectory: string,
@@ -165,8 +166,7 @@ export function localAgentEnvironment(
   for (const name of (source.FACTORY_AGENT_ALLOW_ENV ?? "").split(",").filter(Boolean)) {
     if (
       !/^[A-Z][A-Z0-9_]*$/u.test(name) ||
-      name.startsWith("NOTION_") ||
-      name.startsWith("FACTORY_NOTION_") ||
+      isCoordinatorOnlyEnvironmentVariable(name) ||
       name === "HOME" ||
       name === "CODEX_HOME"
     ) {

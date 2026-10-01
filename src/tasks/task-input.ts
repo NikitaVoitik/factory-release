@@ -1,7 +1,7 @@
 import * as v from "valibot";
 import { SOFTWARE_REPOSITORIES, pullRequestUrlMatchesRepository } from "./repositories.ts";
 
-export const TASK_SOURCES = ["notion", "cli"] as const;
+export const TASK_SOURCES = ["notion", "cli", "agent", "slack"] as const;
 
 export const TASK_TYPES = [
   "Bug",
@@ -57,6 +57,11 @@ export type TaskInput = Omit<ParsedTaskInput, "pullRequests"> & {
 };
 
 export type TaskSource = (typeof TASK_SOURCES)[number];
+
+/** Conversational QA intake never authorizes software implementation. */
+export function isQaOnlyTaskSource(source: TaskSource): boolean {
+  return source === "agent" || source === "slack";
+}
 
 export type TaskType = (typeof TASK_TYPES)[number];
 

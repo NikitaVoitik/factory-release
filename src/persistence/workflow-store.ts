@@ -21,7 +21,7 @@ import type {
   NotionTaskStatus,
   NotionTriggerStatus,
 } from "../notion/notion-task-source.ts";
-import type { TaskInput } from "../tasks/task-input.ts";
+import { isQaOnlyTaskSource, type TaskInput, type TaskSource } from "../tasks/task-input.ts";
 import { requireReusableWorkerId } from "../reusable-worker-id.ts";
 import type { QaReport } from "../worker/qa-report.ts";
 import type { FactoryDatabase } from "./database.ts";
@@ -229,7 +229,17 @@ export class TaskStore {
         }
 
         const now = this.readClock();
-        const created = initializeTask(taskId, input, now);
+        const initialized = initializeTask(taskId, input, now);
+
+        // Conversational intake requests QA only, never software implementation.
+        const created = isQaOnlyTaskSource(input.source)
+          ? {
+              ...initialized,
+              task: { ...initialized.task, state: "prepped" as const },
+              nextAction: { type: "enqueue" as const, workType: "qa" as const },
+            }
+          : initialized;
+
         this.database
           .insert(tasks)
           .values({
@@ -278,6 +288,98 @@ export class TaskStore {
           created: true,
           task: this.settleNextAction(created.task, created.nextAction),
         };
+      },
+      { behavior: "immediate" },
+    );
+  }
+
+  /** Admit an already normalized agent request into the regular QA queue.
+   * Conversation binding belongs to the caller; sessionRef is a task ID.
+   * Only terminal QA tasks can be refreshed, never a running snapshot. */
+  admitAgentQa(sessionRef: string | null, input: TaskInput): Task {
+    if (!isQaOnlyTaskSource(input.source)) {
+      throw new Error("Agent QA admission requires an agent or legacy Slack task input");
+    }
+
+    return this.database.transaction(
+      () => {
+        if (sessionRef === null) {
+          const created = this.createTask(this.createId(), input);
+
+          if (!created.created) {
+            throw new Error("Agent QA task already exists; use its session reference");
+          }
+
+          return created.task;
+        }
+
+        const before = this.getTask(sessionRef);
+
+        if (
+          !before ||
+          before.source !== input.source ||
+          before.sourceId !== (input.sourceId ?? null)
+        ) {
+          throw new Error("Session does not refer to this agent QA task");
+        }
+
+        if (
+          before.queueEntry ||
+          before.activeAttempt ||
+          !["qa_passed", "qa_failed", "blocked"].includes(before.state)
+        ) {
+          throw new Error("Agent QA task is active; wait for the current attempt");
+        }
+
+        const now = this.readClock();
+        this.database
+          .update(tasks)
+          .set({
+            title: input.title,
+            summary: input.summary ?? null,
+            description: input.description,
+            complexity: input.complexity,
+            taskTypes: input.taskTypes,
+            updatedAt: now,
+          })
+          .where(eq(tasks.id, sessionRef))
+          .run();
+        this.database
+          .delete(pullRequests)
+          .where(and(eq(pullRequests.taskId, sessionRef), eq(pullRequests.kind, "reference")))
+          .run();
+
+        for (const reference of input.pullRequests ?? []) {
+          this.database
+            .insert(pullRequests)
+            .values({
+              taskId: sessionRef,
+              attemptId: null,
+              kind: "reference",
+              repository: reference.repository,
+              branch: reference.branch,
+              url: reference.url,
+              createdAt: now,
+            })
+            .run();
+        }
+
+        const version = before.version + 1;
+        this.updateTask(sessionRef, "prepped", version);
+        this.insertTransition(
+          sessionRef,
+          version,
+          input.source === "slack" ? "slack.qa_requested" : "agent.qa_requested",
+          before.state,
+          "prepped",
+          null,
+          null,
+        );
+
+        return this.settleNextAction(this.requireTask(sessionRef), {
+          type: "enqueue",
+          workType: "qa",
+        });
       },
       { behavior: "immediate" },
     );
@@ -574,7 +676,7 @@ export class TaskStore {
           return { accepted: false, reason: "task_not_found" };
         }
 
-        if (task.state !== "blocked") {
+        if (isQaOnlyTaskSource(task.source) || task.state !== "blocked") {
           return { accepted: false, reason: "invalid_transition" };
         }
 
@@ -1831,6 +1933,16 @@ export class TaskStore {
     return this.applyEvent(entry.taskId, expectedVersion, event);
   }
 
+  getTaskBySource(source: TaskSource, sourceId: string): Task | null {
+    const row = this.database
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(and(eq(tasks.source, source), eq(tasks.sourceId, sourceId)))
+      .get();
+
+    return row ? this.getTask(row.id) : null;
+  }
+
   getTask(taskId: string): Task | null {
     const taskRow = this.database.select().from(tasks).where(eq(tasks.id, taskId)).get();
 
@@ -2247,7 +2359,10 @@ export class TaskStore {
   }
 
   private settleNextAction(task: Task, nextAction: NextAction): Task {
-    if (nextAction.type !== "enqueue") {
+    if (
+      nextAction.type !== "enqueue" ||
+      (isQaOnlyTaskSource(task.source) && nextAction.workType === "software")
+    ) {
       return this.requireTask(task.id);
     }
 
