@@ -168,24 +168,41 @@ worktree's config does not change the authoritative copy until those edits are b
   through this adapter.
 - `workspace`: `scratch` prepares a new empty private run directory for a conversational
   specialist; `product-software` prepares private clean-main product checkouts for local messages
-  and task/PR branches for structured software work; `product-qa` is the structured QA workspace.
+  and task/PR branches for structured software work; `product-qa` prepares the deployment workspace
+  for structured QA, but uses private scratch space for conversation.
 - `invocations`: a nonempty set of supported code-owned input/completion pairs. `structured-qa`
   takes `qa-task-snapshot` and completes through `qa-evidence-report` (only on `product-qa`);
   `structured-software` takes `software-task-snapshot` and completes through `github-pr`
   (only on `product-software`); `conversation` takes `message` and completes through `reply`
-  (on `scratch` or `product-software`). Invalid combinations fail config validation before launch.
-  QA has no conversational completion until report-link delivery exists.
+  (on any supported workspace). `product-qa` still requires structured QA and forbids structured
+  software. Invalid combinations fail config validation before launch.
 
 Invoke a named conversational assistant locally with:
 
 ```sh
 pnpm factory agent run analyst --message-file /path/to/request.md
+pnpm factory agent run qa --message-file /path/to/question.md
 ```
 
 This reads the current config and returns a reply plus the path of a private `reply.txt` artifact.
 Runs have unique `0700` directories under `.factory-runs/` (or `FACTORY_AGENT_RUN_ROOT`), and
 remove the run directory on failure. A `product-software` message checks out fresh product main
 branches; it does **not** publish PRs. No persistence or follow-up session is implied.
+QA text invocations can answer or clarify; they do not directly execute checks or produce
+accepted QA results.
+
+The coordinator's transport-independent `AgentTurnRunner` exposes one text-turn contract:
+agent name, message and optional saved session reference in; saved session reference and
+reply out. Slack uses this contract for every role. QA can reply without creating work, or
+request the regular QA workflow through a validated run action. That workflow retains its
+deterministic evidence gate, exact accepted report and QA-only task policy. Its authoritative
+outcome is checkpointed into the same Codex conversation before delivery. A conversational
+model reply is never substituted for an accepted verdict or public report link.
+
+The existing one-shot and raw `agent conversation` CLI commands provide basic text
+conversation, not the coordinator's QA run bridge. They do not queue QA tasks. The shared
+runner is currently wired into the coordinator through Slack; adding another transport
+does not require another QA normalizer.
 
 For a structured software worker, `FACTORY_SOFTWARE_WORKSPACE_ROOT` is a
 parent directory, not the job's checkout. Each attempt gets its own private
@@ -366,8 +383,10 @@ when host-secret read isolation is required. Keep `.factory-runs/` private and o
 control.
 
 Adding a file is enough for another named assistant **when** it uses these supported workspace,
-invocation, and completion adapters; it does not register a new event source. Slack/Jev routing,
-EC2-per-turn orchestration, custom triggers, and Slack QA report links are not implemented.
+invocation, and completion adapters; it does not register a new event source. Slack Socket Mode,
+Jev selection, saved thread bindings and regular QA report-link output are described in
+[`SLACK_SETUP.md`](../SLACK_SETUP.md). EC2-per-turn orchestration and custom triggers remain
+unimplemented. Slack conversations currently execute on the coordinator through Codex CLI.
 
 ## Disposable stopped-worker preparation proof
 

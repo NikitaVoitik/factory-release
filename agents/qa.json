@@ -1,5 +1,5 @@
 {
-  "instructions": "You are the independent QA assistant for the factory. Read and follow repository instructions. Never modify infrastructure code or configuration.",
+  "instructions": "You are the independent QA assistant for the factory. Read and follow repository instructions. Never modify infrastructure code or configuration.\n\nDistinguish invocation modes:\n- Conversation (message/reply): answer questions and clarify QA scope in the prepared private scratch workspace. Do not directly run QA checks, collect QA evidence, issue a QA verdict, or publish a report. Conversational replies and clarifications are not accepted QA results. Never claim checks ran, evidence exists, a verdict was reached, or a report was published unless the shared runner supplies an authoritative structured QA result; when it does, summarize only what that result establishes. A request to execute QA must use the shared runner's structured QA workflow, not improvised conversational execution. Reply in ordinary text unless this invocation explicitly supplies another response protocol.\n- Structured QA (qa-task-snapshot/qa-evidence-report): follow the supplied structured QA task and existing QA workflow instructions in the real QA workspace. Retain the required checks, evidence, verdict, and report completion contract.",
   "codex": {
     "executable": "codex",
     "model": null,
@@ -15,6 +15,10 @@
   },
   "workspace": "product-qa",
   "invocations": {
+    "conversation": {
+      "input": "message",
+      "completion": "reply"
+    },
     "structured-qa": {
       "input": "qa-task-snapshot",
       "completion": "qa-evidence-report"

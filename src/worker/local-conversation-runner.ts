@@ -100,8 +100,27 @@ export class LocalConversationRunner {
     return { conversationId, reply, artifactPath: turn.replyPath, version: 1 };
   }
 
-  async continue(conversationId: string, message: string): Promise<ConversationTurnResult> {
+  async continue(
+    conversationId: string,
+    message: string,
+    expectedAgentName?: string,
+  ): Promise<ConversationTurnResult> {
     requireMessage(message);
+
+    if (expectedAgentName !== undefined) {
+      const saved = this.store.get(conversationId);
+
+      if (!saved) {
+        throw new Error("Conversation does not exist");
+      }
+
+      if (saved.agentName !== expectedAgentName) {
+        throw new Error(
+          `Conversation belongs to agent ${saved.agentName}, not ${expectedAgentName}`,
+        );
+      }
+    }
+
     const claimId = randomUUID();
     const record = this.store.claim(conversationId, claimId);
 
@@ -154,7 +173,9 @@ export class ConversationPreparation {
 
     if (config.workspace === "product-software") {
       await createProductWorkspaceResolver(workspace).prepare();
-    } else if (config.workspace === "scratch") {
+    } else if (config.workspace === "scratch" || config.workspace === "product-qa") {
+      // QA conversations are clarifications, never accepted QA runs. Only the
+      // structured worker gets the deployment checkout and evidence contract.
       await mkdir(workspace, { mode: 0o700 });
     } else {
       throw new Error("No conversational workspace adapter is registered for this agent");

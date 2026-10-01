@@ -21,10 +21,8 @@ import {
 import { LocalQaProcessLauncher } from "../dispatcher/local-qa-process-launcher.ts";
 import { LocalSoftwareProcessLauncher } from "../dispatcher/local-software-process-launcher.ts";
 import { NotionApiTaskSource } from "../notion/notion-task-source.ts";
-import {
-  createQaEvidenceDownloadConfig,
-  NotionQaEvidenceDelivery,
-} from "../notion/qa-evidence-delivery.ts";
+import { NotionQaEvidenceDelivery } from "../notion/qa-evidence-delivery.ts";
+import { createQaEvidenceDownloadConfig } from "../worker/qa-evidence-link.ts";
 import { openFactoryDatabase } from "../persistence/database.ts";
 import { ConversationStore } from "../persistence/conversation-store.ts";
 import { TaskStore } from "../persistence/task-store.ts";
@@ -41,8 +39,20 @@ import { ReusableWorkerStartCoordinator } from "../dispatcher/reusable-worker-st
 import { ReusableWorkerStopCoordinator } from "../dispatcher/reusable-worker-stop-coordinator.ts";
 import { WorkerBootstrapMailbox } from "../worker/ssm-bootstrap.ts";
 import { requireReusableWorkerId } from "../reusable-worker-id.ts";
+import { LocalConversationRunner } from "../worker/local-conversation-runner.ts";
+import { createSlackConfig } from "../slack/config.ts";
+import { SlackClient } from "../slack/slack-client.ts";
+import { SlackSocketMode } from "../slack/socket-mode.ts";
+import { JevSelector } from "../slack/jev-selector.ts";
+import { SlackThreadStore } from "../slack/thread-store.ts";
+import { SlackThreadRouter } from "../slack/thread-router.ts";
+import { QaTurnWorkflow } from "../worker/qa-turn-workflow.ts";
+import { AgentTurnRunner } from "../worker/agent-turn-runner.ts";
+import { SlackTurnExecutor } from "../slack/turn-executor.ts";
 
 loadDotenv({ quiet: true });
+
+const slackConfig = createSlackConfig();
 
 const executionMode = process.env.FACTORY_EXECUTION_MODE ?? "local";
 
@@ -254,12 +264,10 @@ const qaEvidenceDownload = createQaEvidenceDownloadConfig();
 
 if (
   qaEvidenceDownload &&
-  (qaEvidenceMode !== "s3" ||
-    qaEvidenceDownload.bucket !== qaEvidenceBucket ||
-    !process.env.NOTION_ACCESS_TOKEN?.trim())
+  (qaEvidenceMode !== "s3" || qaEvidenceDownload.bucket !== qaEvidenceBucket)
 ) {
   throw new Error(
-    "QA evidence download requires verified S3 evidence mode, its matching bucket and Notion integration",
+    "QA evidence download requires verified S3 evidence mode and its matching bucket",
   );
 }
 
@@ -287,6 +295,12 @@ const qaEvidenceVerifier =
 const database = openFactoryDatabase(databasePath);
 
 const store = new TaskStore(database);
+
+let agentTurns: AgentTurnRunner | undefined;
+
+let slackRouter: SlackThreadRouter | undefined;
+
+let slackSocket: SlackSocketMode | undefined;
 
 const coordinatorUrl =
   workOrderUrl ?? process.env.FACTORY_COORDINATOR_URL ?? `http://127.0.0.1:${port}`;
@@ -328,6 +342,8 @@ const softwareLauncher =
           } else {
             failActiveAttemptOnWorkerExit(store, request);
           }
+
+          agentTurns?.notifyProgress();
         },
         process.env.FACTORY_SOFTWARE_LOG_ROOT ??
           process.env.FACTORY_QA_ARTIFACT_ROOT ??
@@ -350,6 +366,8 @@ const qaLauncher =
           } else {
             failActiveAttemptOnWorkerExit(store, request);
           }
+
+          agentTurns?.notifyProgress();
         },
         workOrderUrl,
       )
@@ -426,21 +444,35 @@ const bucket = process.env.FACTORY_AGENT_SESSION_BUCKET;
 
 const region = process.env.FACTORY_AGENT_SESSION_REGION;
 
+if (slackConfig && (!bucket || !region)) {
+  throw new Error("Slack requires FACTORY_AGENT_SESSION_BUCKET and FACTORY_AGENT_SESSION_REGION");
+}
+
 const sessionClient = bucket && region ? new S3Client({ region }) : undefined;
 
-const turns =
-  bucket && region && sessionClient
-    ? new ConversationTurnCoordinator(
-        new ConversationStore(database),
-        new S3SessionStore(bucket, region, sessionClient),
-      )
-    : undefined;
+const conversationStore = new ConversationStore(database);
 
-const drain = new DeploymentDrain(database, dispatcher, () =>
-  remoteQa
+const sessionObjects =
+  bucket && region && sessionClient ? new S3SessionStore(bucket, region, sessionClient) : undefined;
+
+const turns = sessionObjects
+  ? new ConversationTurnCoordinator(conversationStore, sessionObjects)
+  : undefined;
+
+const slackThreads = slackConfig ? new SlackThreadStore(database) : undefined;
+
+const drain = new DeploymentDrain(database, dispatcher, () => {
+  const workers = remoteQa
     ? remoteQa.activeWorkerCount()
-    : softwareLauncher.activeWorkerCount() + qaLauncher.activeWorkerCount(),
-);
+    : softwareLauncher.activeWorkerCount() + qaLauncher.activeWorkerCount();
+
+  return (
+    workers +
+    (slackThreads
+      ?.list()
+      .filter((thread) => ["selecting", "executing", "posting"].includes(thread.state)).length ?? 0)
+  );
+});
 
 // Apply before constructing admission routes or starting the automatic runner.
 if (startDrained === "1") {
@@ -451,7 +483,19 @@ const runner =
   dispatcher || qaEvidenceDelivery
     ? new CoordinatorRunner(
         store,
-        drain,
+        {
+          reconcile: async () => {
+            await drain.reconcile();
+            agentTurns?.notifyProgress();
+          },
+          dispatchNext: async () => {
+            try {
+              return await drain.dispatchNext();
+            } finally {
+              agentTurns?.notifyProgress();
+            }
+          },
+        },
         notion,
         console.error,
         1_000,
@@ -462,6 +506,71 @@ const runner =
       )
     : undefined;
 
+const stateChanged = () => {
+  agentTurns?.notifyProgress();
+  runner?.wake();
+};
+
+if (slackConfig && slackThreads && sessionObjects) {
+  const slack = new SlackClient({ botToken: slackConfig.botToken });
+  const identity = await slack.getIdentity();
+  const qaAvailable = Boolean(remoteQa || qaWorkspaceRoot || qaAgentExecutable);
+
+  if (!slackConfig.workspaceIds.includes(identity.workspaceId)) {
+    throw new Error("Slack bot workspace is not in FACTORY_SLACK_WORKSPACE_IDS");
+  }
+
+  const jev = new JevSelector({
+    codex: {
+      executable: process.env.FACTORY_CODEX_EXECUTABLE ?? "codex",
+      model: process.env.FACTORY_CODEX_MODEL,
+      mcps: { enabled: [], disabled: [] },
+    },
+  });
+
+  const agents = new AgentTurnRunner({
+    conversations: new LocalConversationRunner(conversationStore, sessionObjects),
+    qa: qaAvailable ? new QaTurnWorkflow(store, qaEvidenceDownload) : undefined,
+    wake: () => runner?.wake(),
+  });
+
+  agentTurns = agents;
+
+  const executor = new SlackTurnExecutor({ agents });
+
+  const router = new SlackThreadRouter({
+    store: slackThreads,
+    selectAgent: (message) => jev.select(message),
+    executeTurn: (turn) => executor.executeTurn(turn),
+    postReply: (reply) => slack.postReply(reply),
+    onIssue: (issue) => {
+      console.error(issue.message);
+      void slack
+        .postReply({
+          channelId: issue.binding.channelId,
+          threadTs: issue.binding.threadTs,
+          text: `${issue.message}\nFactory will not automatically replay this turn. An operator must inspect and reconcile it.`,
+        })
+        .catch((error: Error) => {
+          console.error(error.message);
+        });
+    },
+  });
+
+  slackRouter = router;
+
+  slackSocket = new SlackSocketMode({
+    appToken: slackConfig.appToken,
+    botUserId: identity.botUserId,
+    workspaceIds: slackConfig.workspaceIds,
+    channelIds: slackConfig.channelIds,
+    onMessage: async (message) => {
+      router.accept(message);
+    },
+    onError: (error) => console.error(error.message),
+  });
+}
+
 const server = turns
   ? createConversationCoordinatorServer(
       store,
@@ -469,7 +578,7 @@ const server = turns
       undefined,
       dispatcher ? drain : undefined,
       notion,
-      () => runner?.wake(),
+      stateChanged,
       qaEvidenceVerifier,
     )
   : createCoordinatorServer(
@@ -477,14 +586,21 @@ const server = turns
       undefined,
       dispatcher ? drain : undefined,
       notion,
-      () => runner?.wake(),
+      stateChanged,
       qaEvidenceVerifier,
     );
 
 const deploymentServer =
   deploymentPort === undefined
     ? undefined
-    : createDeploymentControlServer(drain, () => runner?.wake());
+    : createDeploymentControlServer(
+        drain,
+        () => {
+          slackRouter?.start();
+          stateChanged();
+        },
+        () => slackRouter?.stop(),
+      );
 
 const workerHttpsServer =
   workerHttpsPort !== undefined && workerTlsCertPath && workerTlsKeyPath
@@ -494,11 +610,11 @@ const workerHttpsServer =
           cert: readFileSync(workerTlsCertPath),
           key: readFileSync(workerTlsKeyPath),
         },
-        () => runner?.wake(),
+        stateChanged,
         remoteQa
           ? async (lease) => {
               await remoteQa.onCleanupAcknowledged(lease);
-              runner?.wake();
+              stateChanged();
             }
           : undefined,
         qaEvidenceVerifier,
@@ -518,9 +634,24 @@ if (workerHttpsServer && workerHttpsPort !== undefined) {
 server.listen(port, host, () => {
   process.stdout.write(`Factory coordinator listening at http://${host}:${port}\n`);
   runner?.start();
+
+  if (!drain.status().draining) {
+    slackRouter?.start();
+  }
+
+  void slackSocket?.start().catch((error: Error) => {
+    slackRouter?.stop();
+    console.error(error.message);
+    server.close();
+  });
 });
 
 server.once("close", () => {
+  slackRouter?.stop();
+  agentTurns?.stop();
+  void slackSocket?.stop().catch((error: Error) => {
+    console.error(error.message);
+  });
   runner?.stop();
   deploymentServer?.close();
   workerHttpsServer?.close();
