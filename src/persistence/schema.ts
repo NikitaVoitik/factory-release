@@ -159,6 +159,7 @@ export const codexCloudAttempts = sqliteTable(
       .notNull()
       .default("legacy"),
     cloudTurnId: text("cloud_turn_id"),
+    authActor: text("auth_actor"),
     environmentCorroborated: integer("environment_corroborated", { mode: "boolean" })
       .notNull()
       .default(false),
@@ -360,7 +361,7 @@ export const conversationSessions = sqliteTable(
       "conversation_status_claim",
       sql`(${table.status} = 'idle' AND ${table.claimId} IS NULL) OR (${table.status} IN ('running', 'blocked') AND ${table.claimId} IS NOT NULL)`,
     ),
-    check("conversation_snapshot_bytes", sql`${table.snapshotBytes} BETWEEN 1 AND 67108864`),
+    check("conversation_snapshot_bytes", sql`${table.snapshotBytes} BETWEEN 1 AND 268435456`),
     check("conversation_status", sql`${table.status} IN ('idle', 'running', 'blocked')`),
     check(
       "conversation_credential_digest",

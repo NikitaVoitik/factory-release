@@ -1110,6 +1110,7 @@ export class TaskStore {
         cloudTaskUrl: codexCloudAttempts.cloudTaskUrl,
         backend: codexCloudAttempts.backend,
         cloudTurnId: codexCloudAttempts.cloudTurnId,
+        authActor: codexCloudAttempts.authActor,
         environmentCorroborated: codexCloudAttempts.environmentCorroborated,
         createdAt: codexCloudAttempts.createdAt,
         submittedAt: codexCloudAttempts.submittedAt,
@@ -1171,7 +1172,7 @@ export class TaskStore {
     attemptId: string,
     cloudTaskId: string,
     cloudTaskUrl: string,
-    modern?: { readonly turnId: string },
+    modern?: { readonly turnId: string; readonly authActor?: string },
   ): boolean {
     return (
       this.database
@@ -1181,6 +1182,7 @@ export class TaskStore {
           cloudTaskId,
           cloudTaskUrl,
           cloudTurnId: modern?.turnId ?? null,
+          authActor: modern?.authActor ?? null,
           submittedAt: this.readClock(),
         })
         .where(

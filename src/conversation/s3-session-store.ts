@@ -1,11 +1,13 @@
 import { GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
+import { lstat, mkdir, open, rename, rm, type FileHandle } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { literal, object, safeParse, string } from "valibot";
+import { SESSION_SNAPSHOT_BYTES } from "../payload-limits.ts";
+import { digestStream } from "../stream-integrity.ts";
 
-const MAX_BYTES = 64 * 1024 * 1024;
+const METADATA_BYTES = 1024 * 1024;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -70,7 +72,7 @@ async function safeDirectory(home: string, path: string, create = false): Promis
 function checkMetadata(content: Buffer, threadId: string): void {
   const end = content.indexOf(10);
 
-  if (end < 0 || end > 1024 * 1024) {
+  if (end < 0 || end > METADATA_BYTES) {
     throw new Error("Missing Codex session metadata");
   }
 
@@ -128,45 +130,46 @@ export class S3SessionStore {
     await safeDirectory(home, dirname(sourcePath));
 
     const handle = await open(sourcePath, constants.O_RDONLY | constants.O_NOFOLLOW);
-    let content: Buffer;
 
     try {
       const info = await handle.stat();
 
-      if (!info.isFile() || info.size > MAX_BYTES) {
+      if (!info.isFile() || info.size > SESSION_SNAPSHOT_BYTES) {
         throw new Error("Invalid session file size/type");
       }
 
-      content = await handle.readFile();
+      await checkFileMetadata(handle, threadId);
 
-      if (content.length !== info.size || content.length > MAX_BYTES) {
+      const fingerprint = await digestStream(
+        handle.createReadStream({ start: 0, autoClose: false }),
+        SESSION_SNAPSHOT_BYTES,
+      );
+
+      if (fingerprint.bytes !== info.size) {
         throw new Error("Session changed during upload");
       }
 
+      const key = `sessions/${conversationId}/v${generation}/${threadId}-${randomUUID()}.jsonl`;
+      await this.client.send(
+        new PutObjectCommand({
+          Bucket: this.bucket,
+          Key: key,
+          Body: handle.createReadStream({ start: 0, autoClose: false }),
+          ContentLength: fingerprint.bytes,
+          IfNoneMatch: "*",
+          ChecksumSHA256: Buffer.from(fingerprint.sha256, "hex").toString("base64"),
+        }),
+      );
       const after = await handle.stat();
 
       if (after.size !== info.size || after.mtimeMs !== info.mtimeMs) {
         throw new Error("Session changed during upload");
       }
+
+      return { key, relativePath, sha256: fingerprint.sha256, bytes: fingerprint.bytes };
     } finally {
       await handle.close();
     }
-
-    checkMetadata(content, threadId);
-    const hash = createHash("sha256").update(content).digest();
-    const key = `sessions/${conversationId}/v${generation}/${threadId}-${randomUUID()}.jsonl`;
-    await this.client.send(
-      new PutObjectCommand({
-        Bucket: this.bucket,
-        Key: key,
-        Body: content,
-        ContentLength: content.length,
-        IfNoneMatch: "*",
-        ChecksumSHA256: hash.toString("base64"),
-      }),
-    );
-
-    return { key, relativePath, sha256: hash.toString("hex"), bytes: content.length };
   }
 
   async restore(snapshot: StoredSessionFile, threadId: string, codexHome: string): Promise<string> {
@@ -188,7 +191,7 @@ export class S3SessionStore {
     if (
       !Number.isSafeInteger(snapshot.bytes) ||
       snapshot.bytes < 0 ||
-      snapshot.bytes > MAX_BYTES ||
+      snapshot.bytes > SESSION_SNAPSHOT_BYTES ||
       !/^[0-9a-f]{64}$/.test(snapshot.sha256)
     ) {
       throw new Error("Invalid session manifest");
@@ -210,48 +213,43 @@ export class S3SessionStore {
       !response.Body ||
       (response.ContentLength !== undefined && response.ContentLength !== snapshot.bytes)
     ) {
+      await response.Body?.transformToWebStream().cancel();
       throw new Error("Invalid S3 session body length");
     }
-
-    const chunks: Uint8Array[] = [];
-    let count = 0;
-
-    for await (const chunk of response.Body.transformToWebStream()) {
-      if (!(chunk instanceof Uint8Array)) {
-        throw new Error("Invalid S3 session chunk");
-      }
-
-      const buffer: Uint8Array = chunk;
-      count += buffer.length;
-
-      if (count > MAX_BYTES || count > snapshot.bytes) {
-        throw new Error("Oversized S3 session body");
-      }
-
-      chunks.push(buffer);
-    }
-
-    const content = Buffer.concat(chunks);
-
-    if (
-      count !== snapshot.bytes ||
-      createHash("sha256").update(content).digest("hex") !== snapshot.sha256
-    ) {
-      throw new Error("S3 session integrity mismatch");
-    }
-
-    checkMetadata(content, threadId);
 
     const temporary = join(dirname(destination), `.rollout-${randomUUID()}.tmp`);
 
     const handle = await open(
       temporary,
-      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
+      constants.O_RDWR | constants.O_CREAT | constants.O_EXCL,
       0o600,
     );
 
     try {
-      await handle.writeFile(content);
+      const hash = createHash("sha256");
+      let count = 0;
+
+      for await (const chunk of response.Body.transformToWebStream()) {
+        if (!(chunk instanceof Uint8Array)) {
+          throw new Error("Invalid S3 session chunk");
+        }
+
+        count += chunk.byteLength;
+
+        if (count > snapshot.bytes) {
+          throw new Error("Oversized S3 session body");
+        }
+
+        hash.update(chunk);
+        // eslint-disable-next-line no-await-in-loop -- sequential writes preserve JSONL order
+        await handle.writeFile(chunk);
+      }
+
+      if (count !== snapshot.bytes || hash.digest("hex") !== snapshot.sha256) {
+        throw new Error("S3 session integrity mismatch");
+      }
+
+      await checkFileMetadata(handle, threadId);
       await handle.close();
       await rename(temporary, destination);
     } catch (error) {
@@ -262,4 +260,10 @@ export class S3SessionStore {
 
     return destination;
   }
+}
+
+async function checkFileMetadata(handle: FileHandle, threadId: string): Promise<void> {
+  const prefix = Buffer.alloc(METADATA_BYTES + 1);
+  const { bytesRead } = await handle.read(prefix, 0, prefix.length, 0);
+  checkMetadata(prefix.subarray(0, bytesRead), threadId);
 }

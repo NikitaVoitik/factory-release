@@ -75,9 +75,10 @@ export class CodexCloudDispatcher implements Dispatcher {
     const config = await loadAgentConfig("software");
     requireAgentInvocation(config, "structured-software");
 
-    if (this.options.backend === "codex-new-cloud") {
-      await requireNewCloudEnvironment(this.newExecutable(), this.options.environmentId);
-    }
+    const authActor =
+      this.options.backend === "codex-new-cloud"
+        ? await requireNewCloudEnvironment(this.newExecutable(), this.options.environmentId)
+        : undefined;
 
     const task = this.store.getTask(next.taskId);
 
@@ -124,6 +125,10 @@ export class CodexCloudDispatcher implements Dispatcher {
     if (cloud && snapshot) {
       try {
         if (cloud.backend === "codex-new-cloud") {
+          if (!authActor) {
+            throw new Error("Native Cloud actor preflight is missing");
+          }
+
           const receipt = await submitNewCloud(
             this.newExecutable(),
             cloud.environmentId,
@@ -134,11 +139,13 @@ export class CodexCloudDispatcher implements Dispatcher {
               this.options.baseBranch,
             ),
             config.codex.model,
+            authActor,
           );
 
           if (
             !this.store.recordCloudSubmission(attemptId, receipt.id, receipt.url, {
               turnId: receipt.turnId,
+              authActor: receipt.authActor,
             })
           ) {
             throw new Error("Cloud submission is no longer reserved");
@@ -151,6 +158,7 @@ export class CodexCloudDispatcher implements Dispatcher {
               this.newExecutable(),
               receipt.id,
               cloud.environmentId,
+              receipt.authActor,
             )
           ) {
             this.store.recordCloudEnvironmentCorroboration(attemptId);
@@ -190,8 +198,8 @@ export class CodexCloudDispatcher implements Dispatcher {
     return this.started(request);
   }
 
-  private newExecutable(): string {
-    return this.options.newCloudExecutable ?? "codex-new-cloud";
+  private newExecutable(): string | undefined {
+    return this.options.newCloudExecutable;
   }
 
   private started(request: LaunchRequest): DispatchResult {
@@ -232,6 +240,7 @@ export class CodexCloudDispatcher implements Dispatcher {
           if (
             !cloud.cloudTaskId ||
             !cloud.cloudTurnId ||
+            !cloud.authActor ||
             cloud.cloudTaskUrl !== `https://chatgpt.com/c/${cloud.cloudTaskId}`
           ) {
             throw new Error("Cloud turn identity is missing");
@@ -246,6 +255,7 @@ export class CodexCloudDispatcher implements Dispatcher {
                 this.newExecutable(),
                 cloud.cloudTaskId,
                 cloud.environmentId,
+                cloud.authActor,
               ))
             ) {
               continue;
@@ -261,6 +271,7 @@ export class CodexCloudDispatcher implements Dispatcher {
             this.newExecutable(),
             cloud.cloudTaskId,
             cloud.cloudTurnId,
+            cloud.authActor,
           );
 
           // eslint-disable-next-line no-await-in-loop -- shared GitHub publication owner

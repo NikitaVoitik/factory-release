@@ -109,27 +109,33 @@ describe("S3SessionStore at the Codex filesystem and S3 HTTP boundary", () => {
   });
 
   it("transfers actual JSONL bytes to an immutable key and restores private bytes", async () => {
+    const largeSession = Buffer.concat([bytes, Buffer.alloc(65 * 1024 * 1024, 32)]);
+    await writeFile(sourcePath, largeSession);
     const snapshot = await store.upload(conversationId, threadId, 2, sourcePath);
     const key = `/example-factory-sessions/${snapshot.key}`;
     expect(snapshot.key).toMatch(
       new RegExp(`^sessions/${conversationId}/v2/${threadId}-[0-9a-f-]{36}\\.jsonl$`, "u"),
     );
     expect(uploads).toEqual([{ key, ifNoneMatch: "*" }]);
-    expect(objects.get(key)).toEqual(bytes);
+    expect(objects.get(key)?.length).toBe(largeSession.length);
     expect(snapshot).toEqual({
       key: snapshot.key,
       relativePath,
-      sha256: createHash("sha256").update(bytes).digest("hex"),
-      bytes: bytes.length,
+      sha256: createHash("sha256").update(largeSession).digest("hex"),
+      bytes: largeSession.length,
     });
     const restored = await store.restore(snapshot, threadId, destination);
     expect(restored).toBe(join(destination, relativePath));
-    expect(await readFile(restored)).toEqual(bytes);
+    expect(
+      createHash("sha256")
+        .update(await readFile(restored))
+        .digest("hex"),
+    ).toBe(snapshot.sha256);
     expect((await stat(restored)).mode & 0o777).toBe(0o600);
     const followingAttempt = await store.upload(conversationId, threadId, 2, sourcePath);
     expect(followingAttempt.key).not.toBe(snapshot.key);
     expect(uploads[1]?.ifNoneMatch).toBe("*");
-    expect(objects.get(key)).toEqual(bytes);
+    expect(objects.get(key)?.length).toBe(largeSession.length);
   });
 
   it("rejects invalid source identity, unrelated files, symlinks, and non-files before upload", async () => {

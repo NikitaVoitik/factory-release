@@ -43,8 +43,8 @@ not route through this adapter.
 
 Configure a published, accessible `FACTORY_CODEX_CLOUD_ENVIRONMENT_ID` and an
 explicit `FACTORY_CODEX_CLOUD_BASE_BRANCH`. The legacy backend uses the Codex
-CLI's supported login flow; the native backend uses its existing Helium login,
-as described below. Authenticate GitHub through `gh`; do not copy credential
+CLI's supported login flow; the native backend uses that CLI's file-backed
+ChatGPT OAuth cache, as described below. Authenticate GitHub through `gh`; do not copy credential
 files to a VM or commit credentials. A login status alone does not establish
 that the selected Cloud environment is accessible. Cloud submission is an external
 side effect: uncertain receipts are fenced rather than automatically resubmitted.
@@ -55,14 +55,31 @@ is welcome; no structured final reply, SSH, callback VM or webhook is required,
 and narrative/task status alone never moves a task to Prepped. Missing PRs after
 completion retain the existing bounded observation cadence/deadline/quarantine.
 
-### Installed native Cloud CLI (local machine only)
+### Factory-owned native Cloud bridge
 
 Select `FACTORY_CODEX_CLOUD_BACKEND=codex-new-cloud` explicitly; the default
-`legacy` continues to use `codex cloud exec/list`. Native commands use
-`FACTORY_CODEX_NEW_CLOUD_EXECUTABLE` (default `codex-new-cloud`), separately from
-legacy `FACTORY_CODEX_EXECUTABLE`. Each reservation persists its backend, thread
-and accepted turn ID; switching configuration never reinterprets older receipts.
-Retain both executables while both kinds of attempts are pending.
+`legacy` continues to use `codex cloud exec/list`. The native default is the
+factory-owned `src/dispatcher/codex-native-cli.ts`, invoked with Node. Leave
+`FACTORY_CODEX_NEW_CLOUD_EXECUTABLE` unset or empty; an explicit executable
+override must implement the actor-bearing native receipt protocol. The old
+Helium-backed executable is no longer compatible. Legacy
+`FACTORY_CODEX_EXECUTABLE` remains separate.
+
+Authenticate with `codex login`. The bridge reads `$CODEX_HOME/auth.json`
+(default `~/.codex/auth.json`) in memory. Only file-backed ChatGPT OAuth is
+supported, not API keys or browser cookies. Codex owns credential renewal:
+missing/expired credentials fail before network access with an operator error,
+never trigger a browser fallback or a homemade refresh-token flow.
+HTTP calls go directly to `https://codex-cloud-backend.chatgpt.com/v1/`;
+WebSocket calls use the same native backend, not the browser frontend proxy.
+
+Preflight and submission use the same non-secret SHA-256 account/user
+fingerprint. Each accepted receipt persists that fingerprint with its backend,
+thread and turn ID. Reads reject a changed actor before network access; token
+renewal under the same actor is allowed. Restart retains the pin. Existing
+native receipts without a pin require explicit recovery, not automatic adoption
+of the current login. No tokens, cookies, refresh tokens, or user messages are
+stored in receipts or diagnostics.
 
 For the installed modern product configuration use exact ID
 `00000000-0000-4000-8000-000000000000~asenvcfg_a65b198fa65481919c15a614659f90a1`
@@ -81,7 +98,7 @@ identity and head preservation. Already-reserved original-PR repair snapshots
 are quarantined for explicit recovery, never silently retargeted; shipped
 attempt-UUID snapshots retain their original branch semantics.
 
-`exec --env ID [--model MODEL] -` receives the complete role/task/target prompt
+`exec --env ID --auth-actor FINGERPRINT [--model MODEL] -` receives the complete role/task/target prompt
 over stdin, without `--wait`. The adapter requires both created-thread and
 accepted-turn JSON documents; partial creation/nonzero exit is quarantined,
 never blindly retried. `list --limit 100` corroborates `environmentConfigId`,
@@ -89,19 +106,18 @@ not the display name. The tool has no pagination: absent rows or older rows
 without configuration metadata leave the accepted receipt fenced pending
 recoverable evidence, not successful or resubmitted. Once corroborated, a
 known thread falling outside that recent list still reconciles through `status`
-with the persisted thread and exact submitted turn. A different latest turn,
+with the persisted actor, thread and exact submitted turn. A different latest turn,
 no-turns, failure/interruption, unknown status or malformed response fails closed.
 Status messages and raw stdout/stderr are discarded, never used as completion
 evidence, logged or persisted. Existing 120-second/2-MB process bounds apply.
 
-The installed unofficial internal-API client currently relies on macOS
-Homebrew Python and its `requests`, `cryptography`, and `websocket-client`
-dependencies, delegating existing Helium login/Keychain authentication entirely
-to the CLI in memory. Do not read/copy credentials, auth files or Keychain output.
-This integration does **not** package or authenticate that tool for Linux,
-Docker or EC2. The image's packaged Codex/GitHub CLI proof below applies to the
-legacy CLI only; it is not modern Cloud host/image/auth readiness. No live Cloud
-submission is needed for offline verification.
+The bridge uses Node's HTTP/WebSocket transport and the existing Valibot
+dependency. No Python, browser, Keychain helper or new transport dependency is
+required. It is an internal Cloud API integration, not a promise of a supported
+public API. Local credential readiness does not authenticate a deployed
+coordinator: provisioning its own CLI OAuth session remains a separate decision,
+and personal auth files must not be copied into images or committed.
+No live Cloud submission is needed for offline verification.
 
 For EC2 QA only, set `FACTORY_QA_WORKER_ID`, `FACTORY_QA_INSTANCE_ID`,
 `FACTORY_QA_WORKER_REGION`, and `FACTORY_QA_BOOTSTRAP_KMS_KEY_ARN`. The mailbox is
@@ -134,6 +150,7 @@ mode merely to run them.
 pnpm check
 pnpm exec vitest run src/dispatcher/codex-cloud-dispatcher.integration.test.ts
 pnpm exec vitest run src/dispatcher/codex-new-cloud.integration.test.ts \
+  src/dispatcher/codex-native-cli.integration.test.ts \
   src/dispatcher/local-qa-admission.integration.test.ts
 pnpm exec playwright test tests/api/codex-new-cloud-startup.spec.ts \
   --project=api --workers=1
@@ -186,6 +203,24 @@ This reads the current config and returns a reply plus the path of a private `re
 Runs have unique `0700` directories under `.factory-runs/` (or `FACTORY_AGENT_RUN_ROOT`), and
 remove the run directory on failure. A `product-software` message checks out fresh product main
 branches; it does **not** publish PRs. No persistence or follow-up session is implied.
+
+### Operating bounds
+
+- Conversation messages and replies: 1 MiB UTF-8 each; remote JSON bodies:
+  8 MiB, including escaping and metadata.
+- Persistent Codex checkpoints: 256 MiB, streamed to/from S3. Migration 026
+  upgrades existing SQLite constraints without resetting sessions or live claims.
+- Named/conversation agent execution: two hours by default. Set
+  `FACTORY_AGENT_RUN_TIMEOUT_MS` to a positive timer-safe integer to override.
+- Native Cloud prompts: 16 MiB. Thread discovery follows cursor pagination;
+  page size 100 is a transport parameter, not a total history cap. Auth actor,
+  cursor-loop checks and command deadlines remain enforced.
+- QA evidence: 256 MiB per artifact, 2 GiB total artifacts, 10,000 files.
+  Reports/manifests have a separate 16 MiB metadata bound. Media upload and
+  independent S3 verification stream bytes; immutable keys, hashes, versioned
+  manifest readback and manifest-last publication remain required.
+- Evidence delivery failure remains blocked, but retains sanitized check
+  results and the original summary rather than replacing them with an empty report.
 
 For a structured software worker, `FACTORY_SOFTWARE_WORKSPACE_ROOT` is a
 parent directory, not the job's checkout. Each attempt gets its own private

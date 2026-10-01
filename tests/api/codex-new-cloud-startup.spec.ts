@@ -28,16 +28,17 @@ test("local Cloud opt-in starts without AWS and submits through the explicit nat
       cli,
       `#!/usr/bin/env node
 const args = process.argv.slice(2);
-if(args[0] === "envs") console.log(JSON.stringify([{id:"synthetic~config",name:"synthetic"}]));
+const actor = "a".repeat(64);
+if(args[0] === "envs") console.log(JSON.stringify([{id:"synthetic~config",name:"synthetic",auth_actor:actor}]));
 else if(args[0] === "list") console.log(JSON.stringify([{id:"native-startup",environments:[{environmentConfigId:"synthetic~config"}]}]));
 else if(args[0] === "exec") {
   process.stdin.resume();
   process.stdin.on("end", () => {
-    const row = {id:"native-startup",url:"https://chatgpt.com/c/native-startup"};
+    const row = {id:"native-startup",url:"https://chatgpt.com/c/native-startup",auth_actor:actor};
     console.log(JSON.stringify(row));
     console.log(JSON.stringify({...row,turn_id:"turn-1",status:"inProgress"},null,2));
   });
-} else if(args[0] === "status") console.log(JSON.stringify({id:"native-startup",url:"https://chatgpt.com/c/native-startup",turn_id:"turn-1",status:"inProgress"}));
+} else if(args[0] === "status") console.log(JSON.stringify({id:"native-startup",url:"https://chatgpt.com/c/native-startup",turn_id:"turn-1",status:"inProgress",auth_actor:actor}));
 else process.exit(2);
 `,
     );

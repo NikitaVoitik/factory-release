@@ -2,8 +2,9 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { GetObjectCommand, type S3Client } from "@aws-sdk/client-s3";
 import * as v from "valibot";
+import { digestStream } from "../stream-integrity.ts";
 import {
-  QA_EVIDENCE_MAX_FILE_BYTES,
+  QA_EVIDENCE_MAX_METADATA_BYTES,
   assessQaEvidence,
   parseQaArtifactManifest,
   type QaArtifactManifest,
@@ -86,7 +87,11 @@ export class S3QaEvidenceVerifier implements QaEvidenceVerifier {
       return false;
     }
 
-    const manifestBytes = await this.getBounded(ref.key, QA_EVIDENCE_MAX_FILE_BYTES, ref.versionId);
+    const manifestBytes = await this.getBounded(
+      ref.key,
+      QA_EVIDENCE_MAX_METADATA_BYTES,
+      ref.versionId,
+    );
 
     if (!manifestBytes || digest(manifestBytes) !== ref.sha256) {
       return false;
@@ -203,9 +208,20 @@ export class S3QaEvidenceVerifier implements QaEvidenceVerifier {
     key: string,
     expected: { readonly bytes: number; readonly sha256: string },
   ): Promise<boolean> {
-    const bytes = await this.getBounded(key, expected.bytes);
+    const output = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: key }));
 
-    return bytes !== null && bytes.length === expected.bytes && digest(bytes) === expected.sha256;
+    if (
+      !output.Body ||
+      (output.ContentLength !== undefined && output.ContentLength !== expected.bytes)
+    ) {
+      await output.Body?.transformToWebStream().cancel();
+
+      return false;
+    }
+
+    const actual = await digestStream(output.Body.transformToWebStream(), expected.bytes);
+
+    return actual.bytes === expected.bytes && actual.sha256 === expected.sha256;
   }
 
   private async getBounded(key: string, limit: number, versionId?: string): Promise<Buffer | null> {

@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import * as v from "valibot";
+import { CONVERSATION_BODY_BYTES } from "../payload-limits.ts";
 import { S3SessionStore } from "../conversation/s3-session-store.ts";
 import { executeConversationResume } from "./local-conversation-runner.ts";
 
@@ -75,7 +76,10 @@ export async function runRemoteConversationWorker(
       throw new Error("Coordinator did not provide the claimed conversation");
     }
 
-    const work = v.parse(workSchema, JSON.parse(await boundedBody(response, 1024 * 1024)));
+    const work = v.parse(
+      workSchema,
+      JSON.parse(await boundedBody(response, CONVERSATION_BODY_BYTES)),
+    );
 
     if (work.conversationId !== bootstrap.conversationId || work.claimId !== bootstrap.claimId) {
       throw new Error("Coordinator returned a different claim");

@@ -7,6 +7,7 @@ import {
   createConversationCoordinatorServer,
 } from "../api/conversation-turn-coordinator.ts";
 import { S3SessionStore } from "../conversation/s3-session-store.ts";
+import { CONVERSATION_TEXT_BYTES } from "../payload-limits.ts";
 import { openFactoryDatabase } from "../persistence/database.ts";
 import { ConversationStore } from "../persistence/conversation-store.ts";
 import { TaskStore } from "../persistence/task-store.ts";
@@ -101,7 +102,7 @@ export async function runConversationCli(
 
   const message = readFile(values["message-file"]);
 
-  if (Buffer.byteLength(message, "utf8") > 64 * 1024) {
+  if (Buffer.byteLength(message, "utf8") > CONVERSATION_TEXT_BYTES) {
     throw new Error("Conversation message is too large");
   }
 

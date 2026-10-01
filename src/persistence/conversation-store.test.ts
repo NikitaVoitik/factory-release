@@ -53,6 +53,50 @@ function withDatabase(run: (database: FactoryDatabase, path: string) => void): v
 }
 
 describe("ConversationStore", () => {
+  it("upgrades an existing database and preserves a live claim while accepting a larger checkpoint", () => {
+    withDatabase((database, path) => {
+      const store = new ConversationStore(database);
+      store.create(SESSION_ID, "builder", THREAD_ID, CONFIG, SNAPSHOT);
+      const credential = createAttemptCredential();
+      store.claimForWorker(SESSION_ID, FIRST_CLAIM, digestAttemptCredential(credential));
+
+      // Recreate the previous size constraint to exercise an actual upgrade,
+      // not merely a database created with the new schema.
+      const definition = database.$client
+        .prepare<[], { sql: string }>(
+          "SELECT sql FROM sqlite_master WHERE name = 'conversation_sessions'",
+        )
+        .get();
+
+      if (!definition) {
+        throw new Error("Missing conversation schema");
+      }
+
+      database.$client.exec("ALTER TABLE conversation_sessions RENAME TO previous_sessions");
+      database.$client.exec(definition.sql.replace("268435456", "67108864"));
+      database.$client.exec("INSERT INTO conversation_sessions SELECT * FROM previous_sessions");
+      database.$client.exec("DROP TABLE previous_sessions");
+      database.$client.exec("DELETE FROM schema_migrations WHERE version = 26");
+      database.$client.close();
+      const upgraded = openFactoryDatabase(path);
+
+      try {
+        const coordinator = new ConversationStore(upgraded);
+        expect(coordinator.get(SESSION_ID)).toMatchObject({
+          status: "running",
+          claimId: FIRST_CLAIM,
+        });
+        coordinator.complete(SESSION_ID, FIRST_CLAIM, {
+          ...NEXT_SNAPSHOT,
+          bytes: 65 * 1024 * 1024,
+        });
+        expect(coordinator.get(SESSION_ID)?.snapshot.bytes).toBe(65 * 1024 * 1024);
+      } finally {
+        upgraded.$client.close();
+      }
+    });
+  });
+
   it("migrates a version-16 session and retains a worker claim across reopen", () => {
     withDatabase((database, path) => {
       const store = new ConversationStore(database);
@@ -381,7 +425,7 @@ describe("ConversationStore", () => {
         { ...SNAPSHOT, sha256: "A".repeat(64) },
         { ...SNAPSHOT, bytes: 0 },
         { ...SNAPSHOT, bytes: 1.5 },
-        { ...SNAPSHOT, bytes: 64 * 1024 * 1024 + 1 },
+        { ...SNAPSHOT, bytes: 256 * 1024 * 1024 + 1 },
       ];
 
       for (const snapshot of invalidSnapshots) {

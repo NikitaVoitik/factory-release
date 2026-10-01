@@ -17,7 +17,7 @@ import {
   type QaAgentReport,
   type QaReport,
 } from "./qa-report.ts";
-import type { FinalizedQaArtifacts } from "./qa-artifacts.ts";
+import { knownSensitiveValues, redactReport, type FinalizedQaArtifacts } from "./qa-artifacts.ts";
 import { stopQaProcessGroupMembers } from "./qa-process-cleanup.ts";
 import { uploadQaS3Evidence } from "./qa-s3-evidence.ts";
 import { fetchWorkOrder, WORK_ORDER_BOOTSTRAP_SCHEMA } from "./work-order-input.ts";
@@ -85,11 +85,11 @@ export async function runQaWorker(
     } catch {
       if (remoteEvidence) {
         remoteEvidenceFailed = true;
+        const safeVerdict = redactReport(verdict, knownSensitiveValues(process.env));
         deliveryReport = {
-          ...createBlockedQaReport(
-            "QA evidence could not be durably uploaded and verified.",
-            verdict.repositories,
-          ),
+          ...safeVerdict,
+          outcome: "blocked",
+          blockingReason: "QA evidence could not be durably uploaded and verified.",
           evidencePackage: {
             status: "unavailable",
             warnings: ["The factory could not publish a verified QA evidence package."],

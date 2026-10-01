@@ -32,6 +32,7 @@ async function fixture(mode = "accepted", threadId = "thread-1", turnId = "turn-
     status: "inProgress",
     turn: turnId,
     pr: false,
+    actor: "a".repeat(64),
   };
 
   const save = () => writeFile(statePath, JSON.stringify(state));
@@ -44,11 +45,11 @@ const s = JSON.parse(fs.readFileSync(${JSON.stringify(statePath)}, "utf8"));
 const args = process.argv.slice(2);
 const threadId = ${JSON.stringify(threadId)};
 const turnId = ${JSON.stringify(turnId)};
-if (args[0] === "envs") { console.log(JSON.stringify([{id:${JSON.stringify(environmentId)},name:"synthetic",version_id:"descriptive-only"}])); process.exit(0); }
+if (args[0] === "envs") { console.log(JSON.stringify([{id:${JSON.stringify(environmentId)},name:"synthetic",version_id:"descriptive-only",auth_actor:s.actor}])); process.exit(0); }
 if (args[0] === "list") { console.log(JSON.stringify(s.listed ? [{id:threadId,environments:s.config ? [{environmentConfigId:s.config}] : []}] : [])); process.exit(0); }
 if (args[0] === "status") {
   if (args[1] !== threadId) process.exit(2);
-  console.log(JSON.stringify({id:threadId,url:"https://chatgpt.com/c/"+threadId,status:s.status,turn_id:s.turn,messages:[{text:"SYNTHETIC-PRIVATE-NARRATIVE"}]}));
+  console.log(JSON.stringify({id:threadId,url:"https://chatgpt.com/c/"+threadId,status:s.status,turn_id:s.turn,auth_actor:s.actor,messages:[{text:"SYNTHETIC-PRIVATE-NARRATIVE"}]}));
   process.exit(["failed","interrupted"].includes(s.status) ? 1 : 0);
 }
 if (args[0] !== "exec") process.exit(2);
@@ -57,7 +58,7 @@ process.stdin.on("data", chunk => prompt += chunk);
 process.stdin.on("end", () => {
   if (fs.existsSync(${JSON.stringify(logPath)})) process.exit(3);
   fs.writeFileSync(${JSON.stringify(logPath)},JSON.stringify({args,prompt}));
-  const created = {id:threadId,url:"https://chatgpt.com/c/"+threadId,environment:"synthetic",model:"tool-default"};
+  const created = {id:threadId,url:"https://chatgpt.com/c/"+threadId,environment:"synthetic",model:"tool-default",auth_actor:s.actor};
   console.log(JSON.stringify(created));
   if (s.mode === "partial") process.exit(1);
   console.log(JSON.stringify({...created,turn_id:s.mode === "bad-receipt" ? "" : turnId,status:"inProgress"},null,2));
@@ -148,10 +149,18 @@ test("native receipt survives restart and bounded list disappearance; PR remains
       backend: "codex-new-cloud",
       cloudTaskId: "thread-1",
       cloudTurnId: "turn-1",
+      authActor: "a".repeat(64),
       status: "submitted",
     });
     const input = await f.input();
-    expect(input.args).toEqual(["exec", "--env", environmentId, "-"]);
+    expect(input.args).toEqual([
+      "exec",
+      "--env",
+      environmentId,
+      "--auth-actor",
+      "a".repeat(64),
+      "-",
+    ]);
     expect(input.prompt).toContain("You are the software implementation assistant");
     expect(input.prompt).toContain("main");
     expect(input.prompt).toContain("factory/synthetic-native-task-native");
@@ -234,6 +243,24 @@ test("foreign latest turn cannot complete submitted turn", async () => {
     await f.reconcile();
     expect(f.store.getCloudAttempt(f.attemptId)?.status).toBe("quarantined");
     expect(f.store.getTask("native")?.state).toBe("implementing");
+  } finally {
+    await f.cleanup();
+  }
+}, 30_000);
+
+test("a changed login cannot complete the original Cloud attempt after restart", async () => {
+  const f = await fixture();
+
+  try {
+    f.state.actor = "b".repeat(64);
+    f.state.status = "completed";
+    f.state.pr = true;
+    await f.save();
+    f.restart();
+    await f.reconcile();
+    expect(f.store.getCloudAttempt(f.attemptId)?.status).toBe("quarantined");
+    expect(f.store.getTask("native")?.state).toBe("implementing");
+    expect(f.store.getCloudAttempt(f.attemptId)?.authActor).toBe("a".repeat(64));
   } finally {
     await f.cleanup();
   }

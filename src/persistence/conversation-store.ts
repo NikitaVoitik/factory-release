@@ -2,6 +2,7 @@
 // oxlint-disable anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters
 import { and, eq, inArray } from "drizzle-orm";
 import { verifyAttemptCredential } from "../attempt-credential.ts";
+import { SESSION_SNAPSHOT_BYTES } from "../payload-limits.ts";
 import type { FactoryDatabase } from "./database.ts";
 import { conversationSessions } from "./schema.ts";
 
@@ -31,8 +32,6 @@ const ROLLOUT_PATH =
   /^sessions\/(\d{4})\/(0[1-9]|1[0-2])\/(0[1-9]|[12]\d|3[01])\/rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:\.\d+)?-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
 
 const SHA256 = /^[0-9a-f]{64}$/;
-
-const MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024;
 
 const CREDENTIAL_KEYS = new Set([
   "auth",
@@ -100,7 +99,7 @@ function validateSnapshot(
   if (
     !Number.isSafeInteger(snapshot.bytes) ||
     snapshot.bytes < 1 ||
-    snapshot.bytes > MAX_SNAPSHOT_BYTES
+    snapshot.bytes > SESSION_SNAPSHOT_BYTES
   ) {
     throw new Error("Invalid session snapshot byte count");
   }

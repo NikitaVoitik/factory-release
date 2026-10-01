@@ -1,12 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open } from "node:fs/promises";
 import { join } from "node:path";
 import { GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
-import * as v from "valibot";
+import { digestStream } from "../stream-integrity.ts";
 import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launcher.ts";
 import {
   QA_EVIDENCE_MAX_FILE_BYTES,
   QA_EVIDENCE_MAX_TOTAL_BYTES,
+  QA_EVIDENCE_MAX_METADATA_BYTES,
   QA_MANIFEST_FILENAME,
   QA_REPORT_JSON_FILENAME,
   QA_REPORT_MARKDOWN_FILENAME,
@@ -16,11 +18,6 @@ import {
 import { parseQaS3ManifestRef, type QaReport } from "./qa-report.ts";
 
 const sha256 = (bytes: Buffer): string => createHash("sha256").update(bytes).digest("hex");
-
-const READ_CHUNK_SCHEMA = v.object({
-  done: v.boolean(),
-  value: v.optional(v.instance(Uint8Array)),
-});
 
 /**
  * Publish only finalized, manifest-listed evidence. A manifest is the last
@@ -39,7 +36,7 @@ export async function uploadQaS3Evidence(
   }
 
   const manifestPath = join(input.artifactDirectory, QA_MANIFEST_FILENAME);
-  const manifestBytes = await readBounded(manifestPath, QA_EVIDENCE_MAX_FILE_BYTES);
+  const manifestBytes = await readBounded(manifestPath, QA_EVIDENCE_MAX_METADATA_BYTES);
   const manifest = parseQaArtifactManifest(manifestBytes.toString("utf8"));
 
   if (
@@ -59,84 +56,93 @@ export async function uploadQaS3Evidence(
 
   try {
     const putVerified = async (path: string, expected?: { bytes: number; sha256: string }) => {
-      const bytes = await readBounded(
+      const file = await open(
         join(input.artifactDirectory, ...path.split("/")),
-        QA_EVIDENCE_MAX_FILE_BYTES,
+        constants.O_RDONLY | constants.O_NOFOLLOW,
       );
-
-      total += bytes.length;
-
-      if (total > QA_EVIDENCE_MAX_TOTAL_BYTES + 3 * QA_EVIDENCE_MAX_FILE_BYTES) {
-        throw new Error("QA evidence exceeds upload limit");
-      }
-
-      const hash = sha256(bytes);
-
-      if (expected && (bytes.length !== expected.bytes || hash !== expected.sha256)) {
-        throw new Error("QA evidence changed after finalization");
-      }
-
-      const objectKey = `${prefix}${path}`;
-
-      const result = await client.send(
-        new PutObjectCommand({
-          Bucket: bucket,
-          Key: objectKey,
-          Body: bytes,
-          ContentLength: bytes.length,
-          IfNoneMatch: "*",
-          ChecksumSHA256: createHash("sha256").update(bytes).digest("base64"),
-        }),
-      );
-
-      const getRequest = new GetObjectCommand({
-        Bucket: bucket,
-        Key: objectKey,
-        VersionId: result.VersionId,
-      });
-
-      const retrieved = await client.send(getRequest);
-
-      if (!retrieved.Body) {
-        throw new Error("QA evidence readback is empty");
-      }
-
-      const chunks: Buffer[] = [];
-      let receivedBytes = 0;
-      const reader = retrieved.Body.transformToWebStream().getReader();
 
       try {
-        for (;;) {
-          // eslint-disable-next-line no-await-in-loop -- read one bounded chunk at a time
-          const { done, value } = v.parse(READ_CHUNK_SCHEMA, await reader.read());
+        const details = await file.stat();
 
-          if (done) {
-            break;
-          }
+        const limit =
+          path === QA_MANIFEST_FILENAME ||
+          path === QA_REPORT_JSON_FILENAME ||
+          path === QA_REPORT_MARKDOWN_FILENAME
+            ? QA_EVIDENCE_MAX_METADATA_BYTES
+            : QA_EVIDENCE_MAX_FILE_BYTES;
 
-          if (!value) {
-            throw new Error("QA evidence readback returned an invalid chunk");
-          }
-
-          receivedBytes += value.length;
-
-          if (receivedBytes > bytes.length) {
-            throw new Error("QA evidence readback exceeds expected size");
-          }
-
-          chunks.push(Buffer.from(value));
+        if (!details.isFile() || details.size > limit) {
+          throw new Error("QA evidence file is not bounded");
         }
+
+        const fingerprint = await digestStream(
+          file.createReadStream({ start: 0, autoClose: false }),
+          limit,
+        );
+
+        total += fingerprint.bytes;
+
+        if (total > QA_EVIDENCE_MAX_TOTAL_BYTES + 3 * QA_EVIDENCE_MAX_METADATA_BYTES) {
+          throw new Error("QA evidence exceeds upload limit");
+        }
+
+        if (
+          fingerprint.bytes !== details.size ||
+          (expected &&
+            (fingerprint.bytes !== expected.bytes || fingerprint.sha256 !== expected.sha256))
+        ) {
+          throw new Error("QA evidence changed after finalization");
+        }
+
+        const objectKey = `${prefix}${path}`;
+
+        const result = await client.send(
+          new PutObjectCommand({
+            Bucket: bucket,
+            Key: objectKey,
+            Body: file.createReadStream({ start: 0, autoClose: false }),
+            ContentLength: fingerprint.bytes,
+            IfNoneMatch: "*",
+            ChecksumSHA256: Buffer.from(fingerprint.sha256, "hex").toString("base64"),
+          }),
+        );
+
+        const getRequest = new GetObjectCommand({
+          Bucket: bucket,
+          Key: objectKey,
+          VersionId: result.VersionId,
+        });
+
+        const retrieved = await client.send(getRequest);
+
+        if (
+          !retrieved.Body ||
+          (retrieved.ContentLength !== undefined && retrieved.ContentLength !== fingerprint.bytes)
+        ) {
+          await retrieved.Body?.transformToWebStream().cancel();
+          throw new Error("QA evidence readback is empty");
+        }
+
+        const received = await digestStream(
+          retrieved.Body.transformToWebStream(),
+          fingerprint.bytes,
+        );
+
+        const after = await file.stat();
+
+        if (
+          received.bytes !== fingerprint.bytes ||
+          received.sha256 !== fingerprint.sha256 ||
+          after.size !== details.size ||
+          after.mtimeMs !== details.mtimeMs
+        ) {
+          throw new Error("QA evidence readback mismatch");
+        }
+
+        return result.VersionId;
       } finally {
-        await reader.cancel();
+        await file.close();
       }
-
-      const received = Buffer.concat(chunks);
-
-      if (received.length !== bytes.length || sha256(received) !== hash) {
-        throw new Error("QA evidence readback mismatch");
-      }
-
-      return result.VersionId;
     };
 
     for (const artifact of manifest.artifacts) {
@@ -171,17 +177,23 @@ export async function uploadQaS3Evidence(
 }
 
 async function readBounded(path: string, limit: number): Promise<Buffer> {
-  const details = await stat(path);
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
 
-  if (!details.isFile() || details.size > limit) {
-    throw new Error("QA evidence file is not bounded");
+  try {
+    const details = await file.stat();
+
+    if (!details.isFile() || details.size > limit) {
+      throw new Error("QA evidence file is not bounded");
+    }
+
+    const bytes = await file.readFile();
+
+    if (bytes.length > limit) {
+      throw new Error("QA evidence file grew during upload");
+    }
+
+    return bytes;
+  } finally {
+    await file.close();
   }
-
-  const bytes = await readFile(path);
-
-  if (bytes.length > limit) {
-    throw new Error("QA evidence file grew during upload");
-  }
-
-  return bytes;
 }

@@ -139,6 +139,14 @@ test("a second configured role completes a local message run without a second wo
       "Do not commit, push, merge, open pull requests, or update Notion.",
     );
 
+    const invalidDeadline = await runCli(["agent", "run", "analyst", "--message-file", message], {
+      ...env,
+      FACTORY_AGENT_RUN_TIMEOUT_MS: "0",
+    });
+
+    expect(invalidDeadline.code).not.toBe(0);
+    expect(invalidDeadline.stderr).toContain("FACTORY_AGENT_RUN_TIMEOUT_MS");
+
     const entries = await readdir(runs);
     expect(entries).toHaveLength(2);
 

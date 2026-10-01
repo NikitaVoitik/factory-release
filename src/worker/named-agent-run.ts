@@ -2,6 +2,7 @@ import { constants } from "node:fs";
 import { mkdir, mkdtemp, open, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { CONVERSATION_TEXT_BYTES } from "../payload-limits.ts";
 import { loadAgentConfig, requireAgentInvocation } from "./agent-config.ts";
 import { createProductWorkspaceResolver } from "./product-workspace-resolver.ts";
 import { codexPluginOverrides } from "./codex-plugin.ts";
@@ -9,8 +10,6 @@ import { CodexRuntime } from "./codex-runtime.ts";
 import { localAgentEnvironment, LocalAgentCommand } from "./local-agent-command.ts";
 
 const DEFAULT_RUN_ROOT = fileURLToPath(new URL("../../.factory-runs/", import.meta.url));
-
-const MAX_REPLY_BYTES = 64 * 1024;
 
 export interface NamedAgentResult {
   readonly reply: string;
@@ -89,7 +88,7 @@ export async function runNamedAgent(
     try {
       const fileInfo = await file.stat();
 
-      if (!fileInfo.isFile() || fileInfo.size > MAX_REPLY_BYTES) {
+      if (!fileInfo.isFile() || fileInfo.size > CONVERSATION_TEXT_BYTES) {
         throw new Error(`Agent ${name} returned an invalid or oversized reply`);
       }
 

@@ -14,6 +14,55 @@ const PASSED_VERDICT: QaFinalVerdict = {
 };
 
 describe("QA reports", () => {
+  it.each(["passed", "failed"] as const)(
+    "retains valid %s checks but never passes a journal containing an unsupported event",
+    (status) => {
+      const report = assembleQaReport(
+        { outcome: status, summary: "Recorded UI result.", blockingReason: null },
+        journal(
+          {
+            event: "check_started",
+            checkId: "reload-undo",
+            recordedAt: "2026-04-20T10:00:00.000Z",
+            name: "Undo after reload",
+            expected: "Group size is restored.",
+          },
+          {
+            event: "check_completed",
+            checkId: "reload-undo",
+            recordedAt: "2026-04-20T10:01:00.000Z",
+            status,
+            observed: "Recorded geometry result.",
+            evidence: ["video/session.webm"],
+          },
+          { event: "diagnostic", checkId: "reload-undo", message: "Unsupported diagnostic" },
+          {
+            event: "check_started",
+            checkId: "cleanup",
+            recordedAt: "2026-04-20T10:02:00.000Z",
+            name: "Cleanup",
+            expected: "The isolated board is removed.",
+          },
+          {
+            event: "check_completed",
+            checkId: "cleanup",
+            recordedAt: "2026-04-20T10:03:00.000Z",
+            status: "passed",
+            observed: "Removed the test board.",
+            evidence: [],
+          },
+        ),
+      );
+
+      expect(report.outcome).toBe("blocked");
+      expect(report.blockingReason).toContain("invalid journal");
+      expect(report.checks).toMatchObject([
+        { checkId: "reload-undo", status, observed: "Recorded geometry result." },
+        { checkId: "cleanup", status: "passed" },
+      ]);
+    },
+  );
+
   it("assembles ordered checks from progress events", () => {
     expect(
       assembleQaReport(

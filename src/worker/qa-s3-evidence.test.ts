@@ -25,170 +25,210 @@ afterEach(async () => {
 });
 
 /* eslint-disable vitest/no-conditional-expect -- each scenario checks its distinct upload or callback outcome against the same fake-S3 boundary */
-it.each(["success", "corrupt", "lost-response", "callback-unavailable"] as const)(
-  "publishes QA evidence at the worker boundary: %s",
-  async (scenario) => {
-    const directory = await mkdtemp(join(tmpdir(), "qa-evidence-"));
-    directories.push(directory);
-    await writeFile(join(directory, "evidence.txt"), "safe evidence\n");
-    await mkdir(join(directory, "screenshots"));
-    await mkdir(join(directory, "video"));
-    await writeFile(join(directory, "screenshots", "browser.png"), "offline screenshot");
-    await writeFile(join(directory, "video", "browser.webm"), "offline video");
-    const objects = new Map<string, Buffer>();
-    const operations: string[] = [];
+it.each([
+  "success",
+  "corrupt",
+  "lost-response",
+  "callback-unavailable",
+  "finalization-failure",
+] as const)("publishes QA evidence at the worker boundary: %s", async (scenario) => {
+  const directory = await mkdtemp(join(tmpdir(), "qa-evidence-"));
+  directories.push(directory);
+  await writeFile(join(directory, "evidence.txt"), "safe evidence\n");
+  await mkdir(join(directory, "screenshots"));
+  await mkdir(join(directory, "video"));
+  await writeFile(join(directory, "screenshots", "browser.png"), "offline screenshot");
 
-    const server = createServer((request, response) => {
-      void (async () => {
-        const key = decodeURIComponent((request.url ?? "").split("?")[0] ?? "");
+  const video =
+    scenario === "success" ? Buffer.alloc(33 * 1024 * 1024, 7) : Buffer.from("offline video");
 
-        if (request.method === "PUT") {
-          const chunks: Buffer[] = [];
+  await writeFile(join(directory, "video", "browser.webm"), video);
+  const objects = new Map<string, Buffer>();
+  const operations: string[] = [];
 
-          for await (const chunk of request) {
-            if (!Buffer.isBuffer(chunk)) {
-              throw new Error("Expected binary S3 fixture request");
-            }
+  const server = createServer((request, response) => {
+    void (async () => {
+      const key = decodeURIComponent((request.url ?? "").split("?")[0] ?? "");
 
-            chunks.push(chunk);
+      if (request.method === "PUT") {
+        const chunks: Buffer[] = [];
+
+        for await (const chunk of request) {
+          if (!Buffer.isBuffer(chunk)) {
+            throw new Error("Expected binary S3 fixture request");
           }
 
-          const data = Buffer.concat(chunks);
-          operations.push(`PUT ${key}`);
-
-          if (request.headers["if-none-match"] !== "*" || objects.has(key)) {
-            response.writeHead(412).end();
-
-            return;
-          }
-
-          objects.set(
-            key,
-            scenario === "corrupt" && key.endsWith("/evidence.txt") ? Buffer.from("bad") : data,
-          );
-
-          if (scenario === "lost-response" && key.endsWith("/evidence.txt")) {
-            request.socket.destroy();
-
-            return;
-          }
-
-          response.writeHead(200, { "content-type": "application/xml", etag: '"fake"' }).end();
-        } else if (request.method === "GET") {
-          operations.push(`GET ${key}`);
-          const data = objects.get(key);
-
-          if (!data) {
-            response.writeHead(404).end("<Error><Code>NoSuchKey</Code></Error>");
-
-            return;
-          }
-
-          response.writeHead(200, { "content-length": data.length }).end(data);
-        } else {
-          response.writeHead(405).end();
+          chunks.push(chunk);
         }
-      })().catch(() => response.writeHead(500).end());
-    });
 
-    servers.push(server);
-    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
-    const address = server.address();
+        const data = Buffer.concat(chunks);
+        operations.push(`PUT ${key}`);
 
-    if (!address || !(address instanceof Object)) {
-      throw new Error("Missing fake S3 address");
-    }
+        if (request.headers["if-none-match"] !== "*" || objects.has(key)) {
+          response.writeHead(412).end();
 
-    vi.stubEnv("FACTORY_QA_EVIDENCE_MODE", "s3");
-    vi.stubEnv("FACTORY_QA_EVIDENCE_BUCKET", "private-evidence");
-    vi.stubEnv("FACTORY_QA_EVIDENCE_REGION", "us-east-1");
-    vi.stubEnv("AWS_ENDPOINT_URL_S3", `http://127.0.0.1:${address.port}`);
-    vi.stubEnv("AWS_ACCESS_KEY_ID", "offline-access-key");
-    vi.stubEnv("AWS_SECRET_ACCESS_KEY", "offline-secret-key");
-    vi.stubEnv("AWS_EC2_METADATA_DISABLED", "true");
-    let callback: unknown;
+          return;
+        }
 
-    const run = runQaWorker(workerInput(directory), {
-      agent: {
-        run: async () => ({
-          outcome: "blocked",
-          summary: "QA blocked.",
-          blockingReason: "QA blocked.",
-          checks: [],
-          repositories: [],
-        }),
-      },
-      quiesce: async () => {
-        operations.push("quiesce");
-      },
-      finalizeArtifacts: finalizeQaArtifacts,
-      fetch: vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
-        operations.push("callback");
-        callback = JSON.parse(v.parse(v.string(), init?.body));
+        objects.set(
+          key,
+          scenario === "corrupt" && key.endsWith("/evidence.txt") ? Buffer.from("bad") : data,
+        );
 
-        return new Response(null, { status: scenario === "callback-unavailable" ? 503 : 200 });
+        if (scenario === "lost-response" && key.endsWith("/evidence.txt")) {
+          request.socket.destroy();
+
+          return;
+        }
+
+        response.writeHead(200, { "content-type": "application/xml", etag: '"fake"' }).end();
+      } else if (request.method === "GET") {
+        operations.push(`GET ${key}`);
+        const data = objects.get(key);
+
+        if (!data) {
+          response.writeHead(404).end("<Error><Code>NoSuchKey</Code></Error>");
+
+          return;
+        }
+
+        response.writeHead(200, { "content-length": data.length }).end(data);
+      } else {
+        response.writeHead(405).end();
+      }
+    })().catch(() => response.writeHead(500).end());
+  });
+
+  servers.push(server);
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  const address = server.address();
+
+  if (!address || !(address instanceof Object)) {
+    throw new Error("Missing fake S3 address");
+  }
+
+  vi.stubEnv("FACTORY_QA_EVIDENCE_MODE", "s3");
+  vi.stubEnv("FACTORY_QA_EVIDENCE_BUCKET", "private-evidence");
+  vi.stubEnv("FACTORY_QA_EVIDENCE_REGION", "us-east-1");
+  vi.stubEnv("AWS_ENDPOINT_URL_S3", `http://127.0.0.1:${address.port}`);
+  vi.stubEnv("AWS_ACCESS_KEY_ID", "offline-access-key");
+  vi.stubEnv("AWS_SECRET_ACCESS_KEY", "offline-secret-key");
+  vi.stubEnv("AWS_EC2_METADATA_DISABLED", "true");
+  let callback: unknown;
+
+  const checks = [
+    {
+      checkId: "undo",
+      name: "Keyboard undo",
+      status: "failed" as const,
+      expected: "Restore group size",
+      observed: "Group size was not restored",
+      evidence: ["video/browser.webm"],
+      startedAt: "2026-04-20T10:00:00Z",
+      completedAt: "2026-04-20T10:01:00Z",
+    },
+  ];
+
+  const run = runQaWorker(workerInput(directory), {
+    agent: {
+      run: async () => ({
+        outcome: "failed",
+        summary: "Keyboard undo failed.",
+        blockingReason: null,
+        checks,
+        repositories: [],
       }),
-    });
+    },
+    quiesce: async () => {
+      operations.push("quiesce");
+    },
+    finalizeArtifacts:
+      scenario === "finalization-failure"
+        ? async () => {
+            throw new Error("Evidence exceeds package bounds");
+          }
+        : finalizeQaArtifacts,
+    fetch: vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      operations.push("callback");
+      callback = JSON.parse(v.parse(v.string(), init?.body));
 
-    if (scenario === "success") {
-      await run;
-      const report = parseQaReport(JSON.stringify(callback));
-      expect(report.evidencePackage.status).toBe("complete");
+      return new Response(null, { status: scenario === "callback-unavailable" ? 503 : 200 });
+    }),
+  });
 
-      if (!("manifestRef" in report.evidencePackage)) {
-        throw new Error("Missing remote manifest");
-      }
+  if (scenario === "success") {
+    await run;
+    const report = parseQaReport(JSON.stringify(callback));
+    expect(report.outcome).toBe("failed");
+    expect(report.checks).toEqual(checks);
+    expect(report.evidencePackage.status).toBe("complete");
 
-      expect(report.evidencePackage).not.toHaveProperty("directory");
-      const { bucket, key, sha256 } = report.evidencePackage.manifestRef;
-      expect(bucket).toBe("private-evidence");
-      expect(key).toMatch(/^qa\/task-1\/attempt-1\/[0-9a-f]{64}-[0-9a-f-]+\/manifest\.json$/);
-      const bytes = objects.get(`/private-evidence/${key}`);
-
-      if (!bytes) {
-        throw new Error("Missing published QA manifest");
-      }
-
-      expect(createHash("sha256").update(bytes).digest("hex")).toBe(sha256);
-      expect(
-        parseQaArtifactManifest(bytes.toString("utf8")).artifacts.some(
-          (artifact) => artifact.path === "evidence.txt",
-        ),
-      ).toBe(true);
-      const packaged = parseQaArtifactManifest(bytes.toString("utf8"));
-
-      for (const name of ["report.json", "report.md"] as const) {
-        const file = objects.get(`/private-evidence/${key.replace("manifest.json", name)}`);
-
-        if (!file) {
-          throw new Error(`Missing published QA report file ${name}`);
-        }
-
-        expect(packaged.reportFiles[name]).toEqual({
-          bytes: file.length,
-          sha256: createHash("sha256").update(file).digest("hex"),
-        });
-      }
-
-      expect(operations.at(-1)).toBe("callback");
-      expect(operations.indexOf(`PUT /private-evidence/${key}`)).toBeGreaterThan(
-        operations.indexOf(`GET /private-evidence/${key.replace("manifest.json", "evidence.txt")}`),
-      );
-      expect(operations.indexOf(`GET /private-evidence/${key}`)).toBeGreaterThan(
-        operations.indexOf(`PUT /private-evidence/${key}`),
-      );
-    } else if (scenario === "callback-unavailable") {
-      await expect(run).rejects.toThrow("Coordinator rejected");
-    } else {
-      await expect(run).rejects.toThrow("QA evidence");
-      const report = parseQaReport(JSON.stringify(callback));
-      expect(report.outcome).toBe("blocked");
-      expect(report.evidencePackage.status).toBe("unavailable");
-      expect(report.evidencePackage).not.toHaveProperty("manifestRef");
-      expect(operations.some((operation) => operation.endsWith("/manifest.json"))).toBe(false);
+    if (!("manifestRef" in report.evidencePackage)) {
+      throw new Error("Missing remote manifest");
     }
-  },
-);
+
+    expect(report.evidencePackage).not.toHaveProperty("directory");
+    const { bucket, key, sha256 } = report.evidencePackage.manifestRef;
+    expect(bucket).toBe("private-evidence");
+    expect(key).toMatch(/^qa\/task-1\/attempt-1\/[0-9a-f]{64}-[0-9a-f-]+\/manifest\.json$/);
+    const bytes = objects.get(`/private-evidence/${key}`);
+
+    if (!bytes) {
+      throw new Error("Missing published QA manifest");
+    }
+
+    expect(createHash("sha256").update(bytes).digest("hex")).toBe(sha256);
+    expect(
+      parseQaArtifactManifest(bytes.toString("utf8")).artifacts.some(
+        (artifact) => artifact.path === "evidence.txt",
+      ),
+    ).toBe(true);
+    const packaged = parseQaArtifactManifest(bytes.toString("utf8"));
+
+    const uploadedVideo = objects.get(
+      `/private-evidence/${key.replace("manifest.json", "video/browser.webm")}`,
+    );
+
+    expect(uploadedVideo?.length).toBe(video.length);
+    expect(
+      createHash("sha256")
+        .update(uploadedVideo ?? Buffer.alloc(0))
+        .digest("hex"),
+    ).toBe(createHash("sha256").update(video).digest("hex"));
+
+    for (const name of ["report.json", "report.md"] as const) {
+      const file = objects.get(`/private-evidence/${key.replace("manifest.json", name)}`);
+
+      if (!file) {
+        throw new Error(`Missing published QA report file ${name}`);
+      }
+
+      expect(packaged.reportFiles[name]).toEqual({
+        bytes: file.length,
+        sha256: createHash("sha256").update(file).digest("hex"),
+      });
+    }
+
+    expect(operations.at(-1)).toBe("callback");
+    expect(operations.indexOf(`PUT /private-evidence/${key}`)).toBeGreaterThan(
+      operations.indexOf(`GET /private-evidence/${key.replace("manifest.json", "evidence.txt")}`),
+    );
+    expect(operations.indexOf(`GET /private-evidence/${key}`)).toBeGreaterThan(
+      operations.indexOf(`PUT /private-evidence/${key}`),
+    );
+  } else if (scenario === "callback-unavailable") {
+    await expect(run).rejects.toThrow("Coordinator rejected");
+  } else {
+    await expect(run).rejects.toThrow("QA evidence");
+    const report = parseQaReport(JSON.stringify(callback));
+    expect(report.outcome).toBe("blocked");
+    expect(report.checks).toEqual(checks);
+    expect(report.summary).toContain("Keyboard undo failed.");
+    expect(report.evidencePackage.status).toBe("unavailable");
+    expect(report.evidencePackage).not.toHaveProperty("manifestRef");
+    expect(operations.some((operation) => operation.endsWith("/manifest.json"))).toBe(false);
+  }
+});
 /* eslint-enable vitest/no-conditional-expect */
 
 it("retains local evidence delivery by default", async () => {

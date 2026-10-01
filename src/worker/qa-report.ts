@@ -175,7 +175,16 @@ export function assembleQaReport(
   serializedJournal: string | null,
   repositories: readonly QaRepositoryRevision[] = [],
 ): QaAgentReport {
-  const checks = parseQaCheckJournal(serializedJournal);
+  const { checks, valid } = parseQaCheckJournal(serializedJournal);
+
+  if (!valid) {
+    return blockedReport(
+      verdict?.summary ?? "QA produced an invalid journal.",
+      "QA produced an invalid journal; valid checks are retained for investigation.",
+      checks,
+      repositories,
+    );
+  }
 
   if (!verdict) {
     return blockedReport(
@@ -258,19 +267,30 @@ export function createBlockedQaReport(
   return blockedReport(reason, reason, [], repositories);
 }
 
-function parseQaCheckJournal(serializedJournal: string | null): readonly QaCheck[] {
+function parseQaCheckJournal(serializedJournal: string | null) {
   if (!serializedJournal?.trim()) {
-    return [];
+    return { checks: [], valid: true };
   }
 
   const seen = new Set<string>();
+  let valid = true;
 
   const events = serializedJournal.split("\n").flatMap((line) => {
     if (!line.trim()) {
       return [];
     }
 
-    const event = v.parse(QA_CHECK_EVENT_SCHEMA, JSON.parse(line));
+    const parsed = v.safeParse(v.pipe(v.string(), v.parseJson(), QA_CHECK_EVENT_SCHEMA), line);
+
+    if (!parsed.success) {
+      // Retain independent valid records without accepting the corrupt journal
+      // as authoritative. The caller must block, even if every check passed.
+      valid = false;
+
+      return [];
+    }
+
+    const event = parsed.output;
     const eventKey = JSON.stringify(event);
 
     if (seen.has(eventKey)) {
@@ -282,7 +302,7 @@ function parseQaCheckJournal(serializedJournal: string | null): readonly QaCheck
     return [event];
   });
 
-  return checksFromEvents(events);
+  return { checks: checksFromEvents(events), valid };
 }
 
 function checksFromEvents(events: readonly QaCheckEvent[]): readonly QaCheck[] {

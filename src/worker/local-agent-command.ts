@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { join } from "node:path";
 import type { CommandRunner } from "./command-runner.ts";
 
-const MAX_RUN_MS = 30 * 60_000;
+const DEFAULT_RUN_MS = 2 * 60 * 60_000;
 
 const STOP_GRACE_MS = 1_000;
 
@@ -24,6 +24,12 @@ export class LocalAgentCommand implements CommandRunner {
       throw new Error("Local agent runs require a POSIX operating system");
     }
 
+    const timeoutMs = Number(this.environment.FACTORY_AGENT_RUN_TIMEOUT_MS ?? DEFAULT_RUN_MS);
+
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) {
+      throw new Error("FACTORY_AGENT_RUN_TIMEOUT_MS must be a positive timer-safe integer");
+    }
+
     const child = spawn(executable, args, {
       detached: true,
       env: this.environment,
@@ -43,7 +49,7 @@ export class LocalAgentCommand implements CommandRunner {
     const timer = setTimeout(() => {
       timedOut = true;
       signalGroup(child.pid, "SIGTERM");
-    }, MAX_RUN_MS);
+    }, timeoutMs);
 
     process.once("SIGINT", interrupt);
     process.once("SIGTERM", interrupt);
@@ -132,7 +138,16 @@ async function waitForGroupExit(pid: number, deadline: number): Promise<void> {
   await waitForGroupExit(pid, deadline);
 }
 
-const BASE_ENVIRONMENT = ["PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "SSL_CERT_FILE"];
+const BASE_ENVIRONMENT = [
+  "PATH",
+  "USER",
+  "LOGNAME",
+  "LANG",
+  "LC_ALL",
+  "TERM",
+  "SSL_CERT_FILE",
+  "FACTORY_AGENT_RUN_TIMEOUT_MS",
+];
 
 /** No coordinator/Notion environment or arbitrary inherited secrets enter Codex. */
 export function localAgentEnvironment(

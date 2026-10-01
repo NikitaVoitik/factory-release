@@ -7,6 +7,7 @@ import { createAttemptCredential, digestAttemptCredential } from "../attempt-cre
 import type { S3SessionStore, StoredSessionFile } from "../conversation/s3-session-store.ts";
 import type { Dispatcher } from "../dispatcher/local-dispatcher.ts";
 import type { NotionTaskSource } from "../notion/notion-task-source.ts";
+import { CONVERSATION_BODY_BYTES, CONVERSATION_TEXT_BYTES } from "../payload-limits.ts";
 import type { ConversationStore } from "../persistence/conversation-store.ts";
 import type { TaskStore } from "../persistence/task-store.ts";
 import type { QaEvidenceVerifier } from "../worker/qa-evidence-verifier.ts";
@@ -18,10 +19,6 @@ const CLAIM_PATH =
 
 const VALID_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 
-const MAX_MESSAGE_BYTES = 64 * 1024;
-
-const MAX_RESULT_BYTES = 70 * 1024;
-
 const RESULT_SCHEMA = v.strictObject({
   snapshot: v.strictObject({
     key: v.string(),
@@ -29,7 +26,15 @@ const RESULT_SCHEMA = v.strictObject({
     sha256: v.string(),
     bytes: v.number(),
   }),
-  reply: v.pipe(v.string(), v.trim(), v.nonEmpty(), v.maxLength(MAX_MESSAGE_BYTES)),
+  reply: v.pipe(
+    v.string(),
+    v.trim(),
+    v.nonEmpty(),
+    v.check(
+      (value) => Buffer.byteLength(value, "utf8") <= CONVERSATION_TEXT_BYTES,
+      "Conversation reply exceeds byte limit",
+    ),
+  ),
 });
 
 interface PendingTurn {
@@ -112,7 +117,7 @@ export class ConversationTurnCoordinator {
   }
 
   begin(conversationId: string, message: string): RemoteTurnClaim {
-    if (!message.trim() || Buffer.byteLength(message, "utf8") > MAX_MESSAGE_BYTES) {
+    if (!message.trim() || Buffer.byteLength(message, "utf8") > CONVERSATION_TEXT_BYTES) {
       throw new Error("Conversation message must be non-empty and bounded");
     }
 
@@ -280,7 +285,7 @@ async function readBoundedBody(request: IncomingMessage): Promise<string> {
     const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     length += data.length;
 
-    if (length > MAX_RESULT_BYTES) {
+    if (length > CONVERSATION_BODY_BYTES) {
       throw new Error("Turn result exceeds limit");
     }
 

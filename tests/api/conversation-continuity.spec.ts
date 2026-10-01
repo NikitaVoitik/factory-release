@@ -74,7 +74,7 @@ process.stdin.on("end", () => {
     isResume, home, prompt,
   }) + "\\n");
   const result = args[args.indexOf("--output-last-message") + 1];
-  fs.writeFileSync(result, thirdTurn ? "THIRD_TURN_OK" : isResume ? "SECOND_TURN_OK" : "FIRST_TURN_OK");
+  fs.writeFileSync(result, prompt.includes("LARGE_REPLY") ? "\\u0000".repeat(200_000) + "SECOND_TURN_OK" : thirdTurn ? "THIRD_TURN_OK" : isResume ? "SECOND_TURN_OK" : "FIRST_TURN_OK");
 });
 `;
 
@@ -310,7 +310,8 @@ test("a separate authenticated worker resumes a coordinator-claimed conversation
     }
 
     const coordinatorUrl = `http://127.0.0.1:${address.port}`;
-    const claim = coordinator.begin(first.conversationId, "Continue the work");
+    const largeMessage = "Continue the work LARGE_REPLY\n" + "x".repeat(200_000);
+    const claim = coordinator.begin(first.conversationId, largeMessage);
     const claimUrl = `${coordinatorUrl}/conversations/${first.conversationId}/claims/${claim.claimId}`;
 
     const missingAuth = await fetch(claimUrl);
@@ -337,7 +338,7 @@ test("a separate authenticated worker resumes a coordinator-claimed conversation
     await expect(authorized.json()).resolves.toMatchObject({
       threadId: before?.threadId,
       version: 1,
-      message: "Continue the work",
+      message: largeMessage,
       snapshot: before?.snapshot,
     });
     expect(database.$client.serialize().includes(claim.bearerToken)).toBe(false);
@@ -483,7 +484,7 @@ test("a separate authenticated worker resumes a coordinator-claimed conversation
     });
     expect(after?.snapshot.key).not.toBe(before?.snapshot.key);
     expect(s3.objects.size).toBe(2);
-    expect(coordinator.takeResult(claim.claimId)).toBe("SECOND_TURN_OK");
+    expect(coordinator.takeResult(claim.claimId)).toBe("\u0000".repeat(200_000) + "SECOND_TURN_OK");
 
     const replay = await fetch(`${claimUrl}/complete`, {
       method: "POST",

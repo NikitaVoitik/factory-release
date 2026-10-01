@@ -123,11 +123,14 @@ export interface QaArtifactManifest {
 }
 
 // Both the worker producer and coordinator verifier use these bounds.
-export const QA_EVIDENCE_MAX_FILE_BYTES = 16 * 1024 * 1024;
+export const QA_EVIDENCE_MAX_FILE_BYTES = 256 * 1024 * 1024;
 
-export const QA_EVIDENCE_MAX_TOTAL_BYTES = 128 * 1024 * 1024;
+export const QA_EVIDENCE_MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024;
 
-export const QA_EVIDENCE_MAX_FILES = 512;
+export const QA_EVIDENCE_MAX_FILES = 10_000;
+
+// Metadata is parsed in memory; media is streamed separately.
+export const QA_EVIDENCE_MAX_METADATA_BYTES = 16 * 1024 * 1024;
 
 const SHA256_SCHEMA = v.pipe(v.string(), v.regex(/^[0-9a-f]{64}$/u));
 
@@ -187,7 +190,7 @@ export const QA_ARTIFACT_MANIFEST_SCHEMA = v.pipe(
           v.number(),
           v.integer(),
           v.minValue(0),
-          v.maxValue(QA_EVIDENCE_MAX_FILE_BYTES),
+          v.maxValue(QA_EVIDENCE_MAX_METADATA_BYTES),
         ),
         sha256: SHA256_SCHEMA,
       }),
@@ -196,7 +199,7 @@ export const QA_ARTIFACT_MANIFEST_SCHEMA = v.pipe(
           v.number(),
           v.integer(),
           v.minValue(0),
-          v.maxValue(QA_EVIDENCE_MAX_FILE_BYTES),
+          v.maxValue(QA_EVIDENCE_MAX_METADATA_BYTES),
         ),
         sha256: SHA256_SCHEMA,
       }),

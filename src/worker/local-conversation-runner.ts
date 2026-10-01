@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readdir, symlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { CONVERSATION_TEXT_BYTES } from "../payload-limits.ts";
 import type { ConversationStore } from "../persistence/conversation-store.ts";
 import type { S3SessionStore, StoredSessionFile } from "../conversation/s3-session-store.ts";
 import {
@@ -17,8 +18,6 @@ import { CodexRuntime } from "./codex-runtime.ts";
 import { LocalAgentCommand, localAgentEnvironment } from "./local-agent-command.ts";
 
 const DEFAULT_RUN_ROOT = fileURLToPath(new URL("../../.factory-runs/", import.meta.url));
-
-const MAX_REPLY_BYTES = 64 * 1024;
 
 const THREAD_ID = /-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/iu;
 
@@ -325,7 +324,7 @@ async function readReply(path: string): Promise<string> {
   try {
     const information = await file.stat();
 
-    if (!information.isFile() || information.size > MAX_REPLY_BYTES) {
+    if (!information.isFile() || information.size > CONVERSATION_TEXT_BYTES) {
       throw new Error("Agent reply is not a bounded regular file");
     }
 
