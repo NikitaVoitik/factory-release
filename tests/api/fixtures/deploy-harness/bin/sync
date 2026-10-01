@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$*" == "-f /etc/factory/deployment/stage.new" && -f /tmp/fail-stage-sync ]]; then
+  touch /tmp/stage-sync-failed
+  exit 1
+fi
+exec /bin/sync "$@"

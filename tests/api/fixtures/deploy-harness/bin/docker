@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+args=()
+for arg in "$@"; do
+  arg="${arg//source=\/var\/lib\/factory/source=$PROOF_DATA_SOURCE}"
+  [[ "$arg" != factory-coordinator ]] || arg="$PROOF_COORDINATOR"
+  [[ "$arg" != 127.0.0.1:3210:3210 ]] || arg=127.0.0.1::3210
+  args+=("$arg")
+done
+verb="${args[0]}"
+[[ "$verb" != --config ]] || verb="${args[2]}"
+printf 'docker %s\n' "$verb" >> /tmp/dependency-actions
+if [[ "${args[0]}" == exec && "${args[*]}" == *'tasks/absent'* &&
+      -f /tmp/block-health ]]; then
+  rm /tmp/block-health
+  touch /tmp/health-blocked
+  read -r release < /tmp/health-release
+fi
+if [[ "${args[0]}" == exec && "${args[*]: -2}" == "DELETE resumed" &&
+      -f /tmp/lose-resume-ack ]]; then
+  # Deliver the real request successfully, then lose only its acknowledgement.
+  /proof/docker-real "${args[@]}"
+  rm /tmp/lose-resume-ack
+  touch /tmp/resume-ack-lost
+  exit 1
+fi
+exec /proof/docker-real "${args[@]}"

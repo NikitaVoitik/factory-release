@@ -7,7 +7,7 @@ import { TaskStore } from "./workflow-store.ts";
 
 const MIGRATIONS_DIRECTORY = fileURLToPath(new URL("./migrations", import.meta.url));
 
-const MIGRATIONS = [
+export const MIGRATIONS = [
   { version: 1, filename: "001_initial.sql" },
   { version: 2, filename: "002_queue_claims.sql" },
   { version: 3, filename: "003_task_snapshots.sql" },
@@ -30,6 +30,8 @@ const MIGRATIONS = [
   { version: 20, filename: "020_reusable_workers.sql" },
   { version: 21, filename: "021_codex_cloud_attempts.sql" },
   { version: 22, filename: "022_notion_qa_evidence_comments.sql" },
+  { version: 23, filename: "023_cloud_publication_observation.sql" },
+  { version: 24, filename: "024_cloud_cli_backend.sql" },
 ] as const;
 
 export type FactoryDatabase = BetterSQLite3Database<typeof schema> & {

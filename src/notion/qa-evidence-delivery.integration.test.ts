@@ -213,6 +213,13 @@ test("verified evidence reaches a page comment and both durable agent snapshots"
     description: "Synthetic report only",
     complexity: "S" as const,
     taskTypes: [],
+    pullRequests: [
+      {
+        repository: "client" as const,
+        branch: "feature/evidence-task",
+        url: "https://github.com/example-org/client/pull/91",
+      },
+    ],
   };
 
   try {
@@ -311,6 +318,7 @@ test("verified evidence reaches a page comment and both durable agent snapshots"
     receipt.directDownload = true;
 
     const cli = join(root, "codex");
+    const gh = join(root, "gh");
     const stdinPath = join(root, "cloud-stdin");
     await writeFile(
       cli,
@@ -329,6 +337,14 @@ if (process.argv[3] === "list") {
 `,
     );
     await chmod(cli, 0o700);
+    await writeFile(
+      gh,
+      `#!/usr/bin/env node
+if (process.argv[2] !== "api" || !process.argv.at(-1).includes("/pulls?state=open&head=")) process.exit(2);
+process.stdout.write(JSON.stringify([[]]));
+`,
+    );
+    await chmod(gh, 0o700);
     const cloudPrompts: string[] = [];
 
     for (const [index, status] of (["QA Failed", "In QA"] as const).entries()) {
@@ -343,6 +359,7 @@ if (process.argv[3] === "list") {
           environmentId: "env-evidence",
           baseBranch: "main",
           codexExecutable: cli,
+          githubExecutable: gh,
           qaDispatcher: { dispatchNext: async () => ({ type: "queue_empty" }) },
         });
 

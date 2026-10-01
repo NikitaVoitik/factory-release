@@ -91,6 +91,9 @@ it("runs Codex from the shared non-Git workspace and publishes changed repositor
   expect(calls[0]?.input).toContain(
     "describe what you actually changed in each modified repository",
   );
+  expect(calls[0]?.input).toContain("factory/repair-task-1");
+  expect(calls[0]?.input).toContain("original PR author or task owner");
+  expect(calls[0]?.input).toContain("Do not invent reviewer identity");
   await rm(workspacePath, { recursive: true, force: true });
 });
 
@@ -111,36 +114,36 @@ it("renders an explicit empty retained-PR context", () => {
 it("includes the latest independent QA findings in repair prompts", () => {
   const input = workerInput();
 
-  expect(
-    createSoftwarePrompt(
-      {
-        ...input,
-        request: {
-          ...input.request,
-          qaReport: {
-            outcome: "failed",
-            summary: "Add to Board failed.",
-            blockingReason: null,
-            checks: [
-              {
-                checkId: "add-to-board",
-                name: "Add preview to board",
-                status: "failed",
-                expected: "The selected file is added.",
-                observed: "The request returned SOURCE_GROUP_NOT_FOUND.",
-                evidence: [],
-                startedAt: "2026-01-01T00:00:00.000Z",
-                completedAt: "2026-01-01T00:00:01.000Z",
-              },
-            ],
-            repositories: [],
-            evidencePackage: { status: "unavailable", warnings: [] },
-          },
+  const prompt = createSoftwarePrompt(
+    {
+      ...input,
+      request: {
+        ...input.request,
+        qaReport: {
+          outcome: "failed",
+          summary: "Add to Board failed.",
+          blockingReason: null,
+          checks: [
+            {
+              checkId: "add-to-board",
+              name: "Add preview to board",
+              status: "failed",
+              expected: "The selected file is added.",
+              observed: "The request returned SOURCE_GROUP_NOT_FOUND.",
+              evidence: [],
+              startedAt: "2026-01-01T00:00:00.000Z",
+              completedAt: "2026-01-01T00:00:01.000Z",
+            },
+          ],
+          repositories: [],
+          evidencePackage: { status: "unavailable", warnings: [] },
         },
       },
-      "Software identity supplied by the profile.",
-    ),
-  ).toContain(
+    },
+    "Software identity supplied by the profile.",
+  );
+
+  expect(prompt).toContain(
     "[failed] Add preview to board\n  Expected: The selected file is added.\n  Observed: The request returned SOURCE_GROUP_NOT_FOUND.",
   );
 });

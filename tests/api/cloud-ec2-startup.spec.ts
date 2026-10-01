@@ -180,6 +180,7 @@ for (const recovery of ["restart", "observe-stopped"] as const) {
 
       const endpoint = `http://127.0.0.1:${address.port}`;
       const cli = join(root, "codex");
+      const gh = join(root, "gh");
       const cloudReceipt = join(root, "cloud.json");
       await writeFile(
         cli,
@@ -198,6 +199,14 @@ if (process.argv[3] === "list") {
 `,
       );
       await chmod(cli, 0o700);
+      await writeFile(
+        gh,
+        `#!/usr/bin/env node
+if (process.argv[2] !== "api" || !/^repos\\/example-org\\/[a-z_-]+\\/pulls\\?/.test(process.argv.at(-1) ?? "")) process.exit(2);
+process.stdout.write("[]");
+`,
+      );
+      await chmod(gh, 0o700);
       store.createTask("software", {
         source: "cli",
         title: "Synthetic software",
@@ -256,6 +265,7 @@ if (process.argv[3] === "list") {
         FACTORY_CODEX_CLOUD_ENVIRONMENT_ID: "env-offline",
         FACTORY_CODEX_CLOUD_BASE_BRANCH: "release/offline",
         FACTORY_CODEX_EXECUTABLE: cli,
+        FACTORY_GITHUB_EXECUTABLE: gh,
         FACTORY_SOFTWARE_AGENT_EXECUTABLE: "/nonexistent-fallback",
         FACTORY_QA_AGENT_EXECUTABLE: "/nonexistent-fallback",
         FACTORY_QA_WORKER_ID: workerId,
@@ -304,11 +314,28 @@ if (process.argv[3] === "list") {
         expect(events).toEqual([]);
       }
 
-      const launch = () =>
-        spawn(process.execPath, [main], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+      let startupErrors = "";
+
+      const launch = () => {
+        startupErrors = "";
+
+        const coordinator = spawn(process.execPath, [main], {
+          cwd: root,
+          env,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+
+        coordinator.stderr.on("data", (chunk: Buffer) => {
+          startupErrors = `${startupErrors}${chunk.toString("utf8")}`.slice(0, 8_000);
+        });
+
+        return coordinator;
+      };
 
       child = launch();
-      await expect.poll(() => events.includes("StartInstances")).toBe(true);
+      await expect
+        .poll(() => ({ started: events.includes("StartInstances"), errors: startupErrors }))
+        .toEqual({ started: true, errors: "" });
       expect(store.getReusableWorker(workerId)?.state).toBe("starting");
       expect(events).toEqual(["DescribeInstances", "publish", "StartInstances"]);
 

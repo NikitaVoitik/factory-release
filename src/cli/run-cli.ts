@@ -3,6 +3,7 @@ import * as v from "valibot";
 import { TASK_INPUT_SCHEMA } from "../tasks/task-input.ts";
 import { runNamedAgent } from "../worker/named-agent-run.ts";
 import { runConversationCli } from "./conversation-cli.ts";
+import { runDeployCli } from "./deploy-cli.ts";
 
 export interface CliDependencies {
   readonly apiUrl: string;
@@ -16,6 +17,12 @@ export async function runCli(
   dependencies: CliDependencies,
 ): Promise<void> {
   const [resource, action, ...commandArgs] = args;
+
+  if (resource === "deploy") {
+    await runDeployCli(args.slice(1), dependencies.write);
+
+    return;
+  }
 
   if (resource === "agent" && action === "run") {
     const [name, ...options] = commandArgs;
@@ -177,5 +184,7 @@ function usage(): string {
     "  factory agent conversation remote-continue <conversation-id> --message-file <path>",
     "  factory agent conversation status <conversation-id>",
     "  factory agent conversation recover <conversation-id> --expected-version <number> --expected-claim-id <uuid> --acknowledge-interruption",
+    "  factory deploy coordinator --instance-id <id> --region <region> --image <repository@sha256> (--first-install|--replace) [--plan]",
+    "  factory deploy status --instance-id <id> --region <region> --command-id <id>",
   ].join("\n");
 }

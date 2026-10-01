@@ -3,6 +3,7 @@ import { closeSync, mkdirSync, openSync, writeSync } from "node:fs";
 import { dirname, resolve as resolvePath } from "node:path";
 import * as v from "valibot";
 import { QA_REPORT_SCHEMA } from "../worker/qa-report.ts";
+import { SOFTWARE_REPOSITORIES } from "../tasks/repositories.ts";
 import type {
   LaunchRequest,
   WorkerAuthorization,
@@ -84,6 +85,27 @@ export const WORKER_LAUNCH_REQUEST_SCHEMA = v.object({
     updatedAt: v.string(),
   }),
   qaReport: v.optional(v.nullable(QA_REPORT_SCHEMA)),
+  qaRepairHeads: v.optional(
+    v.array(
+      v.object({
+        repository: v.picklist(SOFTWARE_REPOSITORIES),
+        branch: v.string(),
+        url: v.string(),
+        headSha: v.pipe(v.string(), v.regex(/^[0-9a-f]{40}$/u)),
+      }),
+    ),
+  ),
+  softwareBranch: v.optional(v.string()),
+  softwareBranchHeads: v.optional(
+    v.array(
+      v.object({
+        repository: v.picklist(SOFTWARE_REPOSITORIES),
+        branch: v.string(),
+        url: v.string(),
+        headSha: v.pipe(v.string(), v.regex(/^[0-9a-f]{40}$/u)),
+      }),
+    ),
+  ),
   qaEvidence: v.optional(
     v.nullable(
       v.object({

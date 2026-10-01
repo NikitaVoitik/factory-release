@@ -69,7 +69,13 @@ test("drain completes owned QA cleanup and submitted Cloud work without new admi
     f.drain.begin();
     f.physicalState = "stopped";
     await writeFile(join(f.root, "cloud-status"), "ready");
-    await writeFile(join(f.root, "branch"), `factory/codex-${started.attemptId}`);
+    const branch = f.store.getCloudSnapshot(started.attemptId)?.softwareBranch;
+
+    if (!branch) {
+      throw new Error("Cloud task branch was not pinned");
+    }
+
+    await writeFile(join(f.root, "branch"), branch);
     // Manual dispatch must settle existing work just like runner cycles,
     // even when its admission result is still correctly paused.
     const response = await fetch(`http://127.0.0.1:${address.port}/dispatch`, { method: "POST" });
@@ -274,9 +280,14 @@ if (process.argv[3] === "list") {
     gh,
     `#!/usr/bin/env node
 const fs = require("node:fs");
-const branch = fs.readFileSync(${JSON.stringify(join(root, "branch"))}, "utf8");
+const path = ${JSON.stringify(join(root, "branch"))};
+if (!fs.existsSync(path)) {
+  process.stdout.write("[]");
+  process.exit(0);
+}
+const branch = fs.readFileSync(path, "utf8");
 const repo = process.argv.at(-1).split("/")[2];
-process.stdout.write(JSON.stringify([[{ html_url: "https://github.com/example-org/" + repo + "/pull/1", state: "open", head: { ref: branch, repo: { full_name: "example-org/" + repo } }, base: { repo: { full_name: "example-org/" + repo } } }]]));
+process.stdout.write(JSON.stringify([[{ html_url: "https://github.com/example-org/" + repo + "/pull/1", state: "open", head: { ref: branch, sha: "${"a".repeat(40)}", repo: { full_name: "example-org/" + repo } }, base: { repo: { full_name: "example-org/" + repo } } }]]));
 `,
   );
   await chmod(cli, 0o700);

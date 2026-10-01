@@ -2,10 +2,16 @@
 
 ## Cloud software and EC2 QA readiness
 
-The structured task dispatcher has two explicit execution modes:
+The task dispatcher has three explicit execution modes:
 
 - `FACTORY_EXECUTION_MODE=local` is the safe default. It preserves the local
   software and QA process launchers; it does not start an EC2 worker.
+- `FACTORY_EXECUTION_MODE=codex-cloud` selects Cloud software with the existing
+  local QA launcher. It does not require AWS, worker HTTPS or S3 configuration.
+  Configure the normal local QA workspace/agent settings; without them QA stays
+  queued and admission pauses when QA reaches the queue head.
+  The local QA delegate atomically filters claims/reservations to QA, so a
+  changed queue head cannot route software through a local fallback.
 - `FACTORY_EXECUTION_MODE=codex-cloud-ec2` selects Codex Cloud for software and
   one pinned EC2 slot for QA. It requires the configuration below and does not
   automatically fall back to local software or the retained old software EC2
@@ -14,16 +20,90 @@ The structured task dispatcher has two explicit execution modes:
 This selection applies to structured task dispatch. The named conversational
 commands documented below remain local; they are not Cloud conversation APIs.
 
-Configure a published, accessible `FACTORY_CODEX_CLOUD_ENVIRONMENT_ID` and an
-explicit `FACTORY_CODEX_CLOUD_BASE_BRANCH`. Authenticate the Codex CLI through
-its supported login flow and GitHub through `gh`; do not copy ChatGPT credential
-files to a VM or commit credentials. A login status alone does not establish that
-the selected Cloud environment is accessible. Cloud submission is an external
-side effect: uncertain receipts are fenced rather than automatically resubmitted.
-Completion requires independently verified open PRs on the attempt-specific
-branch in approved repositories, not a task status alone.
+Cloud software loads and validates the authoritative `software.json` from
+`FACTORY_AGENT_CONFIG_ROOT` (or this repository's `agents/` directory by default)
+for each new submission, requiring its `structured-software` invocation.
+Its `instructions` are prepended to the stdin user prompt alongside the pinned
+task, approved repositories, exact PR head branch, and untrusted QA/S3 evidence
+context. Invalid config rejects before reserving a Cloud attempt or invoking
+the CLI. Editing the config affects the next submission, never reinterprets an
+already submitted task; reconciliation does not reload role instructions.
 
-For QA, set `FACTORY_QA_WORKER_ID`, `FACTORY_QA_INSTANCE_ID`,
+This is **instruction parity**, not local runtime parity: `codex.executable`,
+reasoning effort, MCP and plugin overrides, and local workspace setup
+from the role config are not applied to Cloud. The native backend forwards
+`codex.model` via `--model` when nonnull; null preserves the installed tool's
+default (observed GPT6.1Sol), not a factory-selected replacement. The legacy
+backend retains its existing model behavior. The coordinator's
+Cloud CLI executable is selected by the Cloud adapter; the selected Cloud
+environment owns its runtime, tools, authentication, and repository access.
+`workspace` and `invocations` still validate the software role contract, but do
+not provision local checkouts in Cloud. QA and named conversational agents do
+not route through this adapter.
+
+Configure a published, accessible `FACTORY_CODEX_CLOUD_ENVIRONMENT_ID` and an
+explicit `FACTORY_CODEX_CLOUD_BASE_BRANCH`. The legacy backend uses the Codex
+CLI's supported login flow; the native backend uses its existing Helium login,
+as described below. Authenticate GitHub through `gh`; do not copy credential
+files to a VM or commit credentials. A login status alone does not establish
+that the selected Cloud environment is accessible. Cloud submission is an external
+side effect: uncertain receipts are fenced rather than automatically resubmitted.
+Completion uses PR publication as the output hook: independently verified open
+PRs on the immutable approved task branches, with
+changed descendant heads when a baseline exists. A strong model's normal report
+is welcome; no structured final reply, SSH, callback VM or webhook is required,
+and narrative/task status alone never moves a task to Prepped. Missing PRs after
+completion retain the existing bounded observation cadence/deadline/quarantine.
+
+### Installed native Cloud CLI (local machine only)
+
+Select `FACTORY_CODEX_CLOUD_BACKEND=codex-new-cloud` explicitly; the default
+`legacy` continues to use `codex cloud exec/list`. Native commands use
+`FACTORY_CODEX_NEW_CLOUD_EXECUTABLE` (default `codex-new-cloud`), separately from
+legacy `FACTORY_CODEX_EXECUTABLE`. Each reservation persists its backend, thread
+and accepted turn ID; switching configuration never reinterprets older receipts.
+Retain both executables while both kinds of attempts are pending.
+
+For the installed modern product configuration use exact ID
+`00000000-0000-4000-8000-000000000000~asenvcfg_a65b198fa65481919c15a614659f90a1`
+and `FACTORY_CODEX_CLOUD_BASE_BRANCH=main`. Its configured extra repository does
+not expand the factory's existing nine-repository allowlist. Before reservation,
+`envs` must uniquely expose the exact configuration ID to the local CLI. This
+is a local CLI/access readiness check only. The tool resolves the latest ready
+configuration and has no branch or exact-version pin. `version_id` is descriptive,
+not a required environment-version or main-ref attestation. The environment
+start ref is separate from PR target bases: Cloud uses the same per-repository
+staging/main policy as the local publisher, not a blanket `main` target.
+Historical PRs are context, including merged, closed, or multiple references.
+All software work uses the stable task branch and reuses its open PR or creates
+a fix PR. The independent GitHub owner remains authoritative for publication
+identity and head preservation. Already-reserved original-PR repair snapshots
+are quarantined for explicit recovery, never silently retargeted; shipped
+attempt-UUID snapshots retain their original branch semantics.
+
+`exec --env ID [--model MODEL] -` receives the complete role/task/target prompt
+over stdin, without `--wait`. The adapter requires both created-thread and
+accepted-turn JSON documents; partial creation/nonzero exit is quarantined,
+never blindly retried. `list --limit 100` corroborates `environmentConfigId`,
+not the display name. The tool has no pagination: absent rows or older rows
+without configuration metadata leave the accepted receipt fenced pending
+recoverable evidence, not successful or resubmitted. Once corroborated, a
+known thread falling outside that recent list still reconciles through `status`
+with the persisted thread and exact submitted turn. A different latest turn,
+no-turns, failure/interruption, unknown status or malformed response fails closed.
+Status messages and raw stdout/stderr are discarded, never used as completion
+evidence, logged or persisted. Existing 120-second/2-MB process bounds apply.
+
+The installed unofficial internal-API client currently relies on macOS
+Homebrew Python and its `requests`, `cryptography`, and `websocket-client`
+dependencies, delegating existing Helium login/Keychain authentication entirely
+to the CLI in memory. Do not read/copy credentials, auth files or Keychain output.
+This integration does **not** package or authenticate that tool for Linux,
+Docker or EC2. The image's packaged Codex/GitHub CLI proof below applies to the
+legacy CLI only; it is not modern Cloud host/image/auth readiness. No live Cloud
+submission is needed for offline verification.
+
+For EC2 QA only, set `FACTORY_QA_WORKER_ID`, `FACTORY_QA_INSTANCE_ID`,
 `FACTORY_QA_WORKER_REGION`, and `FACTORY_QA_BOOTSTRAP_KMS_KEY_ARN`. The mailbox is
 derived as `/product/factory/workers/<worker-id>/bootstrap`; the worker ID and IAM
 policy must match. Require `FACTORY_WORKER_TRANSPORT=work-order`, a private
@@ -53,16 +133,19 @@ mode merely to run them.
 ```sh
 pnpm check
 pnpm exec vitest run src/dispatcher/codex-cloud-dispatcher.integration.test.ts
+pnpm exec vitest run src/dispatcher/codex-new-cloud.integration.test.ts \
+  src/dispatcher/local-qa-admission.integration.test.ts
+pnpm exec playwright test tests/api/codex-new-cloud-startup.spec.ts \
+  --project=api --workers=1
 pnpm exec playwright test tests/api/qa-ec2-control-plane.spec.ts \
   tests/api/qa-remote-evidence.spec.ts --project=api --workers=1 --retries=0
 ```
 
 These checks prove deterministic local boundaries, not Cloud access or an AWS
-deployment. The infrastructure repository's `AWS/factory-worker-slot-offline.md`
-lists the remaining image, authentication, private DNS/TLS, IAM/KMS, credential
-delivery, evidence retention, and clean-stop gates. Its Terraform draft is
-review-only: initial apply starts a running, billable QA instance. No apply or
-live Cloud task is part of offline verification.
+deployment. The [deployment prerequisites](coordinator-deployment.md#aws-provisioning-and-qa-prerequisites)
+cover runtime access, private DNS/TLS, IAM/KMS, credentials, evidence retention
+and clean-stop gates. Initial QA-slot apply starts a running, billable instance;
+neither apply nor a live Cloud task is part of offline verification.
 
 ## Named local agents
 
@@ -431,6 +514,12 @@ deployment plan. No AWS interactions belong to these offline tests.
 
 ## Coordinator deployment drain
 
+Use the factory-owned [`factory deploy coordinator`](coordinator-deployment.md)
+command for an approved immutable-image rollout onto an existing prepared host.
+Terraform owns the generic host and data mount, not application selection/startup.
+The command's first-install/replacement, migration refusal, admission-paused health
+gate, limited pre-admission rollback and uncertain-SSM recovery are documented there.
+
 Set `FACTORY_DEPLOY_PORT` to enable a separate deployment-control HTTP listener, always bound
 to `127.0.0.1`. Do not forward or publish that port to worker hosts. The deployment process
 must run on the coordinator host (or enter its container network namespace).
@@ -450,7 +539,7 @@ coordinator and workers** and cancel the drain:
 curl -fsS -X DELETE http://127.0.0.1:$FACTORY_DEPLOY_PORT/drain
 ```
 
-This is a coordinator admission and local-process guard, **not** an AWS deployment pipeline
+This API is a coordinator admission and local-process guard, **not by itself** an AWS deployment pipeline
 or remote EC2 worker lifecycle tracker. Before remote workers are introduced, the launcher
 must report their actual termination as well as their result; a recorded callback alone is
 not proof that the worker exited. Direct CLI access to the coordinator's SQLite file bypasses
@@ -498,9 +587,9 @@ The required coordinator-image CI check runs these focused E2Es before publishin
 an image. They use synthetic SQLite tasks and temporary certificates, attach
 nonsecret receipts, and clean up their data and Docker resources; they do not create
 AWS resources. The Docker test requires a Docker daemon and a host RFC1918 IPv4
-interface. The infrastructure repository's unapplied `AWS/factory-worker-private-https.md`
-plan still needs reviewed DNS, SG, certificate/key provisioning and rotation, plus
-a durable remote-worker lease and credential bootstrap before EC2 can receive jobs.
+interface. The [QA deployment prerequisites](coordinator-deployment.md#qa-slot-not-yet-deployed)
+still require reviewed DNS, SG, certificate/key delivery and rotation, plus
+lease recovery and credential bootstrap before EC2 can receive jobs.
 
 ## Coordinator container proof
 
@@ -517,6 +606,41 @@ from outside its network namespace, set `FACTORY_HOST=0.0.0.0` explicitly and re
 published port to a trusted loopback/private boundary; this API has unauthenticated
 management routes.
 
+### Runtime CLI packaging and operator gate
+
+Build with `docker build --platform linux/amd64 -t <local-image-tag> .`, including on an ARM
+development host (which needs Docker's amd64 emulation). The image is **not** an ARM deployment
+artifact: its CLI download stage rejects other target architectures rather than mixing an ARM
+Node/SQLite runtime with amd64 tools. Node remains `22.21.1-bookworm-slim`; production pnpm
+dependencies and the native SQLite addon are built for the same target platform.
+The nonsecret named-agent JSON configs are packaged at `/app/agents`, so the default
+`loadAgentConfig("software")` resolves the supported structured-software invocation without
+a host-side config mount. These role configs are not CLI identity or authentication files.
+
+The image provides `/usr/local/bin/codex` (`codex-cli 0.159.2`) and `/usr/local/bin/gh`
+(`gh version 2.91.0`), also available on `PATH`. The `Dockerfile` downloads the fixed upstream
+GitHub release assets `openai/codex`'s `rust-v0.159.2/codex-x86_64-unknown-linux-musl.tar.gz`
+and `cli/cli`'s `v2.91.0/gh_2.91.0_linux_amd64.tar.gz`, checking each against a committed
+SHA256 before extraction. Codex uses its standalone musl binary; GitHub CLI uses its amd64
+release binary. Download tooling stays in the build stage; the runtime includes public CA roots
+for verified HTTPS. No login, model invocation, or Cloud task is part of the build.
+
+The runtime user is `node` (UID/GID 1000), with `HOME=/home/node`. Its empty `.codex` and
+`.config/gh` directories are owned by that user and mode 700. Operators must provision
+runtime-only authentication separately, using suitably protected config/secret mounts or
+supported environment injection; mounted directories must remain usable by UID 1000.
+Defaults are `/home/node/.codex` for Codex and `/home/node/.config/gh` for GitHub CLI;
+`CODEX_HOME` and `GH_CONFIG_DIR` overrides must likewise point at user-accessible directories.
+Never put tokens, login files, or private config in the build context or image layers.
+
+**Packaging is not identity verification.** Before opting into Cloud dispatch, the operator
+must verify the intended Codex account's Cloud access and environment/repository/branch
+permissions, and separately supply the intended GitHub identity and least-privilege repository/PR
+read permissions for observation. A successful `--version` or help command proves neither.
+The image does not authenticate either CLI or opt into Cloud mode; the default local mode and
+loopback binding are unchanged. Local agent execution also needs its own operator-provided
+authentication and workspace tooling; this proof does not certify a complete worker environment.
+
 With Docker running, exercise a real container replacement and inspect the attached synthetic
 receipt:
 
@@ -525,10 +649,15 @@ FACTORY_CONTAINER_SMOKE=1 pnpm exec playwright test \
   tests/api/coordinator-container.spec.ts --project=api --workers=1
 ```
 
-This opt-in test builds a disposable image, creates an isolated named volume, starts a
-coordinator, stores a synthetic task, drains and removes that container, then starts a new
-container with the same volume and verifies the task survived. It removes the volume, image,
-and containers afterward. The test explicitly binds the API to the container interface but
+This opt-in test builds a uniquely tagged disposable amd64 image, first runs both CLI versions
+and `codex cloud exec --help` / `gh --help` as the image user with `--network none`, checks
+writable config directories and absence of default login files, loads the default software
+config and requires its structured-software invocation, and attaches a nonsecret
+`coordinator-runtime-tools-receipt`. It makes no model, authentication, or Cloud request.
+It then creates an isolated named volume, starts a coordinator, stores a synthetic task, drains
+and removes that container, then starts a new container with the same volume and verifies the
+task survived. It removes the volume, image, and containers afterward. The test explicitly binds
+the API to the container interface but
 publishes it to the host's loopback **only**. The deployment-control port stays on the
 **container's** loopback and is accessed through `docker exec`, not `docker -p`.
 
@@ -540,11 +669,18 @@ deployment. This workflow does not package or update remote workers.
 
 ## Coordinator EC2 host proof
 
+This is an **opt-in legacy isolated host proof**, not the managed deployment
+command or its validation gate. It inspects the existing service but manually
+replaces only its own uniquely named proof containers. Do not run it against an
+arbitrary new managed deployment; use the factory command's local proof and a
+separately approved disposable AL2023 rollout gate described in
+[`coordinator-deployment.md`](coordinator-deployment.md).
+
 The infrastructure repository's `AWS/factory-coordinator-host.tf` defines one SSM-managed
 host, with no inbound traffic and an encrypted EBS volume for SQLite. After its separate
 Terraform plan and apply are approved, copy the `factory_coordinator_instance_id`,
-`factory_coordinator_data_volume_id`, and `factory_coordinator_image` Terraform outputs
-into these variables in your local shell
+`factory_coordinator_data_volume_id` Terraform outputs and the separately approved
+image publishing digest into these variables in your local shell
 (do not write AWS credentials or these values into `.env`):
 
 ```sh
@@ -581,10 +717,11 @@ terminated and both its root and proof data volumes were confirmed absent.
 The retained coordinator and its volume were unchanged.
 
 The temporary rollout tool and test were used for this **one-time** proof and are
-not shipped as repeatable cloud-mutating commands or a CI job. A lost SSM
+not the current factory deployment command and were not shipped as a CI job. A lost SSM
 `send-command` response could otherwise leave a command running without a known
 ID; inspect SSM history before considering any retry. The proof host's release
 pointer survived reboot but was destroyed with that host. The retained host
-still boots the Terraform-pinned image; no live update, backup, or automatic
-deployment was added. Design live rollout and database-compatible recovery as a
-separate reviewed slice before real tasks or remote workers use this host.
+was not changed by that proof. The current factory-owned command is documented in
+[`coordinator-deployment.md`](coordinator-deployment.md); it has not been used for
+a live rollout, does not provide backup/restore or migration rollout, and refuses
+worker HTTPS configuration pending its separate reviewed rollout.
