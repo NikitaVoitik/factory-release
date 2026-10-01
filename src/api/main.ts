@@ -49,6 +49,7 @@ import { SlackThreadRouter } from "../slack/thread-router.ts";
 import { QaTurnWorkflow } from "../worker/qa-turn-workflow.ts";
 import { AgentTurnRunner } from "../worker/agent-turn-runner.ts";
 import { SlackTurnExecutor } from "../slack/turn-executor.ts";
+import { SlackTurnStatus } from "../slack/turn-status.ts";
 
 loadDotenv({ quiet: true });
 
@@ -538,14 +539,20 @@ if (slackConfig && slackThreads && sessionObjects) {
 
   const executor = new SlackTurnExecutor({ agents });
 
+  const status = new SlackTurnStatus({
+    client: slack,
+    onError: (error) => console.error(error.message),
+  });
+
   const router = new SlackThreadRouter({
     store: slackThreads,
     selectAgent: (message) => jev.select(message),
     executeTurn: (turn) => executor.executeTurn(turn),
-    postReply: (reply) => slack.postReply(reply),
+    showProgress: (progress) => status.showProgress(progress),
+    postReply: (reply) => status.postReply(reply),
     onIssue: (issue) => {
       console.error(issue.message);
-      void slack
+      void status
         .postReply({
           channelId: issue.binding.channelId,
           threadTs: issue.binding.threadTs,

@@ -154,6 +154,15 @@ file when a new invocation starts; changes do not affect a run already in progre
 `FACTORY_AGENT_CONFIG_ROOT` to use a different authoritative directory. Changing an isolated
 worktree's config does not change the authoritative copy until those edits are brought over.
 
+The shipped roles are `software` (implementation and general conversation) and `qa`
+(testing, verification and QA clarification). Jev prefers software for greetings or unclear
+intent and QA for testing requests, choosing only currently eligible roles. Custom roles can
+still use the supported config contract; no analyst role is shipped.
+
+Existing analyst conversations retain their saved analyst config snapshot. Removing that
+config does not turn them into software conversations or reselect their role on follow-ups.
+Start a new Slack thread or local conversation to use the current software/QA setup.
+
 - `instructions`: the assistant's shared role guidance, prepended to its **user prompt**, not a
   Codex system/developer instruction. Task details and result handling belong to the invocation.
 - `codex.executable`: Codex CLI executable.
@@ -180,7 +189,7 @@ worktree's config does not change the authoritative copy until those edits are b
 Invoke a named conversational assistant locally with:
 
 ```sh
-pnpm factory agent run analyst --message-file /path/to/request.md
+pnpm factory agent run software --message-file /path/to/request.md
 pnpm factory agent run qa --message-file /path/to/question.md
 ```
 
@@ -221,7 +230,7 @@ and AWS credentials through the standard chain (for example `AWS_PROFILE=product
 The CLI does not automatically load `.env`. Then use:
 
 ```sh
-pnpm factory agent conversation start analyst --message-file /path/to/request.md
+pnpm factory agent conversation start software --message-file /path/to/request.md
 pnpm factory agent conversation continue <conversation-id> --message-file /path/to/reply.md
 pnpm factory agent conversation remote-continue <conversation-id> --message-file /path/to/reply.md
 ```

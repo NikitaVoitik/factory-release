@@ -21,7 +21,7 @@ it("posts a threaded reply through Slack's HTTP contract and surfaces rejection"
         request.url === "/auth.test"
           ? { ok: true, user_id: "BOT", team_id: "T1" }
           : requests.length === 1
-            ? { ok: true }
+            ? { ok: true, ts: "2.001" }
             : { ok: false, error: "channel_not_found" },
       ),
     );
@@ -52,6 +52,8 @@ it("posts a threaded reply through Slack's HTTP contract and surfaces rejection"
       channel: "C1",
       thread_ts: "1.001",
       text: "https://public.example/report",
+      unfurl_links: "false",
+      unfurl_media: "false",
     });
     await expect(
       client.postReply({ channelId: "missing", threadTs: "1.001", text: "reply" }),
@@ -64,3 +66,51 @@ it("posts a threaded reply through Slack's HTTP contract and surfaces rejection"
     );
   }
 });
+
+it.each(["missing timestamp", "rate limited", "server failure"])(
+  "rejects a %s post without retrying",
+  async (failure) => {
+    let requests = 0;
+
+    const server = createServer((_request, response) => {
+      requests++;
+      response.setHeader("Content-Type", "application/json");
+
+      if (failure === "rate limited") {
+        response.statusCode = 429;
+        response.setHeader("Retry-After", "1");
+      } else if (failure === "server failure") {
+        response.statusCode = 503;
+      }
+
+      response.end(JSON.stringify({ ok: true }));
+    });
+
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+
+    try {
+      const client = new SlackClient({
+        botToken: "synthetic-bot-token",
+        apiUrl: `http://127.0.0.1:${v.parse(v.object({ port: v.number() }), server.address()).port}/`,
+      });
+
+      await expect(
+        // Slack delivery, not Window.postMessage.
+        // oxlint-disable-next-line unicorn/require-post-message-target-origin
+        client.postMessage({ channelId: "C1", threadTs: "1.001", text: "reply" }),
+      ).rejects.toThrow(
+        failure === "missing timestamp"
+          ? "no valid message timestamp"
+          : failure === "rate limited"
+            ? "rate-limit"
+            : "503",
+      );
+      expect(requests).toBe(1);
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
+    }
+  },
+);

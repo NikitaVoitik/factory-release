@@ -1,4 +1,5 @@
 import { WebClient } from "@slack/web-api";
+import * as v from "valibot";
 
 export interface SlackUserMessage {
   workspaceId: string;
@@ -32,6 +33,8 @@ export class SlackClient {
       // Posting is not idempotent: never retry a reply whose result is unknown.
       retryConfig: { retries: 0 },
       rejectRateLimitedCalls: true,
+      // Abort stalled requests, including informational status updates.
+      timeout: 5_000,
     });
   }
 
@@ -46,9 +49,15 @@ export class SlackClient {
   }
 
   async postReply(reply: SlackReply): Promise<void> {
+    // Slack message delivery, not Window.postMessage.
+    // oxlint-disable-next-line unicorn/require-post-message-target-origin
+    await this.postMessage(reply);
+  }
+
+  async postMessage(reply: SlackReply): Promise<string> {
     // Slack's API method, not the browser Window.postMessage API.
     /* oxlint-disable unicorn/require-post-message-target-origin */
-    await this.client.chat.postMessage({
+    const message = await this.client.chat.postMessage({
       channel: reply.channelId,
       thread_ts: reply.threadTs,
       text: reply.text,
@@ -56,5 +65,21 @@ export class SlackClient {
       unfurl_media: false,
     });
     /* oxlint-enable unicorn/require-post-message-target-origin */
+
+    const timestamp = v.safeParse(v.pipe(v.string(), v.regex(/^\d+\.\d+$/)), message.ts);
+
+    if (!timestamp.success) {
+      throw new Error("Slack chat.postMessage returned no valid message timestamp");
+    }
+
+    return timestamp.output;
+  }
+
+  async updateMessage(message: { channelId: string; ts: string; text: string }): Promise<void> {
+    await this.client.chat.update({
+      channel: message.channelId,
+      ts: message.ts,
+      text: message.text,
+    });
   }
 }

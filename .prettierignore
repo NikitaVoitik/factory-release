@@ -10,6 +10,7 @@
 .roo/
 .windsurf/
 .factory-runs/
+.playwright-mcp/
 blob-report/
 coverage/
 mutation/

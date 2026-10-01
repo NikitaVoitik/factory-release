@@ -22,6 +22,12 @@ export interface SlackThreadRouterOptions {
   // Resolve only once the existing conversation/QA owner has saved its result.
   executeTurn(input: ExecuteTurnInput): Promise<{ sessionRef: string; reply: string }>;
   postReply(input: { channelId: string; threadTs: string; text: string }): Promise<void>;
+  /** Informational only: the transport handles progress errors without throwing. */
+  showProgress?(input: {
+    channelId: string;
+    threadTs: string;
+    agentName: string | null;
+  }): Promise<void>;
   onIssue?(issue: SlackThreadIssue): void;
 }
 
@@ -110,9 +116,20 @@ export class SlackThreadRouter {
     try {
       let agentName = claim.binding.agentName;
 
+      await this.options.showProgress?.({
+        channelId: claim.binding.channelId,
+        threadTs: claim.binding.threadTs,
+        agentName,
+      });
+
       if (agentName === null) {
         agentName = await this.options.selectAgent(claim.binding.initialText);
         this.options.store.selected(claim, agentName);
+        await this.options.showProgress?.({
+          channelId: claim.binding.channelId,
+          threadTs: claim.binding.threadTs,
+          agentName,
+        });
       }
 
       const result = await this.options.executeTurn({

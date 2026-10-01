@@ -16,6 +16,7 @@ import { SlackClient } from "../../src/slack/slack-client.ts";
 import { SlackThreadRouter } from "../../src/slack/thread-router.ts";
 import { SlackThreadStore } from "../../src/slack/thread-store.ts";
 import { SlackTurnExecutor } from "../../src/slack/turn-executor.ts";
+import { SlackTurnStatus } from "../../src/slack/turn-status.ts";
 import { loadAgentConfig } from "../../src/worker/agent-config.ts";
 import { AgentTurnRunner } from "../../src/worker/agent-turn-runner.ts";
 import { LocalConversationRunner } from "../../src/worker/local-conversation-runner.ts";
@@ -32,6 +33,8 @@ test("fake Slack delivers real Jev selections and real Codex saved-session repli
   const root = await mkdtemp(join(tmpdir(), "factory-live-slack-"));
   const objects = new Map<string, Buffer>();
   const replies: URLSearchParams[] = [];
+  const messageByTs = new Map<string, URLSearchParams>();
+  const statusTexts: string[] = [];
   const selections: string[] = [];
 
   const services = createServer((request, response) => {
@@ -42,9 +45,28 @@ test("fake Slack delivers real Jev selections and real Codex saved-session repli
         response.setHeader("content-type", "application/json");
         response.end(JSON.stringify({ ok: true, user_id: "UBOT", team_id: "T123" }));
       } else if (path === "/slack/chat.postMessage") {
-        replies.push(new URLSearchParams(await text(request)));
+        const params = new URLSearchParams(await text(request));
+        const ts = `100.${String(replies.length + 100).padStart(6, "0")}`;
+        replies.push(params);
+        messageByTs.set(ts, params);
+        statusTexts.push(params.get("text") ?? "");
         response.setHeader("content-type", "application/json");
-        response.end(JSON.stringify({ ok: true, ts: "100.000099", channel: "C123" }));
+        response.end(JSON.stringify({ ok: true, ts, channel: "C123" }));
+      } else if (path === "/slack/chat.update") {
+        const params = new URLSearchParams(await text(request));
+        const ts = params.get("ts") ?? "";
+        const message = messageByTs.get(ts);
+        response.setHeader("content-type", "application/json");
+
+        if (!message) {
+          response.end(JSON.stringify({ ok: false, error: "message_not_found" }));
+
+          return;
+        }
+
+        message.set("text", params.get("text") ?? "");
+        statusTexts.push(params.get("text") ?? "");
+        response.end(JSON.stringify({ ok: true, ts, channel: "C123" }));
       } else if (path.startsWith("/sessions/") && request.method === "PUT") {
         objects.set(path, await buffer(request));
         response.writeHead(200, { etag: '"fixture"' }).end();
@@ -88,8 +110,15 @@ test("fake Slack delivers real Jev selections and real Codex saved-session repli
     const codex = { executable, mcps: { enabled: [], disabled: [] } };
 
     await Promise.all(
-      ["analyst", "qa"].map(async (name) => {
+      ["software", "qa"].map(async (name) => {
         const config = await loadAgentConfig(name);
+
+        if (name === "software") {
+          // Text-only scratch fixture: never provision/read private product repositories.
+          // This proves conversation continuity, not product-workspace provisioning.
+          config.workspace = "scratch";
+          config.invocations = { conversation: { input: "message", completion: "reply" } };
+        }
 
         await writeFile(
           join(configs, `${name}.json`),
@@ -136,6 +165,7 @@ test("fake Slack delivers real Jev selections and real Codex saved-session repli
     const jev = new JevSelector({ environment, codex });
     agents = new AgentTurnRunner({ conversations });
     const executor = new SlackTurnExecutor({ agents });
+    const status = new SlackTurnStatus({ client: slack });
 
     router = new SlackThreadRouter({
       store: threads,
@@ -147,7 +177,8 @@ test("fake Slack delivers real Jev selections and real Codex saved-session repli
         return agent;
       },
       executeTurn: (turn) => executor.executeTurn(turn),
-      postReply: (reply) => slack.postReply(reply),
+      showProgress: (progress) => status.showProgress(progress),
+      postReply: (reply) => status.postReply(reply),
     });
     const marker = `MARKER-${randomUUID()}`;
 
@@ -157,7 +188,7 @@ test("fake Slack delivers real Jev selections and real Codex saved-session repli
       threadTs: "100.000001",
       ts: "100.000001",
       userId: "U123",
-      text: `Analyze this synthetic survey: option A received 12 votes and option B received 7 votes. Identify the option with more votes and its margin. Remember this exact marker for my next message: ${marker}. Reply A_BY_5 and nothing else now.`,
+      text: "yo, what's up",
       eventId: "EvLive1",
       initialMention: true,
     };
@@ -166,22 +197,32 @@ test("fake Slack delivers real Jev selections and real Codex saved-session repli
     router.accept(initial);
     await router.drain();
     const first = threads.list().find((binding) => binding.threadTs === initial.threadTs);
-    expect(first?.agentName).toBe("analyst");
+    expect(first?.agentName).toBe("software");
     expect(first?.sessionRef).toBeTruthy();
-    expect(replies[0]?.get("text")).toBe("A_BY_5");
+    expect(first?.state).toBe("idle");
+    expect(replies[0]?.get("text")?.trim()).toBeTruthy();
     router.accept({
       ...initial,
       initialMention: false,
       eventId: "EvLive2",
       ts: "100.000002",
+      text: `Analyze this synthetic survey: option A received 12 votes and option B received 7 votes. Identify the option with more votes and its margin. Remember this exact marker for my next message: ${marker}. Reply A_BY_5 and nothing else now.`,
+    });
+    await router.drain();
+    expect(replies[1]?.get("text")).toBe("A_BY_5");
+    router.accept({
+      ...initial,
+      initialMention: false,
+      eventId: "EvLive3",
+      ts: "100.000003",
       text: "What exact marker did I ask you to remember? Reply only with that marker.",
     });
     await router.drain();
     const resumed = threads.list().find((binding) => binding.threadTs === initial.threadTs);
     expect(resumed?.sessionRef).toBe(first?.sessionRef);
-    expect(sessions.get(v.parse(v.string(), resumed?.sessionRef))?.version).toBe(2);
-    expect(replies[1]?.get("text")).toBe(marker);
-    expect(selections).toEqual(["analyst"]);
+    expect(sessions.get(v.parse(v.string(), resumed?.sessionRef))?.version).toBe(3);
+    expect(replies[2]?.get("text")).toBe(marker);
+    expect(selections).toEqual(["software"]);
 
     router.accept({
       ...initial,
@@ -191,15 +232,24 @@ test("fake Slack delivers real Jev selections and real Codex saved-session repli
       text: "Explain what an accepted QA verdict means in this factory. This is a question only; do not run any checks.",
     });
     await router.drain();
-    expect(selections).toEqual(["analyst", "qa"]);
-    expect(replies[2]?.get("text")).toContain("QA conversation — no checks run.");
+    expect(selections).toEqual(["software", "qa"]);
+    expect(replies[3]?.get("text")).toContain("QA conversation — no checks run.");
     expect(new TaskStore(database).getQueuedEntries()).toEqual([]);
-    expect(replies.map((reply) => reply.get("channel"))).toEqual(["C123", "C123", "C123"]);
+    expect(replies.map((reply) => reply.get("channel"))).toEqual(["C123", "C123", "C123", "C123"]);
     expect(replies.map((reply) => reply.get("thread_ts"))).toEqual([
+      initial.threadTs,
       initial.threadTs,
       initial.threadTs,
       "200.000001",
     ]);
+    expect(statusTexts[0]).toContain("Choosing an agent");
+    expect(statusTexts[1]).toContain("software");
+    expect(
+      statusTexts.some(
+        (statusText) => statusText.includes("qa") && statusText.includes("is working"),
+      ),
+    ).toBe(true);
+    expect(replies.every((reply) => !reply.get("text")?.startsWith("⏳"))).toBe(true);
 
     await testInfo.attach("live-slack-codex-receipt.json", {
       body: JSON.stringify(
@@ -208,13 +258,16 @@ test("fake Slack delivers real Jev selections and real Codex saved-session repli
             slack: "local HTTP fixture and admitted events",
             s3: "local HTTP fixture",
             jev: "real Codex CLI",
-            agents: "real Codex CLI, text-only configs without MCP/plugin selections",
+            agents:
+              "real Codex CLI, text-only scratch fixture without MCP/plugin selections; not proof of product-workspace provisioning",
           },
           selections,
-          savedAnalystConversation: resumed?.sessionRef,
-          analystCheckpointVersion: 2,
+          savedSoftwareConversation: resumed?.sessionRef,
+          greetingSelectedAgent: true,
+          softwareCheckpointVersion: 3,
           followupRecalledMarker: true,
           qaConversationOnly: true,
+          statusTexts,
           replies: replies.map((reply) => ({
             threadTs: reply.get("thread_ts"),
             text: reply.get("text"),

@@ -4,6 +4,11 @@ Factory receives Slack events through Socket Mode. On a new mention, coordinator
 uses Codex CLI to select a supported named agent. Subsequent user replies use the saved
 thread binding; Jev does not select again. No OpenAI/Anthropic API key is required.
 
+Jev always chooses an eligible agent, even for greetings or unclear requests. It prefers
+software for greetings or unclear intent and QA for testing/verification when eligible;
+the selected agent can clarify the user's intent. Missing agents, invalid output and
+failed Codex invocations still fail explicitly rather than inventing a selection.
+
 ## Slack app
 
 Create a custom app at <https://api.slack.com/apps> and install it into the workspace.
@@ -43,6 +48,13 @@ The coordinator also needs:
   `FACTORY_CODEX_MODEL` for Jev. Named agent execution uses its own configuration.
 - The regular QA dispatcher/worker configuration to execute QA runs. QA can answer
   questions and clarify requests without an execution backend.
+- For shared staging login, set `PLAYWRIGHT_MCP_SECRETS_FILE` to an absolute path to a
+  machine-private dotenv file outside the repository, containing `PRODUCT_STAGING_QA_EMAIL`
+  and `PRODUCT_STAGING_QA_PASSWORD`. Restrict the file to its owner (mode `0600`).
+  The QA adapter forwards only the path to Playwright MCP. QA passes these literal names
+  as `browser_fill_form` values; MCP resolves them without returning the credentials.
+  Never commit or attach the file. Raw browser recordings can still contain secrets;
+  retain only evidence processed by the existing QA artifact sanitization.
 - For QA report links, verified S3 evidence configuration and
   `FACTORY_QA_EVIDENCE_DOWNLOAD_BUCKET` / `FACTORY_QA_EVIDENCE_DOWNLOAD_ORIGIN`.
   The download bucket must match the evidence bucket.
@@ -62,6 +74,24 @@ allowlist. The coordinator opens Socket Mode only after its HTTP server is liste
 2. Jev chooses a currently supported, available agent from its configuration.
 3. Factory binds the workspace/channel/thread to that agent and its existing session reference.
 4. Reply in the thread without mentioning the bot again.
+
+An active turn displays one thread message: “⏳ Choosing an agent…” followed by
+“⏳ software is working…” with the selected role. Bound follow-ups go directly to
+the working status. The saved reply or failure notice replaces that same message,
+so completed turns leave no extra progress messages. Existing `chat:write` permission
+is sufficient; no additional scopes or reactions are required.
+
+Only software and QA are shipped. Existing analyst conversations retain their old saved
+config snapshot; removing analyst does not convert them to software or trigger Jev on
+follow-ups. Start a new Slack thread to use the current role configurations.
+
+Progress delivery is best-effort, with a five-second aborting request deadline. If a
+status post or update fails, execution continues and the final answer uses a separate
+message. This prevents an uncertain late status update from overwriting the answer,
+but may leave an outdated status behind. A failed final update blocks the turn without
+retrying or posting a second copy of the answer.
+Status references are process-local, not a durable outbox or heartbeat. A hard crash
+can leave an outdated working message; the restart/reconciliation notice takes precedence.
 
 There is one active turn per thread. A turn captures its user messages; messages arriving
 while it runs are batched into the next turn, with authors and exact Slack timestamps.
@@ -135,10 +165,14 @@ FACTORY_SLACK_ENABLED=0 FACTORY_LIVE_SLACK_CODEX=1 pnpm exec playwright test tes
 ```
 
 This optional test requires a logged-in Codex CLI and performs real model inference.
-Jev chooses between the configured analyst and QA roles. The analyst answers a synthetic
-analysis request, then recalls a marker through its restored session without reselection;
+Jev chooses between software and QA. A greeting selects software,
+which then answers a synthetic analysis request and recalls a marker through its restored
+session without reselection;
 QA answers a question without starting checks. Slack HTTP posting and S3 checkpoint storage
-remain local fixtures. Text-only role configs omit MCP/plugin selections, so this does not
-verify QA browser tools or a real QA run. Authentication stays local and is not attached.
+remain local fixtures. This is a **text-only scratch fixture**: the software config is
+overridden to `scratch` with only a conversation invocation, so it does not clone or read
+private product repositories. Role configs omit MCP/plugin selections. This is not proof
+of actual product-workspace provisioning, QA browser tools or a real QA run; real local
+product setup must be validated separately. Authentication stays local and is not attached.
 The Playwright report includes `live-slack-codex-receipt.json` with selections and thread replies.
 Without `FACTORY_LIVE_SLACK_CODEX=1`, the test is skipped.
