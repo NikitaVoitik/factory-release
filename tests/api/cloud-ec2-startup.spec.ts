@@ -43,17 +43,28 @@ test("main defaults to local and incomplete remote opt-in fails before binding",
       ).rejects.toThrow(/FACTORY_EXECUTION_MODE|Codex Cloud/u);
     }
 
-    for (const evidence of [
-      {},
+    for (const { evidence, expected } of [
       {
-        FACTORY_QA_EVIDENCE_MODE: "s3",
-        FACTORY_QA_EVIDENCE_BUCKET: "other-bucket",
-        FACTORY_QA_EVIDENCE_REGION: "us-east-1",
+        evidence: {},
+        expected: /QA evidence download requires/u,
       },
       {
-        FACTORY_QA_EVIDENCE_MODE: "s3",
-        FACTORY_QA_EVIDENCE_BUCKET: "synthetic-evidence",
-        FACTORY_QA_EVIDENCE_REGION: "us-east-1",
+        evidence: {
+          FACTORY_QA_EVIDENCE_MODE: "s3",
+          FACTORY_QA_EVIDENCE_BUCKET: "other-bucket",
+          FACTORY_QA_EVIDENCE_REGION: "us-east-1",
+        },
+        expected: /QA evidence download requires/u,
+      },
+      {
+        // Downloads also serve Slack: valid settings do not require Notion.
+        // The missing HTTPS listener must still prevent S3 QA startup.
+        evidence: {
+          FACTORY_QA_EVIDENCE_MODE: "s3",
+          FACTORY_QA_EVIDENCE_BUCKET: "synthetic-evidence",
+          FACTORY_QA_EVIDENCE_REGION: "us-east-1",
+        },
+        expected: /Remote QA evidence requires a bucket, region and worker HTTPS listener/u,
       },
     ]) {
       // eslint-disable-next-line no-await-in-loop -- each process owns a distinct loopback port
@@ -72,7 +83,7 @@ test("main defaults to local and incomplete remote opt-in fails before binding",
           },
           timeout: 5_000,
         }),
-      ).rejects.toThrow(/QA evidence download requires/u);
+      ).rejects.toThrow(expected);
     }
 
     const port = await unusedPort();
