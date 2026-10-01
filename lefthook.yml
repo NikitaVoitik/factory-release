@@ -8,4 +8,5 @@ pre-commit:
     typecheck:
       run: pnpm typecheck
     unit-tests:
-      run: pnpm test
+      # Temporary Git repositories must not inherit the committing repository's context.
+      run: unset $(git rev-parse --local-env-vars) && pnpm test

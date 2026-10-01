@@ -8,6 +8,7 @@ import {
   type PreparedRepository,
   type SourceRepository,
 } from "./git-repository.ts";
+import { softwareTarget } from "./software-target.ts";
 
 export interface SoftwareRepositoryBaseline {
   readonly head: string;
@@ -42,19 +43,16 @@ export class ProductSoftwareWorkspace implements SoftwareWorkspace {
   }
 
   async prepare(input: SoftwareAgentInput): Promise<PreparedSoftwareWorkspace> {
+    const target = softwareTarget(input.request);
+
     await mkdir(this.path, { recursive: true });
 
     const entries = await Promise.all(
       SOFTWARE_REPOSITORIES.map(async (name) => {
-        const pullRequest = startingPullRequest(name, input.request.task.pullRequests);
-
-        const repository = pullRequest
-          ? await this.repositories[name].prepare(
-              input.request.task.id,
-              pullRequest.branch,
-              pullRequest.url,
-            )
-          : await this.repositories[name].prepareBase(input.request.task.id);
+        const repository = await this.repositories[name].prepare(
+          target.branch.slice("factory/".length),
+          null,
+        );
 
         const head = await this.readGit(repository.path, ["rev-parse", "HEAD"]);
 
@@ -106,16 +104,6 @@ export class ProductSoftwareWorkspace implements SoftwareWorkspace {
 
     return output;
   }
-}
-
-function startingPullRequest(
-  repository: SoftwareRepositoryName,
-  pullRequests: SoftwareAgentInput["request"]["task"]["pullRequests"],
-): (typeof pullRequests)[number] | null {
-  const matching = pullRequests.filter((pullRequest) => pullRequest.repository === repository);
-  const published = matching.findLast((pullRequest) => pullRequest.published);
-
-  return published ?? matching.at(-1) ?? null;
 }
 
 export function createProductSoftwareWorkspace(

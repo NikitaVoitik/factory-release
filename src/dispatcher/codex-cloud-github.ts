@@ -1,13 +1,19 @@
 import * as v from "valibot";
-import { SOFTWARE_REPOSITORIES, pullRequestUrlMatchesRepository } from "../tasks/repositories.ts";
+import {
+  SOFTWARE_REPOSITORIES,
+  pullRequestUrlMatchesRepository,
+  normalizePullRequestUrl,
+} from "../tasks/repositories.ts";
 import type { SoftwareAttemptResult } from "../persistence/workflow-store.ts";
 import { readCommand } from "./codex-cloud-cli.ts";
+import type { LaunchRequest } from "./local-dispatcher.ts";
 
 const PR = v.object({
   html_url: v.string(),
   state: v.string(),
   head: v.object({
     ref: v.string(),
+    sha: v.optional(v.pipe(v.string(), v.regex(/^[0-9a-f]{40}$/u))),
     repo: v.nullable(v.object({ full_name: v.string() })),
   }),
   base: v.object({
@@ -19,10 +25,21 @@ export async function verifiedCloudPublications(
   ghExecutable: string,
   branch: string,
 ): Promise<Extract<SoftwareAttemptResult, { outcome: "prepped" }>["publications"]> {
+  const current = await readCloudBranchPublications(ghExecutable, branch);
+
+  return current.map(({ repository, branch: headBranch, url }) => ({
+    repository,
+    branch: headBranch,
+    url,
+  }));
+}
+
+async function readCloudBranchPublications(ghExecutable: string, branch: string) {
   const publications: {
     repository: (typeof SOFTWARE_REPOSITORIES)[number];
     branch: string;
     url: string;
+    headSha?: string;
   }[] = [];
 
   for (const repository of SOFTWARE_REPOSITORIES) {
@@ -43,9 +60,95 @@ export async function verifiedCloudPublications(
         throw new Error("Cloud publication identity is ambiguous");
       }
 
-      publications.push({ repository, branch, url: pr.html_url });
+      publications.push({
+        repository,
+        branch,
+        url: normalizePullRequestUrl(repository, pr.html_url),
+        headSha: pr.head.sha,
+      });
     }
   }
 
   return publications;
+}
+
+export async function verifiedCloudBranchHeads(
+  ghExecutable: string,
+  branch: string,
+): Promise<NonNullable<LaunchRequest["softwareBranchHeads"]>> {
+  const current = await readCloudBranchPublications(ghExecutable, branch);
+
+  return current.map((publication) => {
+    if (!publication.headSha) {
+      throw new Error("Cloud stable branch PR has no independently observed head");
+    }
+
+    return { ...publication, headSha: publication.headSha };
+  });
+}
+
+export async function verifiedCloudBranchPublications(
+  ghExecutable: string,
+  branch: string,
+  previous: NonNullable<LaunchRequest["softwareBranchHeads"]>,
+): Promise<Extract<SoftwareAttemptResult, { outcome: "prepped" }>["publications"]> {
+  return verifiedCloudProgress(
+    ghExecutable,
+    await verifiedCloudBranchHeads(ghExecutable, branch),
+    previous,
+  );
+}
+
+/** Existing PRs only prove progress with changed descendant heads; new PRs prove publication. */
+async function verifiedCloudProgress(
+  ghExecutable: string,
+  current: NonNullable<LaunchRequest["softwareBranchHeads"]>,
+  previous: NonNullable<LaunchRequest["softwareBranchHeads"]>,
+): Promise<Extract<SoftwareAttemptResult, { outcome: "prepped" }>["publications"]> {
+  if (
+    previous.some(
+      (head) =>
+        !current.some(
+          (observed) =>
+            head.repository === observed.repository &&
+            head.branch === observed.branch &&
+            head.url === observed.url,
+        ),
+    )
+  ) {
+    throw new Error("Cloud original publication identity disappeared or changed");
+  }
+
+  let progressed = false;
+
+  for (const head of current) {
+    const original = previous.find((pr) => pr.repository === head.repository);
+
+    if (!original) {
+      progressed = true;
+      continue;
+    }
+
+    if (head.headSha === original.headSha) {
+      continue;
+    }
+
+    // eslint-disable-next-line no-await-in-loop -- prove preservation of each pinned source head
+    const output = await readCommand(ghExecutable, [
+      "api",
+      `repos/example-org/${head.repository}/compare/${original.headSha}...${head.headSha}`,
+    ]);
+
+    const comparison = v.parse(v.object({ status: v.string() }), JSON.parse(output));
+
+    if (comparison.status !== "ahead") {
+      throw new Error("Cloud repair overwrote or diverged from the source head");
+    }
+
+    progressed = true;
+  }
+
+  return progressed
+    ? current.map(({ repository, branch, url }) => ({ repository, branch, url }))
+    : [];
 }

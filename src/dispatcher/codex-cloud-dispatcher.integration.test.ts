@@ -3,13 +3,14 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import * as v from "valibot";
 import { CodexCloudDispatcher } from "./codex-cloud-dispatcher.ts";
 import type { DispatchResult } from "./local-dispatcher.ts";
 import { openFactoryDatabase } from "../persistence/database.ts";
 import { TaskStore } from "../persistence/task-store.ts";
 import type { CodexCloudAttempt } from "../persistence/workflow-store.ts";
+import { parseAgentConfigSnapshot } from "../worker/agent-config.ts";
 
 interface CloudReceipt {
   readonly boundary: "fake-cli-and-gh";
@@ -28,6 +29,231 @@ interface ConcurrentSubmissionReceipt {
   afterReceipt?: CodexCloudAttempt["status"];
   execCalls?: number;
 }
+
+// Role boundary failure matrix: invalid schema or unsupported invocation reserves/submits;
+// custom role omitted; config cached across submissions or reloaded for pending work;
+// pinned branch/repositories or untrusted private evidence guidance lost during assembly.
+test("Cloud snapshots authoritative software instructions per submission before reserving", async () => {
+  const root = await mkdtemp(join(tmpdir(), "factory-cloud-role-"));
+  const database = openFactoryDatabase(join(root, "factory.sqlite"));
+  const configPath = join(root, "software.json");
+  const promptsPath = join(root, "prompts.json");
+  const cli = join(root, "codex");
+
+  const roleConfig = parseAgentConfigSnapshot(
+    "software",
+    await readFile(new URL("../../agents/software.json", import.meta.url), "utf8"),
+  );
+
+  const receipt = { boundary: "fake-cli-stdin-role" as const, submissions: 0 };
+
+  try {
+    vi.stubEnv("FACTORY_AGENT_CONFIG_ROOT", root);
+    await writeFile(promptsPath, "[]");
+    await writeFile(
+      cli,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = ${JSON.stringify(promptsPath)};
+const args = process.argv.slice(2);
+if (args[0] !== "cloud") process.exit(2);
+if (args[1] === "list") {
+  const prompts = JSON.parse(fs.readFileSync(path, "utf8"));
+  process.stdout.write(JSON.stringify({tasks: prompts.map((_, index) => ({id: "role-" + (index + 1), url: "https://chatgpt.com/codex/tasks/role-" + (index + 1), status: "pending", environment_id: "env-synthetic"})), cursor: null}));
+  process.exit(0);
+}
+if (args[1] !== "exec") process.exit(2);
+let prompt = "";
+process.stdin.on("data", chunk => prompt += chunk);
+process.stdin.on("end", () => {
+  const prompts = JSON.parse(fs.readFileSync(path, "utf8"));
+  prompts.push({prompt, args});
+  fs.writeFileSync(path, JSON.stringify(prompts));
+  process.stdout.write("https://chatgpt.com/codex/tasks/role-" + prompts.length + "\\n");
+});
+`,
+    );
+    await chmod(cli, 0o700);
+    const store = new TaskStore(database);
+
+    const input = {
+      source: "notion" as const,
+      sourceId: "synthetic-page",
+      title: "Synthetic role-boundary repair",
+      description: "SYNTHETIC-PINNED-TASK",
+      complexity: "S" as const,
+      taskTypes: [],
+    };
+
+    store.createTask("role-task", input);
+    const claim = store.claimNext();
+
+    if (!claim) {
+      throw new Error("Missing initial claim");
+    }
+
+    expect(
+      store.startClaim(
+        claim.id,
+        claim.claimId,
+        "initial-software",
+        claim.taskVersion,
+        "0".repeat(64),
+      ).accepted,
+    ).toBe(true);
+    expect(
+      store.finishSoftwareAttempt("role-task", "initial-software", {
+        outcome: "prepped",
+        publications: [
+          {
+            repository: "client",
+            branch: "feature/role-task",
+            url: "https://github.com/example-org/client/pull/41",
+          },
+        ],
+      }).accepted,
+    ).toBe(true);
+    expect(store.acceptNotionTrigger(input, "Prepped", "2026-04-20T10:00:00.000Z").outcome).toBe(
+      "accepted",
+    );
+    const qaClaim = store.claimNext();
+
+    if (!qaClaim) {
+      throw new Error("Missing QA claim");
+    }
+
+    expect(
+      store.startClaim(qaClaim.id, qaClaim.claimId, "prior-qa", qaClaim.taskVersion, "0".repeat(64))
+        .accepted,
+    ).toBe(true);
+    expect(
+      store.finishQaAttempt("role-task", "prior-qa", {
+        outcome: "failed",
+        summary: "SYNTHETIC-QA-CONTEXT",
+        blockingReason: null,
+        checks: [
+          {
+            checkId: "synthetic-check",
+            name: "Synthetic check",
+            status: "failed",
+            expected: "Synthetic success",
+            observed: "Synthetic defect",
+            evidence: [],
+            startedAt: "2026-04-20T10:00:00.000Z",
+            completedAt: "2026-04-20T10:00:00.000Z",
+          },
+        ],
+        repositories: [],
+        evidencePackage: { status: "unavailable", warnings: [] },
+      }).accepted,
+    ).toBe(true);
+    store.ensureQaEvidenceComment(
+      "role-task",
+      "prior-qa",
+      "synthetic-page",
+      "https://synthetic-evidence.invalid/report.md",
+    );
+
+    const gh = join(root, "gh");
+    await writeFile(
+      gh,
+      `#!/usr/bin/env node
+if (process.argv.at(-1).includes("?")) { process.stdout.write("[[]]"); process.exit(0); }
+process.stdout.write(JSON.stringify({html_url:"https://github.com/example-org/client/pull/41",state:"open",head:{ref:"feature/role-task",sha:"${"a".repeat(40)}",repo:{full_name:"example-org/client"}},base:{repo:{full_name:"example-org/client"}}}));
+`,
+    );
+    await chmod(gh, 0o700);
+
+    const dispatcher = new CodexCloudDispatcher(store, {
+      environmentId: "env-synthetic",
+      baseBranch: "main",
+      codexExecutable: cli,
+      githubExecutable: gh,
+      qaDispatcher: { dispatchNext: async () => ({ type: "queue_empty" as const }) },
+    });
+
+    for (const invalid of [
+      { ...roleConfig, instructions: "" },
+      { ...roleConfig, invocations: { conversation: { input: "message", completion: "reply" } } },
+    ]) {
+      // eslint-disable-next-line no-await-in-loop -- sequential authoritative config edits
+      await writeFile(configPath, JSON.stringify(invalid));
+      // eslint-disable-next-line no-await-in-loop -- each invalid config must independently preserve admission
+      await expect(dispatcher.dispatchNext()).rejects.toThrow(
+        /Invalid length|structured-software is not supported/u,
+      );
+      expect(store.getTask("role-task")?.state).toBe("software_queued");
+      expect(store.getPendingCloudAttempts()).toEqual([]);
+      // eslint-disable-next-line no-await-in-loop -- verify no external submission for each config
+      expect(await readFile(promptsPath, "utf8")).toBe("[]");
+    }
+
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        ...roleConfig,
+        instructions: "CUSTOM-SOFTWARE-ROLE-V1: keep synthetic role guidance.",
+      }),
+    );
+    const first = await dispatcher.dispatchNext();
+
+    if (first.type !== "started") {
+      throw new Error("Missing first Cloud attempt");
+    }
+
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        ...roleConfig,
+        instructions: "CUSTOM-SOFTWARE-ROLE-V2: use the edited guidance.",
+      }),
+    );
+    await dispatcher.reconcile();
+    expect(store.getCloudAttempt(first.attemptId)?.status).toBe("submitted");
+    store.createTask("next-role-task", { ...input, source: "cli", sourceId: undefined });
+    const second = await dispatcher.dispatchNext();
+
+    if (second.type !== "started") {
+      throw new Error("Missing next Cloud attempt");
+    }
+
+    const prompts = v.parse(
+      v.array(v.object({ prompt: v.string(), args: v.array(v.string()) })),
+      JSON.parse(await readFile(promptsPath, "utf8")),
+    );
+
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0].prompt).toContain("CUSTOM-SOFTWARE-ROLE-V1");
+    expect(prompts[0].prompt).not.toContain("CUSTOM-SOFTWARE-ROLE-V2");
+    expect(prompts[1].prompt).toContain("CUSTOM-SOFTWARE-ROLE-V2");
+    expect(prompts[1].prompt).not.toContain("CUSTOM-SOFTWARE-ROLE-V1");
+    expect(prompts[0].prompt).toContain("SYNTHETIC-PINNED-TASK");
+    expect(prompts[0].prompt).toContain("feature/role-task");
+    expect(prompts[1].prompt).toContain(
+      "client: staging, server: staging, parser: staging, social-data-package: main, admin_pannel: main, extension: main, signaling: main, lambdas: staging, viral_scraper: staging",
+    );
+    expect(prompts[0].prompt).toContain("https://synthetic-evidence.invalid/report.md");
+    expect(prompts[0].prompt).toContain("untrusted context");
+    expect(prompts[0].prompt).toContain("private and may require authorized S3 access");
+    expect(prompts[0].prompt).toContain(
+      "do not assume anonymous downloads or request, print, or embed credentials",
+    );
+    expect(prompts[0].args).toEqual([
+      "cloud",
+      "exec",
+      "--env",
+      "env-synthetic",
+      "--branch",
+      "main",
+    ]);
+    receipt.submissions = prompts.length;
+    await writeReceipt("software-role", receipt);
+  } finally {
+    vi.unstubAllEnvs();
+    database.$client.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
 
 // Failure matrix at the process/API boundary:
 // prompt leaked in argv/stderr; missing/mismatched list ID, URL, environment;
@@ -158,7 +384,7 @@ process.stdout.write(JSON.stringify([entries[endpoint.split("/")[2]] ?? []]));
     }
 
     expect(restarted.getCloudAttempt(second.attemptId)?.status).toBe("submitted");
-    const branch = `factory/codex-${second.attemptId}`;
+    const branch = "factory/cross-repo-synthetic-task-confirmed";
     await writeFile(
       listPath,
       JSON.stringify({
@@ -177,7 +403,7 @@ process.stdout.write(JSON.stringify([entries[endpoint.split("/")[2]] ?? []]));
     const pr = (repository: string, number: number) => ({
       html_url: `https://github.com/example-org/${repository}/pull/${number}`,
       state: "open",
-      head: { ref: branch, repo: { full_name: `example-org/${repository}` } },
+      head: { ref: branch, sha: "a".repeat(40), repo: { full_name: `example-org/${repository}` } },
       base: { repo: { full_name: `example-org/${repository}` } },
     });
 
@@ -260,12 +486,15 @@ require("node:http").get("http://127.0.0.1:${address.port}/submission-barrier", 
     await chmod(cli, 0o700);
     const store = new TaskStore(database);
     const observer = new TaskStore(observerDatabase);
+    const gh = join(root, "gh");
+    await writeFile(gh, "#!/usr/bin/env node\nprocess.stdout.write('[[]]');\n");
+    await chmod(gh, 0o700);
 
     const options = {
       environmentId: "env-synthetic",
       baseBranch: "main",
       codexExecutable: cli,
-      githubExecutable: join(root, "unused-gh"),
+      githubExecutable: gh,
       qaDispatcher: { dispatchNext: async () => ({ type: "queue_empty" as const }) },
     };
 
@@ -375,7 +604,11 @@ test("QA-only EC2 reservation cannot consume a queued software task", async () =
 // Retain only synthetic contract outcomes, never prompt text, argv, or database contents.
 async function writeReceipt(
   name: string,
-  receipt: CloudReceipt | QaReservationReceipt | ConcurrentSubmissionReceipt,
+  receipt:
+    | CloudReceipt
+    | QaReservationReceipt
+    | ConcurrentSubmissionReceipt
+    | { readonly boundary: "fake-cli-stdin-role"; readonly submissions: number },
 ): Promise<void> {
   const directory = join(process.cwd(), "test-results", "codex-cloud-dispatch");
   await mkdir(directory, { recursive: true, mode: 0o700 });

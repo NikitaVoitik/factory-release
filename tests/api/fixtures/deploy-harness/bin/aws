@@ -1,0 +1,8 @@
+#!/bin/sh
+# No AWS calls in the isolated local-registry proof.
+test "$*" = --version || exit 1
+if test -f /tmp/aws-v1; then
+  printf 'aws-cli/1.0.0 fixture\n'
+  exit 0
+fi
+printf 'aws-cli/2.0.0 fixture\n'

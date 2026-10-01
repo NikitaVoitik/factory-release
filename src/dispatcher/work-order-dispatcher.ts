@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createAttemptCredential, digestAttemptCredential } from "../attempt-credential.ts";
 import type { TaskStore } from "../persistence/task-store.ts";
+import type { WorkType } from "../task.ts";
 import {
   type DispatchResult,
   type Dispatcher,
@@ -16,11 +17,18 @@ export class WorkOrderDispatcher implements Dispatcher {
   private readonly store: TaskStore;
   private readonly softwareLauncher: WorkerLauncher;
   private readonly qaLauncher: WorkerLauncher;
+  private readonly workType?: WorkType;
 
-  constructor(store: TaskStore, softwareLauncher: WorkerLauncher, qaLauncher: WorkerLauncher) {
+  constructor(
+    store: TaskStore,
+    softwareLauncher: WorkerLauncher,
+    qaLauncher: WorkerLauncher,
+    workType?: WorkType,
+  ) {
     this.store = store;
     this.softwareLauncher = softwareLauncher;
     this.qaLauncher = qaLauncher;
+    this.workType = workType;
   }
 
   async dispatchNext(): Promise<DispatchResult> {
@@ -30,6 +38,7 @@ export class WorkOrderDispatcher implements Dispatcher {
     const request = this.store.reserveNextWorkOrder(
       attemptId,
       digestAttemptCredential(bearerToken),
+      this.workType,
     );
 
     if (!request) {

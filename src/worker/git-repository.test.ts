@@ -135,7 +135,7 @@ describe("DedicatedGitRepository", () => {
     }
   });
 
-  it("requires the connected pull request branch to exist on origin", async () => {
+  it("rejects a missing connected branch without a PR ref to fetch", async () => {
     const directory = factoryRepository();
     const commandRunner = new RecordingCommandRunner([5]);
     const repository = new DedicatedGitRepository(directory, "origin/main", commandRunner);
@@ -145,6 +145,12 @@ describe("DedicatedGitRepository", () => {
         "Connected pull request branch was not found on origin: fix/missing",
       );
       expect(commandRunner.calls).toHaveLength(6);
+      expect(
+        commandRunner.calls.some(
+          ([, args]) =>
+            args.includes("checkout") || args.some((arg) => arg.startsWith("refs/pull/")),
+        ),
+      ).toBe(false);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

@@ -4,6 +4,8 @@
 !pnpm-workspace.yaml
 !src/
 !src/**
+!agents/
+!agents/*.json
 **/*.test.ts
 **/.env
 **/.env.*

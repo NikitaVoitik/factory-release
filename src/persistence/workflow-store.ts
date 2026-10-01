@@ -2,6 +2,8 @@ import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { createHash, randomUUID } from "node:crypto";
 import { verifyAttemptCredential } from "../attempt-credential.ts";
 import type { LaunchRequest } from "../dispatcher/local-dispatcher.ts";
+import { softwareTarget, type SoftwareTarget } from "../worker/software-target.ts";
+import { pullRequestUrlMatchesRepository } from "../tasks/repositories.ts";
 import { WORKER_LAUNCH_REQUEST_SCHEMA } from "../dispatcher/local-software-process-launcher.ts";
 import * as v from "valibot";
 import {
@@ -69,6 +71,7 @@ export interface QueueClaim extends QueueEntryRecord {
 export interface WorkOrderStatus {
   readonly attemptId: string;
   readonly status: "reserved" | "quarantined" | "completed";
+  readonly quarantineReason?: string;
 }
 
 export type ReusableWorker = typeof reusableWorkers.$inferSelect;
@@ -182,6 +185,12 @@ type PersistedEvent = StoreEvent | StartEvent | QueueEvent;
 type CreateId = () => string;
 
 type ReadClock = () => string;
+
+// Publication visibility tolerance, not a coding-task timeout or resubmission policy.
+// One bounded scan every 30s for at most 10m after the first verified ready/absence.
+const CLOUD_PUBLICATION_WINDOW_MS = 10 * 60 * 1000;
+
+const CLOUD_PUBLICATION_CADENCE_MS = 30 * 1000;
 
 export class TaskStore {
   private readonly database: FactoryDatabase;
@@ -847,8 +856,8 @@ export class TaskStore {
     return this.applyEvent(taskId, task.version, event);
   }
 
-  claimNext(): QueueClaim | null {
-    return this.database.transaction(() => this.claimNextInTransaction(), {
+  claimNext(workType?: WorkType): QueueClaim | null {
+    return this.database.transaction(() => this.claimNextInTransaction(workType), {
       behavior: "immediate",
     });
   }
@@ -899,9 +908,13 @@ export class TaskStore {
     };
   }
 
-  reserveNextWorkOrder(attemptId: string, credentialDigest: string): LaunchRequest | null {
+  reserveNextWorkOrder(
+    attemptId: string,
+    credentialDigest: string,
+    workType?: WorkType,
+  ): LaunchRequest | null {
     return this.database.transaction(
-      () => this.reserveNextWorkOrderInTransaction(attemptId, credentialDigest),
+      () => this.reserveNextWorkOrderInTransaction(attemptId, credentialDigest, workType),
       { behavior: "immediate" },
     );
   }
@@ -910,6 +923,7 @@ export class TaskStore {
     attemptId: string,
     credentialDigest: string,
     workType?: WorkType,
+    targetMetadata?: Pick<LaunchRequest, "softwareBranch" | "softwareBranchHeads">,
   ): LaunchRequest | null {
     const claim = this.claimNextInTransaction(workType);
 
@@ -930,6 +944,7 @@ export class TaskStore {
       qaReport:
         claim.workType === "software" ? (this.getLatestQaReport(task.id)?.report ?? null) : null,
       qaEvidence: this.getLatestQaEvidenceLink(task.id),
+      ...targetMetadata,
     };
 
     const started = this.startClaimInTransaction(
@@ -962,6 +977,13 @@ export class TaskStore {
     attemptId: string,
     credentialDigest: string,
     environmentId: string,
+    prepared?: {
+      readonly queueEntryId: string;
+      readonly taskVersion: number;
+      readonly target: SoftwareTarget;
+      readonly softwareBranchHeads?: LaunchRequest["softwareBranchHeads"];
+      readonly backend?: CodexCloudAttempt["backend"];
+    },
   ): LaunchRequest | null {
     if (!environmentId.trim()) {
       throw new Error("Codex Cloud environment ID is required");
@@ -969,14 +991,68 @@ export class TaskStore {
 
     return this.database.transaction(
       () => {
+        const next = this.getQueuedEntries()[0];
+
+        if (
+          prepared &&
+          (next?.id !== prepared.queueEntryId ||
+            this.getTask(next.taskId)?.version !== prepared.taskVersion)
+        ) {
+          return null;
+        }
+
+        if (!next || next.workType !== "software") {
+          return null;
+        }
+
+        const task = this.getTask(next.taskId);
+
+        if (!task) {
+          throw new Error("Cloud queue task disappeared");
+        }
+
+        const target = softwareTarget({
+          task,
+        });
+
         const snapshot = this.reserveNextWorkOrderInTransaction(
           attemptId,
           credentialDigest,
           "software",
+          { softwareBranch: target.branch, softwareBranchHeads: prepared?.softwareBranchHeads },
         );
 
         if (!snapshot) {
           return null;
+        }
+
+        const reservedTarget = softwareTarget(snapshot);
+
+        if (JSON.stringify(target) !== JSON.stringify(reservedTarget)) {
+          throw new Error("Cloud queue target changed during reservation");
+        }
+
+        if (
+          prepared &&
+          (snapshot.task.version !== prepared.taskVersion ||
+            JSON.stringify(target) !== JSON.stringify(prepared.target))
+        ) {
+          throw new Error("Cloud target changed during preflight");
+        }
+
+        const heads = prepared?.softwareBranchHeads;
+
+        if (
+          !heads ||
+          heads.some(
+            (head, index) =>
+              head.branch !== target.branch ||
+              !pullRequestUrlMatchesRepository(head.repository, head.url) ||
+              !/^[0-9a-f]{40}$/u.test(head.headSha) ||
+              heads.findIndex((other) => other.repository === head.repository) !== index,
+          )
+        ) {
+          throw new Error("Cloud stable branch requires independently observed prior PR heads");
         }
 
         const snapshotJson = this.database
@@ -995,6 +1071,9 @@ export class TaskStore {
             attemptId,
             taskId: snapshot.task.id,
             environmentId,
+            backend: prepared?.backend ?? "legacy",
+            // This UNIQUE column remains an attempt discriminator. Actual targets
+            // live in immutable snapshot metadata, including stable new-task branches.
             branch: `factory/codex-${attemptId}`,
             snapshotDigest: createHash("sha256").update(snapshotJson).digest("hex"),
             status: "submitting",
@@ -1029,8 +1108,14 @@ export class TaskStore {
         status: codexCloudAttempts.status,
         cloudTaskId: codexCloudAttempts.cloudTaskId,
         cloudTaskUrl: codexCloudAttempts.cloudTaskUrl,
+        backend: codexCloudAttempts.backend,
+        cloudTurnId: codexCloudAttempts.cloudTurnId,
+        environmentCorroborated: codexCloudAttempts.environmentCorroborated,
         createdAt: codexCloudAttempts.createdAt,
         submittedAt: codexCloudAttempts.submittedAt,
+        publicationDeadlineAt: codexCloudAttempts.publicationDeadlineAt,
+        publicationNextReadAt: codexCloudAttempts.publicationNextReadAt,
+        quarantineReason: codexCloudAttempts.quarantineReason,
       })
       .from(codexCloudAttempts)
       .innerJoin(attempts, eq(attempts.id, codexCloudAttempts.attemptId))
@@ -1048,6 +1133,7 @@ export class TaskStore {
     const row = this.database
       .select({
         snapshot: workOrders.snapshotJson,
+        branch: codexCloudAttempts.branch,
         digest: codexCloudAttempts.snapshotDigest,
         orderStatus: workOrders.status,
       })
@@ -1064,10 +1150,29 @@ export class TaskStore {
       return null;
     }
 
-    return v.parse(WORKER_LAUNCH_REQUEST_SCHEMA, JSON.parse(row.snapshot));
+    const snapshot = v.parse(WORKER_LAUNCH_REQUEST_SCHEMA, JSON.parse(row.snapshot));
+
+    if (
+      snapshot.qaRepairHeads !== undefined ||
+      (snapshot.softwareBranch
+        ? !snapshot.softwareBranchHeads
+        : row.branch !== `factory/codex-${attemptId}` || snapshot.softwareBranchHeads !== undefined)
+    ) {
+      // Never retarget a reserved original-PR repair attempt. It requires explicit
+      // recovery, as do unshipped stable snapshots without observed heads.
+      // Shipped UUID snapshots retain their originally reserved branch.
+      return null;
+    }
+
+    return snapshot;
   }
 
-  recordCloudSubmission(attemptId: string, cloudTaskId: string, cloudTaskUrl: string): boolean {
+  recordCloudSubmission(
+    attemptId: string,
+    cloudTaskId: string,
+    cloudTaskUrl: string,
+    modern?: { readonly turnId: string },
+  ): boolean {
     return (
       this.database
         .update(codexCloudAttempts)
@@ -1075,12 +1180,14 @@ export class TaskStore {
           status: "submitted",
           cloudTaskId,
           cloudTaskUrl,
+          cloudTurnId: modern?.turnId ?? null,
           submittedAt: this.readClock(),
         })
         .where(
           and(
             eq(codexCloudAttempts.attemptId, attemptId),
             eq(codexCloudAttempts.status, "submitting"),
+            eq(codexCloudAttempts.backend, modern ? "codex-new-cloud" : "legacy"),
             sql`EXISTS (SELECT 1 FROM work_orders WHERE work_orders.attempt_id = ${attemptId} AND work_orders.status = 'reserved')`,
           ),
         )
@@ -1088,12 +1195,95 @@ export class TaskStore {
     );
   }
 
-  quarantineCloudAttempt(attemptId: string): boolean {
+  recordCloudEnvironmentCorroboration(attemptId: string): boolean {
+    return (
+      this.database
+        .update(codexCloudAttempts)
+        .set({ environmentCorroborated: true })
+        .where(
+          and(
+            eq(codexCloudAttempts.attemptId, attemptId),
+            eq(codexCloudAttempts.backend, "codex-new-cloud"),
+            eq(codexCloudAttempts.status, "submitted"),
+            sql`EXISTS (SELECT 1 FROM work_orders WHERE work_orders.attempt_id = ${attemptId} AND work_orders.status = 'reserved')`,
+          ),
+        )
+        .run().changes === 1
+    );
+  }
+
+  cloudPublicationObservationDue(attemptId: string): boolean {
+    return this.database.transaction(
+      () => {
+        const cloud = this.getCloudAttempt(attemptId);
+        const now = Date.parse(this.readClock());
+
+        if (cloud?.status !== "submitted" || this.expireCloudPublicationObservation(cloud, now)) {
+          return false;
+        }
+
+        if (!cloud.publicationDeadlineAt) {
+          return true;
+        }
+
+        if (cloud.publicationNextReadAt && now < Date.parse(cloud.publicationNextReadAt)) {
+          return false;
+        }
+
+        // Persist the next read before releasing SQLite ownership, so another
+        // coordinator/restart cannot turn the one-second runner into GH bursts.
+        this.database
+          .update(codexCloudAttempts)
+          .set({
+            publicationNextReadAt: new Date(now + CLOUD_PUBLICATION_CADENCE_MS).toISOString(),
+          })
+          .where(eq(codexCloudAttempts.attemptId, attemptId))
+          .run();
+
+        return true;
+      },
+      { behavior: "immediate" },
+    );
+  }
+
+  recordCloudPublicationAbsence(attemptId: string): void {
+    const now = Date.parse(this.readClock());
+
+    // Only a successful external read of zero publications starts grace.
+    // Repeated absence cannot slide the persisted deadline forward.
+    this.database
+      .update(codexCloudAttempts)
+      .set({
+        publicationDeadlineAt: new Date(now + CLOUD_PUBLICATION_WINDOW_MS).toISOString(),
+        publicationNextReadAt: new Date(now + CLOUD_PUBLICATION_CADENCE_MS).toISOString(),
+      })
+      .where(
+        and(
+          eq(codexCloudAttempts.attemptId, attemptId),
+          eq(codexCloudAttempts.status, "submitted"),
+          isNull(codexCloudAttempts.publicationDeadlineAt),
+          sql`EXISTS (SELECT 1 FROM work_orders WHERE work_orders.attempt_id = ${attemptId} AND work_orders.status = 'reserved')`,
+        ),
+      )
+      .run();
+  }
+
+  private expireCloudPublicationObservation(cloud: CodexCloudAttempt, now: number): boolean {
+    if (!cloud.publicationDeadlineAt || now < Date.parse(cloud.publicationDeadlineAt)) {
+      return false;
+    }
+
+    this.quarantineCloudAttempt(cloud.attemptId, "publication_observation_expired");
+
+    return true;
+  }
+
+  quarantineCloudAttempt(attemptId: string, reason = "external_outcome_ambiguous"): boolean {
     return this.database.transaction(
       () => {
         const updated = this.database
           .update(codexCloudAttempts)
-          .set({ status: "quarantined" })
+          .set({ status: "quarantined", quarantineReason: reason })
           .where(
             and(
               eq(codexCloudAttempts.attemptId, attemptId),
@@ -1119,12 +1309,21 @@ export class TaskStore {
     return this.database.transaction(
       () => {
         const cloud = this.getCloudAttempt(attemptId);
+        const snapshot = this.getCloudSnapshot(attemptId);
+        const task = cloud ? this.getTask(cloud.taskId) : null;
 
         if (
           cloud?.status !== "submitted" ||
-          !this.getCloudSnapshot(attemptId) ||
+          (cloud.backend === "codex-new-cloud" &&
+            (!cloud.environmentCorroborated || !cloud.cloudTurnId)) ||
+          !snapshot ||
+          task?.version !== snapshot.task.version + 1 ||
+          task?.activeAttempt?.id !== attemptId ||
+          this.expireCloudPublicationObservation(cloud, Date.parse(this.readClock())) ||
           publications.length === 0 ||
-          publications.some((publication) => publication.branch !== cloud.branch)
+          publications.some(
+            (publication) => publication.branch !== (snapshot.softwareBranch ?? cloud.branch),
+          )
         ) {
           return { accepted: false, reason: "attempt_quarantined" };
         }
@@ -1520,18 +1719,29 @@ export class TaskStore {
 
   getWorkOrderStatus(attemptId: string): WorkOrderStatus | null {
     const order = this.database
-      .select({ status: workOrders.status, attemptStatus: attempts.status })
+      .select({
+        status: workOrders.status,
+        attemptStatus: attempts.status,
+        quarantineReason: codexCloudAttempts.quarantineReason,
+      })
       .from(workOrders)
       .innerJoin(attempts, eq(attempts.id, workOrders.attemptId))
+      .leftJoin(codexCloudAttempts, eq(codexCloudAttempts.attemptId, workOrders.attemptId))
       .where(eq(workOrders.attemptId, attemptId))
       .get();
 
-    return order
-      ? {
-          attemptId,
-          status: order.attemptStatus === "running" ? order.status : "completed",
-        }
-      : null;
+    if (!order) {
+      return null;
+    }
+
+    const result: WorkOrderStatus = {
+      attemptId,
+      status: order.attemptStatus === "running" ? order.status : "completed",
+    };
+
+    return result.status === "quarantined" && order.quarantineReason
+      ? { ...result, quarantineReason: order.quarantineReason }
+      : result;
   }
 
   quarantineWorkOrder(attemptId: string, includeTerminal = false): boolean {

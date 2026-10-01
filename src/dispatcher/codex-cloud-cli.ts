@@ -27,6 +27,7 @@ export async function readCommand(
   const child = spawn(executable, [...args], {
     stdio: ["pipe", "pipe", "ignore"],
     timeout: 120_000,
+    killSignal: "SIGKILL",
   });
 
   const output: Buffer[] = [];
@@ -35,7 +36,7 @@ export async function readCommand(
     size += part.length;
 
     if (size > 2_000_000) {
-      child.kill();
+      child.kill("SIGKILL");
     } else {
       output.push(part);
     }

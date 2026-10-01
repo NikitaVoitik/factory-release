@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { createAttemptCredential, digestAttemptCredential } from "../attempt-credential.ts";
 import { type QueueClaim, type TaskStore } from "../persistence/task-store.ts";
-import type { Task } from "../task.ts";
+import type { Task, WorkType } from "../task.ts";
 import type { QaReport } from "../worker/qa-report.ts";
 import type { QaEvidenceLink } from "../notion/qa-evidence-delivery.ts";
+import type { SoftwareRepositoryName } from "../tasks/repositories.ts";
 
 export interface LaunchRequest {
   readonly claim: QueueClaim;
@@ -11,6 +12,15 @@ export interface LaunchRequest {
   readonly task: Task;
   readonly qaReport?: QaReport | null;
   readonly qaEvidence?: QaEvidenceLink | null;
+  readonly softwareBranch?: string;
+  readonly softwareBranchHeads?: readonly {
+    readonly repository: SoftwareRepositoryName;
+    readonly branch: string;
+    readonly url: string;
+    readonly headSha: string;
+  }[];
+  /** Legacy reserved repair snapshots are quarantined, never retargeted. */
+  readonly qaRepairHeads?: LaunchRequest["softwareBranchHeads"];
 }
 
 export interface WorkerHandle {
@@ -67,6 +77,7 @@ export class LocalDispatcher {
   private readonly qaLauncher: WorkerLauncher;
   private readonly createId: CreateId;
   private readonly createCredential: CreateCredential;
+  private readonly workType?: WorkType;
 
   constructor(
     store: TaskStore,
@@ -74,16 +85,18 @@ export class LocalDispatcher {
     qaLauncher: WorkerLauncher,
     createId: CreateId = randomUUID,
     createCredential: CreateCredential = createAttemptCredential,
+    workType?: WorkType,
   ) {
     this.store = store;
     this.softwareLauncher = softwareLauncher;
     this.qaLauncher = qaLauncher;
     this.createId = createId;
     this.createCredential = createCredential;
+    this.workType = workType;
   }
 
   async dispatchNext(): Promise<DispatchResult> {
-    const claim = this.store.claimNext();
+    const claim = this.store.claimNext(this.workType);
 
     if (!claim) {
       return { type: "queue_empty" };

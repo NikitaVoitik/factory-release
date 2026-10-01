@@ -18,6 +18,7 @@ import {
 } from "../codex-mcp.ts";
 import { CodexRuntime } from "../codex-runtime.ts";
 import { qaEvidencePrompt } from "../../notion/qa-evidence-delivery.ts";
+import { softwareTarget, softwareTargetPrompt } from "../software-target.ts";
 
 export class CodexStructuredSoftwareAdapter implements SoftwareAgent {
   private readonly workspace: SoftwareWorkspace;
@@ -99,7 +100,7 @@ export class CodexStructuredSoftwareAdapter implements SoftwareAgent {
           description,
         }));
 
-      return this.publisher.publish(repositories, input.request.task);
+      return this.publisher.publish(repositories, input.request.task, input.request);
     } finally {
       await Promise.allSettled([rm(schemaPath, { force: true }), rm(resultPath, { force: true })]);
     }
@@ -118,6 +119,7 @@ export function createSoftwarePrompt(input: SoftwareAgentInput, instructions: st
     "Implement the task using the provided product repositories.",
     "Change only the repositories necessary to complete the task.",
     "The current task description is authoritative; use linked pull requests as context, never to override an explicit task requirement.",
+    ...softwareTargetPrompt(softwareTarget(input.request)),
     "",
     `Task ID: ${task.externalId ?? task.id}`,
     `Factory task ID: ${task.id}`,

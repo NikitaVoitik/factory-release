@@ -155,8 +155,18 @@ export const codexCloudAttempts = sqliteTable(
     status: text({ enum: ["submitting", "submitted", "quarantined"] }).notNull(),
     cloudTaskId: text("cloud_task_id").unique(),
     cloudTaskUrl: text("cloud_task_url").unique(),
+    backend: text({ enum: ["legacy", "codex-new-cloud"] })
+      .notNull()
+      .default("legacy"),
+    cloudTurnId: text("cloud_turn_id"),
+    environmentCorroborated: integer("environment_corroborated", { mode: "boolean" })
+      .notNull()
+      .default(false),
     createdAt: text("created_at").notNull(),
     submittedAt: text("submitted_at"),
+    publicationDeadlineAt: text("publication_deadline_at"),
+    publicationNextReadAt: text("publication_next_read_at"),
+    quarantineReason: text("quarantine_reason"),
   },
   (table) => [index("codex_cloud_attempts_by_status").on(table.status, table.createdAt)],
 );

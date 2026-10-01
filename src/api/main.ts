@@ -46,8 +46,12 @@ loadDotenv({ quiet: true });
 
 const executionMode = process.env.FACTORY_EXECUTION_MODE ?? "local";
 
-if (executionMode !== "local" && executionMode !== "codex-cloud-ec2") {
-  throw new Error("FACTORY_EXECUTION_MODE must be local or codex-cloud-ec2");
+if (
+  executionMode !== "local" &&
+  executionMode !== "codex-cloud" &&
+  executionMode !== "codex-cloud-ec2"
+) {
+  throw new Error("FACTORY_EXECUTION_MODE must be local, codex-cloud or codex-cloud-ec2");
 }
 
 function requiredRemoteSetting(name: string): string {
@@ -60,11 +64,25 @@ function requiredRemoteSetting(name: string): string {
   return value;
 }
 
+const cloudBackend = process.env.FACTORY_CODEX_CLOUD_BACKEND ?? "legacy";
+
+if (executionMode !== "local" && cloudBackend !== "legacy" && cloudBackend !== "codex-new-cloud") {
+  throw new Error("FACTORY_CODEX_CLOUD_BACKEND must be legacy or codex-new-cloud");
+}
+
+const cloudConfig =
+  executionMode !== "local"
+    ? {
+        backend:
+          cloudBackend === "codex-new-cloud" ? ("codex-new-cloud" as const) : ("legacy" as const),
+        environmentId: requiredRemoteSetting("FACTORY_CODEX_CLOUD_ENVIRONMENT_ID"),
+        baseBranch: requiredRemoteSetting("FACTORY_CODEX_CLOUD_BASE_BRANCH"),
+      }
+    : undefined;
+
 const remoteConfig =
   executionMode === "codex-cloud-ec2"
     ? {
-        environmentId: requiredRemoteSetting("FACTORY_CODEX_CLOUD_ENVIRONMENT_ID"),
-        baseBranch: requiredRemoteSetting("FACTORY_CODEX_CLOUD_BASE_BRANCH"),
         workerId: requiredRemoteSetting("FACTORY_QA_WORKER_ID"),
         instanceId: requiredRemoteSetting("FACTORY_QA_INSTANCE_ID"),
         region: requiredRemoteSetting("FACTORY_QA_WORKER_REGION"),
@@ -114,6 +132,16 @@ if (!Number.isInteger(port) || port < 1 || port > 65_535) {
 const deploymentPort = process.env.FACTORY_DEPLOY_PORT
   ? Number(process.env.FACTORY_DEPLOY_PORT)
   : undefined;
+
+const startDrained = process.env.FACTORY_START_DRAINED ?? "0";
+
+if (startDrained !== "0" && startDrained !== "1") {
+  throw new Error("FACTORY_START_DRAINED must be 0 or 1");
+}
+
+if (startDrained === "1" && deploymentPort === undefined) {
+  throw new Error("FACTORY_START_DRAINED requires FACTORY_DEPLOY_PORT");
+}
 
 if (
   deploymentPort !== undefined &&
@@ -288,7 +316,7 @@ const qaEvidenceDelivery =
     : undefined;
 
 const softwareLauncher =
-  !remoteConfig && (softwareWorkspaceRoot || softwareAgentExecutable)
+  !cloudConfig && (softwareWorkspaceRoot || softwareAgentExecutable)
     ? new LocalSoftwareProcessLauncher(
         process.execPath,
         [fileURLToPath(new URL("../worker/software-worker-main.ts", import.meta.url))],
@@ -329,10 +357,19 @@ const qaLauncher =
 
 const localDispatcher =
   !remoteConfig &&
-  (softwareWorkspaceRoot || softwareAgentExecutable || qaWorkspaceRoot || qaAgentExecutable)
+  ((!cloudConfig && (softwareWorkspaceRoot || softwareAgentExecutable)) ||
+    qaWorkspaceRoot ||
+    qaAgentExecutable)
     ? workOrderUrl
-      ? new WorkOrderDispatcher(store, softwareLauncher, qaLauncher)
-      : new LocalDispatcher(store, softwareLauncher, qaLauncher)
+      ? new WorkOrderDispatcher(store, softwareLauncher, qaLauncher, cloudConfig ? "qa" : undefined)
+      : new LocalDispatcher(
+          store,
+          softwareLauncher,
+          qaLauncher,
+          undefined,
+          undefined,
+          cloudConfig ? "qa" : undefined,
+        )
     : undefined;
 
 const controlPlane = remoteConfig
@@ -370,16 +407,18 @@ const remoteQa =
       )
     : undefined;
 
-const cloudDispatcher =
-  remoteConfig && remoteQa
-    ? new CodexCloudDispatcher(store, {
-        environmentId: remoteConfig.environmentId,
-        baseBranch: remoteConfig.baseBranch,
-        qaDispatcher: remoteQa,
-        codexExecutable: process.env.FACTORY_CODEX_EXECUTABLE,
-        githubExecutable: process.env.FACTORY_GITHUB_EXECUTABLE,
-      })
-    : undefined;
+const cloudDispatcher = cloudConfig
+  ? new CodexCloudDispatcher(store, {
+      ...cloudConfig,
+      // Without local QA configuration, leave QA queued rather than starting
+      // a software fallback or silently treating it as completed.
+      qaDispatcher: remoteQa ??
+        localDispatcher ?? { dispatchNext: async () => ({ type: "paused" as const }) },
+      codexExecutable: process.env.FACTORY_CODEX_EXECUTABLE,
+      newCloudExecutable: process.env.FACTORY_CODEX_NEW_CLOUD_EXECUTABLE,
+      githubExecutable: process.env.FACTORY_GITHUB_EXECUTABLE,
+    })
+  : undefined;
 
 const dispatcher = cloudDispatcher ?? localDispatcher;
 
@@ -402,6 +441,11 @@ const drain = new DeploymentDrain(database, dispatcher, () =>
     ? remoteQa.activeWorkerCount()
     : softwareLauncher.activeWorkerCount() + qaLauncher.activeWorkerCount(),
 );
+
+// Apply before constructing admission routes or starting the automatic runner.
+if (startDrained === "1") {
+  drain.begin();
+}
 
 const runner =
   dispatcher || qaEvidenceDelivery

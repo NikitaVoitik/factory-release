@@ -20,3 +20,11 @@ export function pullRequestUrlMatchesRepository(
 
   return match?.[1] === repository;
 }
+
+export function normalizePullRequestUrl(repository: SoftwareRepositoryName, url: string): string {
+  if (!pullRequestUrlMatchesRepository(repository, url)) {
+    throw new Error(`Pull request URL does not match approved repository: ${repository}`);
+  }
+
+  return url.replace(/\/$/u, "");
+}

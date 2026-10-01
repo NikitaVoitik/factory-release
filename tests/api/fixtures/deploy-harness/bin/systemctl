@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'systemctl %s\n' "$*" >> /tmp/dependency-actions
+if [[ "${*: -1}" == docker.service ]]; then
+  case "$1" in
+    enable) exit 0 ;;
+    start) [[ ! -f /tmp/fail-docker-start ]]; exit ;;
+    *) exit 1 ;;
+  esac
+fi
+case "$1" in
+  is-active)
+    [[ "${*: -1}" != factory-host-prepare.service ]] || exit 0
+    [[ "$(docker inspect --format '{{.State.Running}}' factory-coordinator 2>/dev/null)" == true ]]
+    ;;
+  start)
+    if [[ "$2" == factory-coordinator.service ]]; then
+      nohup /usr/local/lib/factory/deploy-host.sh serve >/tmp/service.log 2>&1 </dev/null &
+    fi
+    ;;
+  stop)
+    docker stop --time 10 factory-coordinator >/dev/null 2>&1 || true
+    docker rm factory-coordinator >/dev/null 2>&1 || true
+    ;;
+  daemon-reload|enable|reset-failed) ;;
+  *) exit 1;;
+esac

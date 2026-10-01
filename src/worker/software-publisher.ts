@@ -1,8 +1,12 @@
 import type { Task } from "../task.ts";
+import * as v from "valibot";
 import { SpawnCommandRunner, type OutputCommandRunner } from "./command-runner.ts";
-import { taskBranch, type PreparedRepository } from "./git-repository.ts";
-import type { SoftwareRepositoryName } from "../tasks/repositories.ts";
+import type { PreparedRepository } from "./git-repository.ts";
+import { normalizePullRequestUrl, type SoftwareRepositoryName } from "../tasks/repositories.ts";
 import type { SoftwareRepositoryBaseline } from "./product-software-workspace.ts";
+import type { LaunchRequest } from "../dispatcher/local-dispatcher.ts";
+import { softwareTarget, type SoftwareTarget } from "./software-target.ts";
+import { verifySoftwarePullRequest } from "./software-pull-request.ts";
 
 export interface SoftwarePublication {
   readonly repository: SoftwareRepositoryName;
@@ -28,6 +32,7 @@ export interface SoftwarePublisher {
   publish(
     repositories: readonly ChangedSoftwareRepository[],
     task: Task,
+    request?: LaunchRequest,
   ): Promise<PublishedSoftware>;
 }
 
@@ -46,11 +51,14 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
   async publish(
     repositories: readonly ChangedSoftwareRepository[],
     task: Task,
+    request?: LaunchRequest,
   ): Promise<PublishedSoftware> {
+    const target = softwareTarget(request ?? { task });
+
     const publications = await repositories.reduce<Promise<SoftwarePublication[]>>(
       async (pendingPublications, repository) => {
         const completed = await pendingPublications;
-        const publication = await this.publishRepository(repository, task);
+        const publication = await this.publishRepository(repository, task, target);
 
         await this.onPublished(publication);
 
@@ -65,20 +73,59 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
   private async publishRepository(
     changed: ChangedSoftwareRepository,
     task: Task,
+    target: SoftwareTarget,
   ): Promise<SoftwarePublication> {
     const repository: PreparedRepository = changed.repository;
+    const branch = target.branch;
+
+    if (repository.branch !== branch) {
+      throw new Error(`Software prepared branch does not match task target: ${branch}`);
+    }
+
+    await this.requireCurrentBranch(repository.path, branch);
+
+    const repositoryName = await this.repositoryName(repository.path);
+
+    if (repositoryName !== `example-org/${changed.name}`) {
+      throw new Error(`Publication repository does not match task target: ${changed.name}`);
+    }
+
+    await this.requirePushDestination(repository.path, repositoryName);
+
+    const existingResponse = await this.commandRunner.read(
+      "gh",
+      [
+        "pr",
+        "list",
+        "--head",
+        branch,
+        "--state",
+        "open",
+        "--repo",
+        repositoryName,
+        "--json",
+        "url",
+      ],
+      "",
+    );
+
+    if (existingResponse === null) {
+      throw new Error(`Unable to observe open task pull requests: ${branch}`);
+    }
+
+    const existing = v.parse(v.array(v.object({ url: v.string() })), JSON.parse(existingResponse));
+
+    if (existing.length > 1) {
+      throw new Error(`Task publication identity is ambiguous: ${branch}`);
+    }
+
+    const existingUrl = existing[0] ? normalizePullRequestUrl(changed.name, existing[0].url) : null;
+
     const status = await this.readGit(repository.path, ["status", "--porcelain"]);
     const head = await this.readGit(repository.path, ["rev-parse", "HEAD"]);
 
     if (!status && head === changed.head) {
       throw new Error("Software agent completed without changing the repository");
-    }
-
-    const repositoryName = await this.repositoryName(repository.path);
-    const branch = taskBranch(task.id);
-
-    if (repository.branch !== branch) {
-      await this.runGit(repository.path, ["checkout", "-B", branch]);
     }
 
     await this.runGit(repository.path, ["add", "--all"]);
@@ -110,23 +157,39 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
         "origin",
         `${branch}:refs/remotes/origin/${branch}`,
       ]);
-      await this.runGit(repository.path, [
-        "merge",
-        "--strategy=ours",
-        "--no-edit",
-        `origin/${branch}`,
-      ]);
+
+      if (
+        !(await this.commandRunner.run(
+          "git",
+          ["-C", repository.path, "merge-base", "--is-ancestor", `origin/${branch}`, "HEAD"],
+          "",
+        ))
+      ) {
+        throw new Error(
+          `Remote branch changed outside this task workspace: ${branch}; refresh the original branch and reapply the fix without discarding human commits.`,
+        );
+      }
     }
 
-    await this.runGit(repository.path, ["push", "--set-upstream", "origin", branch]);
+    await this.requireCurrentBranch(repository.path, branch);
+    await this.requirePushDestination(repository.path, repositoryName);
 
-    const existingUrl = await this.commandRunner.read(
-      "gh",
-      ["pr", "view", branch, "--repo", repositoryName, "--json", "url", "--jq", ".url"],
-      "",
-    );
+    const publishedHead = await this.readGit(repository.path, ["rev-parse", "HEAD"]);
+
+    await this.runGit(repository.path, [
+      "push",
+      "--set-upstream",
+      "origin",
+      `${publishedHead}:refs/heads/${branch}`,
+    ]);
 
     if (existingUrl) {
+      await verifySoftwarePullRequest(
+        this.commandRunner,
+        { repository: changed.name, branch, url: existingUrl },
+        publishedHead,
+      );
+
       if (
         !(await this.commandRunner.run(
           "gh",
@@ -137,7 +200,7 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
             "--title",
             pullRequestTitle(task),
             "--body",
-            pullRequestBody(changed.description),
+            pullRequestBody(task, changed.description),
           ],
           "",
         ))
@@ -148,7 +211,7 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
       return { repository: changed.name, branch, url: existingUrl };
     }
 
-    const pullRequestUrl = await this.commandRunner.read(
+    const pullRequestResponse = await this.commandRunner.read(
       "gh",
       [
         "pr",
@@ -162,14 +225,22 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
         "--title",
         pullRequestTitle(task),
         "--body",
-        pullRequestBody(changed.description),
+        pullRequestBody(task, changed.description),
       ],
       "",
     );
 
-    if (!pullRequestUrl) {
+    if (!pullRequestResponse) {
       throw new Error(`Failed to create a pull request for branch: ${branch}`);
     }
+
+    const pullRequestUrl = normalizePullRequestUrl(changed.name, pullRequestResponse);
+
+    await verifySoftwarePullRequest(
+      this.commandRunner,
+      { repository: changed.name, branch, url: pullRequestUrl },
+      publishedHead,
+    );
 
     return {
       repository: changed.name,
@@ -210,6 +281,31 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
     }
 
     return repositoryName;
+  }
+
+  private async requireCurrentBranch(repositoryPath: string, branch: string): Promise<void> {
+    const currentBranch = await this.readGit(repositoryPath, ["symbolic-ref", "--short", "HEAD"]);
+
+    if (currentBranch !== branch) {
+      throw new Error(
+        `Software checkout no longer matches task target branch: ${branch}; restore the verified checkout without discarding work.`,
+      );
+    }
+  }
+
+  private async requirePushDestination(
+    repositoryPath: string,
+    repositoryName: string,
+  ): Promise<void> {
+    const urls = (
+      await this.readGit(repositoryPath, ["remote", "get-url", "--push", "--all", "origin"])
+    ).split(/\r?\n/u);
+
+    if (urls.length !== 1 || githubRepositoryName(urls[0] ?? "") !== repositoryName) {
+      throw new Error(
+        `Publication push destination does not match task repository: ${repositoryName}; restore a single approved origin push destination.`,
+      );
+    }
   }
 
   private async readGit(repositoryPath: string, args: readonly string[]): Promise<string> {
@@ -266,8 +362,10 @@ function pullRequestTitle(task: Task): string {
   return `[${taskId}] ${singleLineTitle}`;
 }
 
-function pullRequestBody(description: SoftwareChangeDescription): string {
+function pullRequestBody(task: Task, description: SoftwareChangeDescription): string {
   return [
+    `Factory task: ${task.id}`,
+    "",
     "## What changed",
     "",
     description.summary,

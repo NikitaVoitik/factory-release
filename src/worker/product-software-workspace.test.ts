@@ -13,17 +13,20 @@ import type { OutputCommandRunner } from "./command-runner.ts";
 import type { PreparedRepository, SourceRepository } from "./git-repository.ts";
 
 describe("ProductSoftwareWorkspace", () => {
-  it("prepares repositories from the latest connected PR branch or their base", async () => {
-    const repositories = recordingRepositories();
+  it.each(["implementing", "qa_failed"] as const)(
+    "prepares %s on the stable task branch, ignoring multiple historical PR targets",
+    async (state) => {
+      const repositories = recordingRepositories();
 
-    const runner = new GitStateRunner(
-      Object.fromEntries(SOFTWARE_REPOSITORIES.map((name) => [`/workspace/${name}`, ["base", ""]])),
-    );
+      const runner = new GitStateRunner(
+        Object.fromEntries(
+          SOFTWARE_REPOSITORIES.map((name) => [`/workspace/${name}`, ["base", ""]]),
+        ),
+      );
 
-    const workspace = new ProductSoftwareWorkspace(".", repositories, runner);
+      const workspace = new ProductSoftwareWorkspace(".", repositories, runner);
 
-    const prepared = await workspace.prepare(
-      input([
+      const request = input([
         {
           repository: "client",
           branch: "older-client",
@@ -34,57 +37,23 @@ describe("ProductSoftwareWorkspace", () => {
           branch: "latest-client",
           url: "https://github.com/example-org/client/pull/42",
         },
-      ]),
-    );
+      ]);
 
-    expect(Object.keys(prepared.repositories)).toEqual(SOFTWARE_REPOSITORIES);
-    expect(repositories.client.prepareRequests).toEqual([
-      {
-        taskId: "task-1",
-        pullRequestBranch: "latest-client",
-        pullRequestUrl: "https://github.com/example-org/client/pull/42",
-      },
-    ]);
-    expect(repositories.client.baseRequests).toEqual([]);
-    expect(repositories.server.baseRequests).toEqual(["task-1"]);
-    expect(SOFTWARE_REPOSITORIES.map((name) => prepared.repositories[name].head)).toEqual(
-      SOFTWARE_REPOSITORIES.map(() => "base"),
-    );
-  });
+      const prepared = await workspace.prepare({
+        ...request,
+        request: { ...request.request, task: { ...request.request.task, state } },
+      });
 
-  it("continues a factory-published branch before newer reference PRs", async () => {
-    const repositories = recordingRepositories();
-
-    const runner = new GitStateRunner(
-      Object.fromEntries(SOFTWARE_REPOSITORIES.map((name) => [`/workspace/${name}`, ["base", ""]])),
-    );
-
-    const workspace = new ProductSoftwareWorkspace(".", repositories, runner);
-
-    await workspace.prepare(
-      input([
-        {
-          repository: "client",
-          branch: "factory/task-1",
-          url: "https://github.com/example-org/client/pull/40",
-          published: true,
-        },
-        {
-          repository: "client",
-          branch: "newer-reference",
-          url: "https://github.com/example-org/client/pull/42",
-        },
-      ]),
-    );
-
-    expect(repositories.client.prepareRequests).toEqual([
-      {
-        taskId: "task-1",
-        pullRequestBranch: "factory/task-1",
-        pullRequestUrl: "https://github.com/example-org/client/pull/40",
-      },
-    ]);
-  });
+      expect(Object.keys(prepared.repositories)).toEqual(SOFTWARE_REPOSITORIES);
+      expect(repositories.client.prepareRequests).toEqual([
+        { taskId: "change-products-task-1", pullRequestBranch: null, pullRequestUrl: undefined },
+      ]);
+      expect(repositories.server.prepareRequests).toEqual(repositories.client.prepareRequests);
+      expect(SOFTWARE_REPOSITORIES.map((name) => prepared.repositories[name].head)).toEqual(
+        SOFTWARE_REPOSITORIES.map(() => "base"),
+      );
+    },
+  );
 
   it("detects HEAD, index, tracked, and untracked changes while ignoring clean repositories", async () => {
     const repositories = recordingRepositories();
@@ -225,6 +194,23 @@ class GitStateRunner implements OutputCommandRunner {
   }
 
   async read(_executable: string, args: readonly string[]): Promise<string> {
+    if (_executable === "gh") {
+      return JSON.stringify({
+        html_url: "https://github.com/example-org/client/pull/40",
+        state: "open",
+        head: {
+          ref: "factory/task-1",
+          sha: "a".repeat(40),
+          repo: { full_name: "example-org/client" },
+        },
+        base: { repo: { full_name: "example-org/client" } },
+      });
+    }
+
+    if (args.includes("ls-remote")) {
+      return "base refs/heads/factory/task-1";
+    }
+
     const state = this.states[args[1] ?? ""];
 
     if (!state) {

@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+printf 'dnf %s\n' "$*" >> /tmp/dependency-actions
+if test -f /tmp/fail-dnf; then
+  printf 'private-package-error-canary\n'
+  printf 'private-package-error-canary\n' >&2
+  exit 1
+fi
+test "$1" = install && test "$2" = -y
+shift 2
+for package in "$@"; do
+  case "$package" in
+    docker) cp /proof/templates/docker /proof/bin/docker ;;
+    awscli-2) cp /proof/templates/aws /proof/bin/aws ;;
+    *) exit 1 ;;
+  esac
+done

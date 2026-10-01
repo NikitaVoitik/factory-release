@@ -58,13 +58,31 @@ test("a versioned coordinator image retains SQLite tasks across container replac
       "-e",
       "FACTORY_DEPLOY_PORT=3211",
       "-e",
+      "FACTORY_START_DRAINED=1",
+      "-e",
+      "FACTORY_SOFTWARE_AGENT_EXECUTABLE=/usr/local/bin/node",
+      "-e",
+      "FACTORY_SOFTWARE_LOG_ROOT=/var/lib/factory/artifacts",
+      "-e",
+      "FACTORY_SOFTWARE_AGENT_ARGS=[\"-e\",\"process.stdin.resume();process.stdin.on('end',()=>console.log('null'))\"]",
+      "-e",
       "FACTORY_HOST=0.0.0.0",
       "-p",
       "127.0.0.1::3210",
       image,
     );
 
-    const binding = await docker("port", name, "3210/tcp");
+    // Docker's run acknowledgement can precede published-port metadata visibility.
+    let binding = "";
+
+    await expect
+      .poll(async () => {
+        binding = await docker("port", name, "3210/tcp");
+
+        return binding;
+      })
+      .toMatch(/^127\.0\.0\.1:\d+$/u);
+
     const match = /^127\.0\.0\.1:(\d+)$/u.exec(binding);
 
     if (!match) {
@@ -96,6 +114,72 @@ test("a versioned coordinator image retains SQLite tasks across container replac
 
     expect(safeDefault).toBe("yes");
 
+    // Packaging is an offline image-user contract, independent of operator authentication.
+    const runtimeTools = v.parse(
+      v.object({
+        uid: v.number(),
+        home: v.string(),
+        architecture: v.string(),
+        codexVersion: v.string(),
+        codexCloudHelp: v.string(),
+        githubVersion: v.string(),
+        githubHelp: v.string(),
+        softwareInvocation: v.object({ input: v.string(), completion: v.string() }),
+      }),
+      JSON.parse(
+        await docker(
+          "run",
+          "--rm",
+          "--platform",
+          "linux/amd64",
+          "--network",
+          "none",
+          image,
+          "node",
+          "-e",
+          `const {execFileSync} = require("node:child_process");
+           const {accessSync, constants, existsSync, mkdirSync} = require("node:fs");
+           const home = process.env.HOME;
+           for (const directory of [home, home + "/.codex", home + "/.config/gh"]) {
+             mkdirSync(directory, {recursive: true});
+             accessSync(directory, constants.R_OK | constants.W_OK | constants.X_OK);
+           }
+           for (const file of [home + "/.codex/auth.json", home + "/.config/gh/hosts.yml"]) {
+             if (existsSync(file)) throw new Error("Image contains CLI authentication");
+           }
+           const run = (file, args) => execFileSync(file, args, {encoding: "utf8"}).trim();
+           import("./src/worker/agent-config.ts").then(async ({loadAgentConfig, requireAgentInvocation}) => {
+             const software = await loadAgentConfig("software");
+             process.stdout.write(JSON.stringify({
+               uid: process.getuid(), home, architecture: process.arch,
+               codexVersion: run("/usr/local/bin/codex", ["--version"]),
+               codexCloudHelp: run("/usr/local/bin/codex", ["cloud", "exec", "--help"]),
+               githubVersion: run("/usr/local/bin/gh", ["--version"]),
+               githubHelp: run("/usr/local/bin/gh", ["--help"]),
+               softwareInvocation: requireAgentInvocation(software, "structured-software")
+             }));
+           }).catch(error => {console.error(error); process.exitCode = 1;});`,
+        ),
+      ),
+    );
+
+    expect(runtimeTools.uid).toBe(1000);
+    expect(runtimeTools.home).toBe("/home/node");
+    expect(runtimeTools.architecture).toBe("x64");
+    expect(runtimeTools.codexVersion).toBe("codex-cli 0.159.2");
+    expect(runtimeTools.codexCloudHelp).toContain("--env");
+    expect(runtimeTools.codexCloudHelp).toContain("--branch");
+    expect(runtimeTools.githubVersion).toMatch(/^gh version 2\.91\.0\b/u);
+    expect(runtimeTools.githubHelp).toContain("Manage pull requests");
+    expect(runtimeTools.softwareInvocation).toEqual({
+      input: "software-task-snapshot",
+      completion: "github-pr",
+    });
+    await testInfo.attach("coordinator-runtime-tools-receipt", {
+      body: JSON.stringify({ image, network: "none", ...runtimeTools }),
+      contentType: "application/json",
+    });
+
     volumeCreateAttempted = true;
     await docker("volume", "create", "--label", "purpose=factory-container-smoke", volume);
 
@@ -115,6 +199,67 @@ test("a versioned coordinator image retains SQLite tasks across container replac
     createdTaskId = v.parse(v.object({ task: v.object({ id: v.string() }) }), await created.json())
       .task.id;
 
+    // Both automatic runner admission and explicit HTTP admission must start paused.
+    expect(await control(containers[0], "GET")).toMatchObject({
+      draining: true,
+      ready: true,
+      activeAttempts: 0,
+    });
+    expect((await fetch(`${first}/dispatch`, { method: "POST" })).status).toBe(503);
+
+    const fingerprint = await docker(
+      "run",
+      "--rm",
+      "--network",
+      "none",
+      image,
+      "node",
+      "src/deployment/image-check.ts",
+      "fingerprint",
+    );
+
+    expect(fingerprint).toMatch(/^[0-9a-f]{64}$/u);
+    await docker(
+      "run",
+      "--rm",
+      "--network",
+      "none",
+      "--mount",
+      `type=volume,source=${volume},target=/var/lib/factory,readonly`,
+      image,
+      "node",
+      "src/deployment/image-check.ts",
+      "database",
+    );
+    // The checker must refuse a future/unknown schema without migrating or writing it.
+    await docker(
+      "exec",
+      containers[0],
+      "node",
+      "-e",
+      'const D=require("better-sqlite3");const d=new D(process.env.FACTORY_DATABASE_PATH);d.prepare("INSERT INTO schema_migrations VALUES (999, ?, ?)").run("future.sql","synthetic");d.close();',
+    );
+    await expect(
+      docker(
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--mount",
+        `type=volume,source=${volume},target=/var/lib/factory,readonly`,
+        image,
+        "node",
+        "src/deployment/image-check.ts",
+        "database",
+      ),
+    ).rejects.toThrow();
+    await docker(
+      "exec",
+      containers[0],
+      "node",
+      "-e",
+      'const D=require("better-sqlite3");const d=new D(process.env.FACTORY_DATABASE_PATH);d.exec("DELETE FROM schema_migrations WHERE version=999");d.close();',
+    );
     expect(await control(containers[0], "POST")).toMatchObject({
       draining: true,
       ready: true,
@@ -130,11 +275,34 @@ test("a versioned coordinator image retains SQLite tasks across container replac
     await expect(restored.json()).resolves.toMatchObject({
       task: { id: createdTaskId, state: "software_queued" },
     });
+    expect(await control(containers[1], "GET")).toMatchObject({
+      draining: true,
+      ready: true,
+    });
+    await docker(
+      "exec",
+      containers[1],
+      "node",
+      "-e",
+      'fetch("http://127.0.0.1:3211/drain",{method:"DELETE"}).then(r=>{if(r.status!==200)process.exit(1)})',
+    );
+    await expect
+      .poll(async () => {
+        const response = await fetch(`${second}/tasks/${createdTaskId}`);
+
+        return v.parse(v.object({ task: v.object({ state: v.string() }) }), await response.json())
+          .task.state;
+      })
+      .toBe("blocked");
 
     await testInfo.attach("coordinator-container-receipt", {
       body: JSON.stringify({
         image,
         createdTaskId,
+        migrationFingerprint: fingerprint,
+        incompatibleDatabaseRefused: true,
+        startupAdmissionPaused: true,
+        resumedOnlyAfterVerification: true,
         drainedBeforeReplacement: true,
         retainedTaskAfterReplacement: true,
       }),
