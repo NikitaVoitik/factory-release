@@ -25,33 +25,38 @@ RUN mkdir -p /opt/runtime-tools \
     && chmod 755 /opt/runtime-tools/codex /opt/runtime-tools/gh \
     && rm -rf /tmp/codex.tar.gz /tmp/gh.tar.gz /tmp/gh_2.91.0_linux_amd64
 
-FROM node:22.21.1-bookworm-slim AS dependencies
+FROM node:22.21.1-bookworm-slim AS software-tools
+
+# Slack software conversations clone repositories and run their Node toolchains.
+# Share native build tools with the dependency build and the nonroot runtime.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates curl git ripgrep python3 make g++ \
+    && rm -rf /var/lib/apt/lists/*
+RUN npm install --global --ignore-scripts --no-audit --no-fund pnpm@11.0.0 \
+    && npm cache clean --force
+# Use the mounted GitHub CLI credentials, never credentials baked into the image.
+RUN git config --system credential.https://github.com.helper '!/usr/local/bin/gh auth git-credential'
+
+FROM software-tools AS dependencies
 
 WORKDIR /app
-
-# better-sqlite3 is a native addon; build it for the same Linux runtime used below.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 make g++ \
-    && rm -rf /var/lib/apt/lists/*
-RUN corepack enable && corepack prepare pnpm@11.0.0 --activate
-
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-RUN pnpm install --prod --frozen-lockfile --ignore-scripts \
+RUN node -e 'if (require("./package.json").packageManager !== "pnpm@" + require("child_process").execFileSync("pnpm", ["--version"], {encoding:"utf8"}).trim()) process.exit(1)' \
+    && pnpm install --prod --frozen-lockfile --ignore-scripts \
     && pnpm rebuild better-sqlite3 \
     && node -e 'require("better-sqlite3")(":memory:").close()'
 
-FROM node:22.21.1-bookworm-slim
+FROM software-tools
 
 WORKDIR /app
 ENV NODE_ENV=production \
     HOME=/home/node \
+    GIT_TERMINAL_PROMPT=0 \
     FACTORY_HOST=127.0.0.1 \
     FACTORY_PORT=3210 \
     FACTORY_DATABASE_PATH=/var/lib/factory/factory.sqlite
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
 COPY --from=runtime-tools /opt/runtime-tools/codex /opt/runtime-tools/gh /usr/local/bin/
 COPY --from=dependencies /app/node_modules ./node_modules
 COPY package.json ./
