@@ -380,7 +380,7 @@ def main():
         require(len(existing) in (0, 2), "incomplete-existing-configuration")
         for path in existing:
             regular_file(path, private=True)
-        addresses = json.loads(run(["ip", "-4", "-j", "address", "show"], environment))
+        addresses = json.loads(run(["/usr/sbin/ip", "-4", "-j", "address", "show"], environment))
         require(
             any(address.get("local") == configuration["coordinator_private_ip"]
                 for interface in addresses for address in interface.get("addr_info", [])),
