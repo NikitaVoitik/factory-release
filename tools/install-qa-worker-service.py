@@ -242,6 +242,7 @@ def main():
         if not target.exists():
             module.root_path(target.parent)
             target.mkdir(mode=0o755)
+            target.chmod(0o755)
         module.root_path(target)
     config.update({
         "uid": identity.pw_uid, "gid": identity.pw_gid, "home": identity.pw_dir,

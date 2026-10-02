@@ -326,7 +326,9 @@ def main():
         platform.system() == "Linux" and platform.machine() == "x86_64",
         "host-platform",
     )
-    os_release = regular_file(Path("/etc/os-release"))
+    os_release_path = Path("/etc/os-release").resolve(strict=True)
+    root_managed_tool(os_release_path)
+    os_release = regular_file(os_release_path)
     require(
         re.search(r'^ID="?amzn"?$', os_release, re.M)
         and re.search(r'^VERSION_ID="?2023"?$', os_release, re.M),
