@@ -19,7 +19,87 @@ private_file() {
   [[ -f "$1" && ! -L "$1" && "$(stat -c %u:%a "$1")" == 0:600 ]]
 }
 immutable() { [[ "$1" =~ ^[a-z0-9][a-z0-9.:/-]*@sha256:[a-f0-9]{64}$ ]]; }
+# Docker env files are data, not shell. Reject ambiguous/duplicate deployment TLS
+# settings rather than evaluating quotes, substitutions or bare inherited names.
+worker_configuration() {
+  local line name value octet address configured=0
+  local -a octets
+  declare -A settings=()
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ -n "$line" && "$line" != \#* ]] || continue
+    name="${line%%=*}"
+    case "$name" in
+      FACTORY_WORKER_HTTPS_PORT|FACTORY_WORKER_HTTPS_HOST|FACTORY_WORKER_HTTPS_BIND_IP|FACTORY_WORKER_TLS_CERT_PATH|FACTORY_WORKER_TLS_KEY_PATH)
+        [[ "$line" == *=* && -z "${settings[$name]+present}" ]] || fail worker-https-configuration
+        value="${line#*=}"
+        [[ -n "$value" && "$value" != *[[:space:]\'\"]* ]] || fail worker-https-configuration
+        settings["$name"]="$value"
+        configured=1
+        ;;
+    esac
+  done < /etc/factory/runtime.env
+  worker_publish=()
+  worker_env=()
+  worker_port="${settings[FACTORY_WORKER_HTTPS_PORT]:-}"
+  worker_cert="${settings[FACTORY_WORKER_TLS_CERT_PATH]:-}"
+  worker_key="${settings[FACTORY_WORKER_TLS_KEY_PATH]:-}"
+  address="${settings[FACTORY_WORKER_HTTPS_BIND_IP]:-}"
+  if [[ "$configured" == 0 ]]; then return; fi
+  [[ "$worker_port" =~ ^[1-9][0-9]{0,4}$ ]] || fail worker-https-port
+  (( worker_port <= 65535 && worker_port != 3210 && worker_port != 3211 )) || fail worker-https-port
+  [[ "${settings[FACTORY_WORKER_HTTPS_HOST]:-127.0.0.1}" == 127.0.0.1 ||
+     "${settings[FACTORY_WORKER_HTTPS_HOST]:-}" == 0.0.0.0 ]] || fail worker-https-host
+  for value in "$worker_cert" "$worker_key"; do
+    [[ "$value" =~ ^/etc/factory/tls/[a-zA-Z0-9_./-]+$ &&
+       "$value" != *'/../'* && "$value" != */.. &&
+       "$value" != *'/./'* && "$value" != */. &&
+       "$value" != *'//'* && "$value" != */ ]] || fail worker-tls-path
+  done
+  [[ "$worker_cert" != "$worker_key" ]] || fail worker-tls-path
+  [[ "$address" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail worker-https-bind-ip
+  IFS=. read -r -a octets <<< "$address"
+  for octet in "${octets[@]}"; do
+    [[ "$octet" =~ ^(0|[1-9][0-9]{0,2})$ ]] || fail worker-https-bind-ip
+    (( octet <= 255 )) || fail worker-https-bind-ip
+  done
+  [[ "${octets[0]}" == 10 ||
+     ( "${octets[0]}" == 172 && "${octets[1]}" -ge 16 && "${octets[1]}" -le 31 ) ||
+     ( "${octets[0]}" == 192 && "${octets[1]}" == 168 ) ]] || fail worker-https-bind-ip
+  command -v ip >/dev/null || fail worker-https-bind-ip
+  ip -4 -o address show scope global |
+    awk -v address="$address" '$3 == "inet" { split($4, parts, "/"); if (parts[1] == address) found=1 } END { exit !found }' ||
+    fail worker-https-bind-ip
+  # Provision runtime.env from the coordinator's assigned private address (for
+  # example Terraform output), never 0.0.0.0 or a public IP. Docker's bridge
+  # requires a separate in-container wildcard bind, not the host's private IP.
+  worker_publish=(-p "$address:$worker_port:$worker_port")
+  worker_env=(-e FACTORY_WORKER_HTTPS_HOST=0.0.0.0)
+}
+tls_mount_file() {
+  local path="$1" host target source='' candidate count=0 i
+  for ((i=0; i<${#tls_targets[@]}; i++)); do
+    target="${tls_targets[i]}"
+    host="${tls_sources[i]}"
+    if [[ "$path" == "$target" || "$path" == "$target/"* ]]; then
+      candidate="$host${path#"$target"}"
+      source="$candidate"
+      count=$((count + 1))
+    fi
+  done
+  [[ "$count" == 1 && -f "$source" && ! -L "$source" &&
+     "$(realpath -e "$source")" == "$source" ]] || fail worker-tls-mount
+  # The image runs as UID/GID 1000. No world access, group writes, or root-only
+  # unreadable keys; read-only Docker mounts preserve these host permissions.
+  case "$(stat -c %u:%g:%a "$source")" in
+    1000:*:400|1000:*:600|0:1000:440|0:1000:640) ;;
+    *) fail worker-tls-permissions ;;
+  esac
+}
 preflight() {
+  [[ ! -e "$state/configuration-pending" && ! -L "$state/configuration-pending" ]] ||
+    fail runtime-configuration-incomplete
   [[ "$EUID" == 0 && "$(uname -m)" == x86_64 ]] || fail host-platform
   grep -Eq '^(ID=amzn|ID="amzn")$' /etc/os-release || fail host-os
   grep -Eq '^(VERSION_ID=2023|VERSION_ID="2023")$' /etc/os-release || fail host-os
@@ -36,11 +116,11 @@ preflight() {
   [[ "$(lsblk -dn -o SERIAL "$source")" == "$volume_serial" ]] || fail data-volume
   private_file /etc/factory/runtime.env || fail runtime-configuration
   private_file /etc/factory/mounts.conf || fail runtime-mounts
-  # Private worker HTTPS requires a separately reviewed binding rollout; never activate it here.
-  if grep -Eq '^FACTORY_WORKER_(HTTPS_PORT|TLS_CERT_PATH|TLS_KEY_PATH)=' /etc/factory/runtime.env; then
-    fail worker-https-unsupported
-  fi
+  worker_configuration
   mounts=()
+  tls_mounts=()
+  tls_sources=()
+  tls_targets=()
   while read -r host target access extra; do
     [[ -n "${host:-}" && "$host" != \#* ]] || continue
     [[ "$host" =~ ^/[a-zA-Z0-9_./-]+$ && -e "$host" &&
@@ -51,13 +131,35 @@ preflight() {
     [[ "$target" != *'/../'* && "$target" != */.. && "$target" != *'/./'* ]] || fail runtime-mount-path
     case "$target" in
       /app/agents|/app/agents/*) [[ "$access" == ro ]] || fail role-mount-readonly ;;
-      /home/node/.codex|/home/node/.codex/*|/home/node/.config/gh|/home/node/.config/gh/*|/workspaces|/workspaces/*|/etc/factory/tls|/etc/factory/tls/*) ;;
+      /etc/factory/tls|/etc/factory/tls/*)
+        [[ "$access" == ro ]] || fail worker-tls-readonly
+        [[ "$(realpath -e "$host")" == "$host" && "$target" != *'//'* &&
+           "$target" != */ && "$target" != */. ]] || fail worker-tls-mount
+        for existing in "${tls_targets[@]}"; do
+          [[ "$target" != "$existing" && "$target" != "$existing/"* &&
+             "$existing" != "$target/"* ]] || fail worker-tls-mount
+        done
+        if [[ -d "$host" ]]; then
+          case "$(stat -c %u:%g:%a "$host")" in
+            1000:*:500|1000:*:700|0:1000:550|0:1000:750) ;;
+            *) fail worker-tls-permissions ;;
+          esac
+        fi
+        tls_sources+=("$host")
+        tls_targets+=("$target")
+        ;;
+      /home/node/.codex|/home/node/.codex/*|/home/node/.config/gh|/home/node/.config/gh/*|/workspaces|/workspaces/*) ;;
       *) fail runtime-mount-destination ;;
     esac
     option="type=bind,source=$host,target=$target"
     [[ "$access" != ro ]] || option="$option,readonly"
     mounts+=(--mount "$option")
+    case "$target" in /etc/factory/tls|/etc/factory/tls/*) tls_mounts+=(--mount "$option") ;; esac
   done < /etc/factory/mounts.conf
+  if [[ -n "$worker_port" ]]; then
+    tls_mount_file "$worker_cert"
+    tls_mount_file "$worker_key"
+  fi
 }
 dependencies() {
   command -v docker >/dev/null || fail docker-missing
@@ -87,6 +189,35 @@ database_check() {
     --mount type=bind,source=/var/lib/factory,target=/var/lib/factory,readonly \
     "$1" node src/deployment/image-check.ts database >/dev/null
 }
+worker_tls_check() {
+  [[ -n "$worker_port" ]] || return 0
+  # Validate with the actual immutable image and runtime UID, before drain and on
+  # every restart/rollback. No networking, private file output, or key generation.
+  docker run --rm --network none --platform linux/amd64 --user 1000:1000 \
+    --env-file /etc/factory/runtime.env "${tls_mounts[@]}" \
+    "$1" node --input-type=module -e '
+      import {readFileSync} from "node:fs";
+      import {X509Certificate, createPrivateKey} from "node:crypto";
+      import {isIP} from "node:net";
+      import {createSecureContext} from "node:tls";
+      const cert = readFileSync(process.env.FACTORY_WORKER_TLS_CERT_PATH);
+      const key = readFileSync(process.env.FACTORY_WORKER_TLS_KEY_PATH);
+      const leaf = new X509Certificate(cert);
+      const now = Date.now();
+      if (Date.parse(leaf.validFrom) > now || Date.parse(leaf.validTo) <= now ||
+          leaf.ca || !leaf.checkPrivateKey(createPrivateKey(key)) ||
+          process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0") process.exit(1);
+      createSecureContext({cert, key});
+      if (process.env.FACTORY_WORKER_URL) {
+        const url = new URL(process.env.FACTORY_WORKER_URL);
+        if (url.protocol !== "https:" || url.username || url.password ||
+            url.pathname !== "/" || url.search || url.hash ||
+            Number(url.port || 443) !== Number(process.env.FACTORY_WORKER_HTTPS_PORT) ||
+            !(isIP(url.hostname) ? leaf.checkIP(url.hostname) :
+              leaf.checkHost(url.hostname, {subject: "never"}))) process.exit(1);
+      }
+    ' >/dev/null || fail worker-tls-configuration
+}
 control() {
   docker exec "$container" node --input-type=module -e '
     const [method, requirement] = process.argv.slice(1);
@@ -103,6 +234,27 @@ health() {
     docker exec "$container" node --input-type=module -e '
       const r = await fetch("http://127.0.0.1:3210/tasks/absent", {signal: AbortSignal.timeout(2000)});
       if (r.status !== 404) process.exit(1);
+      if (process.env.FACTORY_WORKER_HTTPS_PORT) {
+        const {readFileSync} = await import("node:fs");
+        const {X509Certificate} = await import("node:crypto");
+        const {connect} = await import("node:tls");
+        const cert = readFileSync(process.env.FACTORY_WORKER_TLS_CERT_PATH);
+        const expected = new X509Certificate(cert).fingerprint256;
+        const socket = connect({
+          host: "127.0.0.1",
+          port: Number(process.env.FACTORY_WORKER_HTTPS_PORT),
+          ca: cert,
+          allowPartialTrustChain: true,
+          rejectUnauthorized: true,
+          // Pin the provisioned leaf for this container-local health handshake.
+          // Workers still verify their own trusted CA and coordinator DNS SAN.
+          checkServerIdentity: (_host, peer) =>
+            peer.fingerprint256 === expected ? undefined : new Error("Worker certificate mismatch"),
+        });
+        socket.setTimeout(2000, () => socket.destroy(new Error("Worker TLS timeout")));
+        socket.once("error", () => process.exit(1));
+        socket.once("secureConnect", () => socket.destroy());
+      }
     ' >/dev/null
 }
 wait_health() {
@@ -181,6 +333,7 @@ case "${1:-}" in
     if [[ "$boot_stage" == healthy ]]; then
       database_check "$selected" || fail restart-database-mismatch
     fi
+    worker_tls_check "$selected"
     if docker inspect "$container" >/dev/null; then
       [[ "$(docker inspect --format '{{.State.Running}}' "$container")" == false ]] || fail existing-running-container
       docker rm "$container" >/dev/null
@@ -191,7 +344,7 @@ case "${1:-}" in
       -e FACTORY_DATABASE_PATH=/var/lib/factory/factory.sqlite \
       -e FACTORY_HOST=0.0.0.0 -e FACTORY_PORT=3210 \
       -e FACTORY_DEPLOY_PORT=3211 -e FACTORY_START_DRAINED=1 \
-      -p 127.0.0.1:3210:3210 "$selected" >/dev/null
+      -p 127.0.0.1:3210:3210 "${worker_publish[@]}" "${worker_env[@]}" "$selected" >/dev/null
     if [[ "$boot_stage" == healthy ]]; then
       wait_health || fail restart-health
       resume || fail restart-resume
@@ -238,6 +391,7 @@ case "${1:-}" in
     fi
     docker --config "$auth" pull --platform linux/amd64 "$image" >/dev/null || fail image-pull
     [[ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" == linux/amd64 ]] || fail image-platform
+    worker_tls_check "$image"
     candidate_migrations="$(image_check "$image")"
     [[ "$candidate_migrations" =~ ^[0-9a-f]{64}$ ]] || fail image-migrations
     if [[ -n "$previous" ]]; then

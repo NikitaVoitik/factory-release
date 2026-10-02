@@ -1,0 +1,27 @@
+[Unit]
+Description=Factory native reusable QA worker (one attempt per boot)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=@USER@
+Group=@GROUP@
+WorkingDirectory=@FACTORY_ROOT@
+UMask=0077
+ExecStartPre=+/usr/bin/python3 -I @RUNNER@ sync --config @CONFIG@
+ExecStart=/usr/bin/python3 -I @RUNNER@ run --config @CONFIG@
+Restart=no
+# Coordinator verifies cleanup and stops EC2. Success is not another job.
+RemainAfterExit=yes
+KillMode=control-group
+TimeoutStartSec=180
+TimeoutStopSec=30
+LimitCORE=0
+StandardOutput=null
+StandardError=journal
+# Native host networking: IMDSv2 works with hop=1. Do not use PrivateNetwork,
+# Docker or restrictions that break Chromium sandboxing.
+
+[Install]
+WantedBy=multi-user.target

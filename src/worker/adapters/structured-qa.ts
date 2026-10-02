@@ -176,6 +176,18 @@ function factoryPlaywrightMcpOverrides(playwrightConfigPath: string | undefined)
   return [
     `mcp_servers.playwright.command=${JSON.stringify(process.execPath)}`,
     `mcp_servers.playwright.env.PWTEST_SOCKETS_DIR=${JSON.stringify("/tmp")}`,
+    ...[
+      "PLAYWRIGHT_MCP_BROWSER",
+      "PLAYWRIGHT_MCP_HEADLESS",
+      "PLAYWRIGHT_MCP_SANDBOX",
+      "PLAYWRIGHT_MCP_EXECUTABLE_PATH",
+    ].flatMap((name) => {
+      const value = process.env[name];
+
+      return value === undefined
+        ? []
+        : [`mcp_servers.playwright.env.${name}=${JSON.stringify(value)}`];
+    }),
     ...(secretsFile
       ? [`mcp_servers.playwright.env.PLAYWRIGHT_MCP_SECRETS_FILE=${JSON.stringify(secretsFile)}`]
       : []),
