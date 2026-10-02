@@ -180,12 +180,10 @@ def sync(config):
         "FACTORY_AGENT_RUN_ROOT": config["agent_run_root"],
         # Reset inherited credential helpers, then scope gh to GitHub only.
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
-        "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_COUNT": "3",
+        "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_COUNT": "2",
         "GIT_CONFIG_KEY_0": "credential.helper", "GIT_CONFIG_VALUE_0": "",
         "GIT_CONFIG_KEY_1": "credential.https://github.com.helper",
         "GIT_CONFIG_VALUE_1": "!" + config["tool_bin"] + "/gh auth git-credential",
-        "GIT_CONFIG_KEY_2": "credential.https://github.com.username",
-        "GIT_CONFIG_VALUE_2": "x-access-token",
     })
     output = state / "runtime.json"
     if output.exists() or output.is_symlink():

@@ -99,7 +99,7 @@ if [[ -e "$prefix" ]]; then
     die "Existing runtime prefix must be root-owned and not group/world-writable."
 fi
 as_worker() {
-  runuser -u "$worker_user" -- env -i \
+  /usr/sbin/runuser -u "$worker_user" -- env -i \
     HOME="$worker_home" USER="$worker_user" LOGNAME="$worker_user" \
     PATH="$prefix/bin:/usr/bin:/bin" LANG=C.UTF-8 CI=1 "$@"
 }
