@@ -338,7 +338,7 @@ case "${1:-}" in
       [[ "$(docker inspect --format '{{.State.Running}}' "$container")" == false ]] || fail existing-running-container
       docker rm "$container" >/dev/null
     fi
-    docker run -d --name "$container" --platform linux/amd64 \
+    docker run -d --init --name "$container" --platform linux/amd64 \
       --env-file /etc/factory/runtime.env "${mounts[@]}" \
       --mount type=bind,source=/var/lib/factory,target=/var/lib/factory \
       -e FACTORY_DATABASE_PATH=/var/lib/factory/factory.sqlite \
@@ -351,8 +351,9 @@ case "${1:-}" in
     fi
     # Only startup/admission owns the deployment lock, never the long-running Docker wait.
     exec 9>&-
-    docker wait "$container" >/dev/null
-    exit 1
+    # docker wait itself succeeds even when the container failed; its output is the exit code.
+    container_status="$(docker wait "$container")" || fail container-wait
+    exit "$container_status"
     ;;
   deploy)
     [[ "$#" == 4 ]] || fail arguments
@@ -420,6 +421,8 @@ StartLimitBurst=3
 Type=simple
 ExecStart=/usr/local/lib/factory/deploy-host.sh serve
 ExecStop=/usr/bin/docker stop --time 30 factory-coordinator
+# Node's default SIGTERM exit is 128 + 15; other failures remain failures.
+SuccessExitStatus=143
 Restart=always
 RestartSec=5
 TimeoutStopSec=45
