@@ -239,7 +239,7 @@ def mount_configuration(base, tls):
             preserved.append(" ".join(pieces) + "\n")
     return "".join(preserved) + (
         "/etc/factory/codex /home/node/.codex rw\n"
-        "/etc/factory/github /home/node/.config/gh ro\n"
+        "/etc/factory/github /home/node/.config/gh rw\n"
         + str(tls) + " /etc/factory/tls ro\n"
     )
 
