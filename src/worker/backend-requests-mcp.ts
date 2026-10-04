@@ -21,8 +21,14 @@ type Receipt = {
   finishedAt?: string;
   method?: string;
   path?: string;
-  authScheme: "JWT Bearer";
+  authScheme: "JWT Bearer" | "API Key";
   loginHttpStatus?: number;
+  keyAcquisition?: {
+    status: "reused" | "created" | "denied" | "failed";
+    lookupHttpStatus?: number;
+    createHttpStatus?: number;
+    response?: { status: number; contentType: string; schema: Json };
+  };
   response?: { status: number; contentType: string; schema: Json };
   assertions?: { index: number; matches: boolean; actualType: string }[];
   error?: string;
@@ -51,6 +57,7 @@ const JSON_SCHEMA: v.GenericSchema<unknown, Json> = v.lazy(() =>
 );
 
 const INPUT_SCHEMA = v.strictObject({
+  auth: v.optional(v.picklist(["jwt", "api-key"]), "jwt"),
   email: v.optional(
     v.union([
       v.literal(DEFAULT_EMAIL),
@@ -236,13 +243,26 @@ function requestPath(value: string): string {
   const compact = segments.map((part) => part.replace(/[-_]/g, ""));
 
   if (
-    compact.some((part) => ["external", "mcp", "apikey", "apikeys"].includes(part)) ||
+    compact.includes("mcp") ||
     (compact.includes("auth") && compact.some((part) => /login|token|refresh/.test(part)))
   ) {
     fail("restricted_path");
   }
 
   return value;
+}
+
+function requireIsolatedKeyMutation(args: Input, sharedEmail: string): void {
+  if (
+    args.email === sharedEmail &&
+    !["GET", "HEAD"].includes(args.method) &&
+    args.path
+      .toLowerCase()
+      .split("/")
+      .some((part) => /^api[-_]?keys?$/.test(part))
+  ) {
+    fail("isolated_account_required");
+  }
 }
 
 function input(value: Json | undefined): Input {
@@ -254,6 +274,7 @@ function input(value: Json | undefined): Input {
 
   const args = parsed.output;
   args.path = requestPath(args.path);
+  requireIsolatedKeyMutation(args, DEFAULT_EMAIL);
 
   if (args.body !== undefined) {
     if (args.method === "GET" || args.method === "HEAD") {
@@ -502,6 +523,89 @@ async function appendEvidence(directory: string, receipt: Receipt): Promise<void
   }
 }
 
+async function responsePayload(
+  response: Response,
+  summary: { status: number; contentType: string; schema: Json },
+): Promise<Json | undefined> {
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel();
+    fail("redirect_forbidden");
+  }
+
+  const text = await responseText(response);
+
+  const payload =
+    text && summary.contentType.includes("json")
+      ? parseJson(text, "invalid_response_json")
+      : text || undefined;
+
+  summary.schema = schema(payload);
+
+  return payload;
+}
+
+async function accountKey(
+  config: Configuration,
+  jwt: string,
+  signal: AbortSignal,
+  receipt: Receipt,
+  isolated: boolean,
+): Promise<string | undefined> {
+  const acquisition: NonNullable<Receipt["keyAcquisition"]> = { status: "failed" };
+  receipt.keyAcquisition = acquisition;
+  const url = resolvePath(config.base, "user/api-key");
+  const headers = { Authorization: `Bearer ${jwt}` };
+  const lookup = await fetch(url, { headers, redirect: "manual", signal });
+  acquisition.lookupHttpStatus = lookup.status;
+  acquisition.response = {
+    status: lookup.status,
+    contentType: contentType(lookup),
+    schema: { type: "unavailable" },
+  };
+  let payload = await responsePayload(lookup, acquisition.response);
+  let response = lookup;
+
+  // A user-not-found 404 is not permission to create. Only the product's
+  // explicit missing-key result permits a non-overwriting creation attempt.
+  if (lookup.status === 404 && object(payload) && payload.errorKey === "USER_API_KEY_NOT_FOUND") {
+    if (!isolated) {
+      fail("isolated_account_required");
+    }
+
+    response = await fetch(url, { method: "POST", headers, redirect: "manual", signal });
+    acquisition.createHttpStatus = response.status;
+    acquisition.response = {
+      status: response.status,
+      contentType: contentType(response),
+      schema: { type: "unavailable" },
+    };
+    payload = await responsePayload(response, acquisition.response);
+  }
+
+  if (!response.ok) {
+    // Product denials are observable results, not credential-install failures.
+    if (response.status >= 400 && response.status < 500) {
+      acquisition.status = "denied";
+
+      return undefined;
+    }
+
+    fail("api_key_acquisition_failed");
+  }
+
+  if (
+    !object(payload) ||
+    !v.is(v.string(), payload["x-api-key"]) ||
+    !/^ak_[a-f0-9]{64}$/.test(payload["x-api-key"])
+  ) {
+    fail("api_key_acquisition_failed");
+  }
+
+  acquisition.status = acquisition.createHttpStatus === undefined ? "reused" : "created";
+
+  return payload["x-api-key"];
+}
+
 async function backendRequest(argumentsValue: Json | undefined): Promise<Receipt> {
   const receipt: Receipt = {
     startedAt: new Date().toISOString(),
@@ -514,9 +618,12 @@ async function backendRequest(argumentsValue: Json | undefined): Promise<Receipt
     const config = configuration();
     evidenceDirectory = config.evidence;
     const args = input(argumentsValue);
+    receipt.authScheme = args.auth === "api-key" ? "API Key" : "JWT Bearer";
     receipt.method = args.method;
     receipt.path = args.path;
     const installed = await credentials(config.secrets);
+    requireIsolatedKeyMutation(args, installed.email);
+
     const signal = AbortSignal.timeout(20_000);
 
     const login = await fetch(resolvePath(config.base, "auth/login/v2"), {
@@ -546,51 +653,59 @@ async function backendRequest(argumentsValue: Json | undefined): Promise<Receipt
       fail("login_failed");
     }
 
-    const headers = new Headers({ Authorization: `Bearer ${loginResult.output.accessToken}` });
+    const headers = new Headers();
 
-    const request: RequestInit = {
-      method: args.method,
-      headers,
-      redirect: "manual",
-      signal,
-    };
+    if (args.auth === "api-key") {
+      const key = await accountKey(
+        config,
+        loginResult.output.accessToken,
+        signal,
+        receipt,
+        args.email !== DEFAULT_EMAIL && args.email !== installed.email,
+      );
 
-    if (args.body !== undefined) {
-      headers.set("Content-Type", "application/json");
-      request.body = JSON.stringify(args.body);
+      if (key !== undefined) {
+        headers.set("x-api-key", key);
+      }
+    } else {
+      headers.set("Authorization", `Bearer ${loginResult.output.accessToken}`);
     }
 
-    const response = await fetch(resolvePath(config.base, args.path), request);
-
-    receipt.response = {
-      status: response.status,
-      contentType: contentType(response),
-      schema: { type: "unavailable" },
-    };
-
-    if (response.status >= 300 && response.status < 400) {
-      await response.body?.cancel();
-      fail("redirect_forbidden");
-    }
-
-    const text = await responseText(response);
-
-    const payload =
-      text && receipt.response.contentType.includes("json")
-        ? parseJson(text, "invalid_response_json")
-        : text || undefined;
-
-    receipt.response.schema = schema(payload);
-    receipt.assertions = args.assertions.map((assertion, index) => {
-      const actual = assertionValue(payload, assertion.path);
-
-      return {
-        // Index links back to the caller's assertions without publishing keys.
-        index,
-        matches: isDeepStrictEqual(actual, assertion.equals),
-        actualType: typeOf(actual),
+    // A denied acquisition still finishes through the common receipt writer,
+    // but cannot fall back to JWT on the public route.
+    if (args.auth === "jwt" || headers.has("x-api-key")) {
+      const request: RequestInit = {
+        method: args.method,
+        headers,
+        redirect: "manual",
+        signal,
       };
-    });
+
+      if (args.body !== undefined) {
+        headers.set("Content-Type", "application/json");
+        request.body = JSON.stringify(args.body);
+      }
+
+      const response = await fetch(resolvePath(config.base, args.path), request);
+
+      receipt.response = {
+        status: response.status,
+        contentType: contentType(response),
+        schema: { type: "unavailable" },
+      };
+
+      const payload = await responsePayload(response, receipt.response);
+      receipt.assertions = args.assertions.map((assertion, index) => {
+        const actual = assertionValue(payload, assertion.path);
+
+        return {
+          // Index links back to the caller's assertions without publishing keys.
+          index,
+          matches: isDeepStrictEqual(actual, assertion.equals),
+          actualType: typeOf(actual),
+        };
+      });
+    }
   } catch (error) {
     receipt.error = error instanceof SafeFailure ? error.code : "request_failed";
   }
@@ -611,12 +726,13 @@ async function backendRequest(argumentsValue: Json | undefined): Promise<Receipt
 const TOOL = {
   name: "backend_request",
   description:
-    "Fresh staging login and one ordinary backend JWT request. Paths are relative to the configured API base; no queries, credential controls, external API, API-key management or product MCP. Returns types and assertion outcomes, never values.",
+    "Fresh staging login and one backend HTTP request using jwt (default) or api-key. API-key auth privately retrieves the account key via GET user/api-key and creates via POST only when absent and an isolated email is selected; never overwrites. Shared-account key mutation is forbidden. To check creation directly, use jwt, POST user/api-key with an isolated qa-<unique>@example.com email. Public versioned routes include api/v1/board. Paths are relative to the configured staging API base; no queries, custom headers, credential controls or product MCP. Returns status, types and assertion outcomes, never response values or credentials. Clean up isolated test data.",
   inputSchema: {
     type: "object",
     additionalProperties: false,
     required: ["path"],
     properties: {
+      auth: { type: "string", enum: ["jwt", "api-key"], default: "jwt" },
       email: {
         type: "string",
         default: DEFAULT_EMAIL,

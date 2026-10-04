@@ -1,5 +1,33 @@
 import { describe, expect, it } from "vitest";
-import { createNotionPollingConfig, createQaConfig } from "./config-values.ts";
+import {
+  createNotionPollingConfig,
+  createQaConfig,
+  createQaWorkerConfig,
+} from "./config-values.ts";
+
+describe("QA worker idle timeout configuration", () => {
+  it("defaults to a two-minute idle window", () => {
+    expect(createQaWorkerConfig({})).toEqual({ idleTimeoutMs: 120_000 });
+  });
+
+  it.each([
+    { value: "0", idleTimeoutMs: 0 },
+    { value: "5000", idleTimeoutMs: 5_000 },
+  ])("accepts $value milliseconds without changing its meaning", ({ value, idleTimeoutMs }) => {
+    expect(createQaWorkerConfig({ FACTORY_QA_WORKER_IDLE_TIMEOUT_MS: value })).toEqual({
+      idleTimeoutMs,
+    });
+  });
+
+  it.each(["", "-1", "1.5", "1e3", " 1000", "invalid", "9007199254740992"])(
+    "rejects an ambiguous or unsafe timeout: %s",
+    (value) => {
+      expect(() => createQaWorkerConfig({ FACTORY_QA_WORKER_IDLE_TIMEOUT_MS: value })).toThrow(
+        "FACTORY_QA_WORKER_IDLE_TIMEOUT_MS must be a nonnegative safe integer",
+      );
+    },
+  );
+});
 
 describe("createQaConfig", () => {
   it("provides local defaults", () => {

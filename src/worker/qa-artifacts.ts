@@ -1,6 +1,16 @@
 import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
-import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { constants, createReadStream, createWriteStream } from "node:fs";
+import {
+  mkdir,
+  open,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  stat,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -33,6 +43,12 @@ const PLAYWRIGHT_CONFIG_FILENAME = "internal/playwright-mcp.json";
 const PLAYWRIGHT_NETWORK_HAR_FILENAME = "internal/network.har";
 
 const NETWORK_DIAGNOSTICS_FILENAME = "diagnostics/network.jsonl";
+
+const BACKEND_RECEIPTS_FILENAME = "diagnostics/backend-network-requests.jsonl";
+
+const CHECK_RECEIPTS_PREFIX = "diagnostics/backend-network-check-";
+
+const RECEIPT_TIMING_SCHEMA = v.object({ startedAt: v.string(), finishedAt: v.string() });
 
 const REPORT_FILES = new Set([
   QA_MANIFEST_FILENAME,
@@ -343,12 +359,18 @@ export async function finalizeQaArtifacts(
   await normalizePlaywrightOutput(input.artifactDirectory);
   await collectNetworkDiagnostics(input.artifactDirectory);
   const credentialWarnings = await sanitizeArtifactFiles(input.artifactDirectory, secrets);
+  await collectCheckBackendReceipts(input.artifactDirectory, sanitizedVerdict.checks);
 
   const baseManifest = await createManifest(
     input.artifactDirectory,
     generatedAt,
     input.request.task.id,
     input.request.attemptId,
+    new Set(
+      sanitizedVerdict.checks
+        .filter((check) => check.method === "command")
+        .flatMap((check) => check.evidence),
+    ),
   );
 
   const assessedEvidence = assessQaEvidence(sanitizedVerdict, baseManifest);
@@ -500,6 +522,7 @@ async function sanitizeArtifactFiles(
 
 async function rewriteRedactedFile(path: string, patterns: readonly Buffer[]): Promise<void> {
   const temporaryPath = `${path}.sanitizing`;
+  const metadata = await stat(path);
   let matched = false;
 
   const transform = createRedactionTransform(patterns, () => {
@@ -511,6 +534,8 @@ async function rewriteRedactedFile(path: string, patterns: readonly Buffer[]): P
 
     if (matched) {
       await rename(temporaryPath, path);
+      // Redaction changes bytes, not when the command/browser capture occurred.
+      await utimes(path, metadata.atime, metadata.mtime);
     } else {
       await rm(temporaryPath);
     }
@@ -657,6 +682,95 @@ async function collectNetworkDiagnostics(artifactDirectory: string): Promise<voi
   await rm(harPath);
 }
 
+export function backendReceiptsPath(check: QaCheck): string {
+  const checkKey = createHash("sha256").update(check.checkId).digest("hex");
+
+  return `${CHECK_RECEIPTS_PREFIX}${checkKey}.jsonl`;
+}
+
+/** Receipt timing is evidence only when complete, ordered and inside this check. */
+export function isBackendReceiptForCheck(line: string, check: QaCheck): boolean {
+  const parsed = v.safeParse(v.pipe(v.string(), v.parseJson(), RECEIPT_TIMING_SCHEMA), line);
+
+  if (!parsed.success) {
+    return false;
+  }
+
+  const startedAt = Date.parse(parsed.output.startedAt);
+  const finishedAt = Date.parse(parsed.output.finishedAt);
+  const checkStartedAt = Date.parse(check.startedAt);
+  const checkCompletedAt = Date.parse(check.completedAt ?? "");
+
+  return (
+    Number.isFinite(startedAt) &&
+    Number.isFinite(finishedAt) &&
+    Number.isFinite(checkStartedAt) &&
+    Number.isFinite(checkCompletedAt) &&
+    startedAt <= finishedAt &&
+    startedAt >= checkStartedAt &&
+    finishedAt <= checkCompletedAt
+  );
+}
+
+async function collectCheckBackendReceipts(
+  artifactDirectory: string,
+  checks: readonly QaCheck[],
+): Promise<void> {
+  // Rebuild derived captures on every finalization. Stale or agent-supplied
+  // per-check files must not substitute for the canonical MCP receipt journal.
+  const diagnosticFiles = await readdir(join(artifactDirectory, "diagnostics"));
+
+  await Promise.all(
+    diagnosticFiles
+      .filter((file) => `diagnostics/${file}`.startsWith(CHECK_RECEIPTS_PREFIX))
+      .map((file) => rm(join(artifactDirectory, "diagnostics", file), { force: true })),
+  );
+
+  if (!checks.some((check) => check.method === "http")) {
+    return;
+  }
+
+  const handle = await open(
+    join(artifactDirectory, BACKEND_RECEIPTS_FILENAME),
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  ).catch(() => null);
+
+  if (!handle) {
+    return;
+  }
+
+  let serialized: string;
+
+  try {
+    const metadata = await handle.stat();
+
+    if (!metadata.isFile() || metadata.size > QA_EVIDENCE_MAX_METADATA_BYTES) {
+      return;
+    }
+
+    serialized = await handle.readFile("utf8");
+  } finally {
+    await handle.close();
+  }
+
+  const receipts = serialized.split("\n");
+
+  await mapSequential(
+    checks.filter((check) => check.method === "http"),
+    async (check) => {
+      const matching = receipts.filter((line) => isBackendReceiptForCheck(line, check));
+
+      if (matching.length > 0) {
+        await writeFile(
+          join(artifactDirectory, backendReceiptsPath(check)),
+          matching.join("\n") + "\n",
+          { flag: "wx" },
+        );
+      }
+    },
+  );
+}
+
 function sanitizeNetworkUrl(value: string): string {
   try {
     const url = new URL(value);
@@ -739,6 +853,7 @@ async function createManifest(
   generatedAt: Date,
   taskId: string,
   attemptId: string,
+  claimedCommandPaths: ReadonlySet<string>,
 ): Promise<Omit<QaArtifactManifest, "reportFiles">> {
   const files = (await listFiles(artifactDirectory)).filter((path) => {
     const relativePath = toRelativePath(artifactDirectory, path);
@@ -759,7 +874,7 @@ async function createManifest(
     };
   });
 
-  const deduplicatedRows = await deduplicateArtifactRows(artifactRows);
+  const deduplicatedRows = await deduplicateArtifactRows(artifactRows, claimedCommandPaths);
 
   const counters = new Map<QaArtifactKind, number>();
 
@@ -827,15 +942,20 @@ type DeduplicatedArtifactRow = Omit<ArtifactRow, "absolutePath"> & {
 
 async function deduplicateArtifactRows(
   artifactRows: readonly ArtifactRow[],
+  claimedCommandPaths: ReadonlySet<string>,
 ): Promise<readonly DeduplicatedArtifactRow[]> {
   const groups = new Map<string, ArtifactRow[]>();
 
   for (const artifact of artifactRows.toSorted((left, right) =>
     left.path.localeCompare(right.path),
   )) {
-    const key = DEDUPLICATED_ARTIFACT_KINDS.has(artifact.kind)
-      ? `${artifact.kind}:${artifact.sha256}`
-      : `${artifact.kind}:${artifact.sha256}:${artifact.path}`;
+    const key =
+      DEDUPLICATED_ARTIFACT_KINDS.has(artifact.kind) &&
+      !claimedCommandPaths.has(artifact.path) &&
+      !artifact.path.startsWith(CHECK_RECEIPTS_PREFIX) &&
+      artifact.path !== BACKEND_RECEIPTS_FILENAME
+        ? `${artifact.kind}:${artifact.sha256}`
+        : `${artifact.kind}:${artifact.sha256}:${artifact.path}`;
 
     const group = groups.get(key) ?? [];
 
@@ -905,7 +1025,6 @@ export function assessQaEvidence(
   manifest: Pick<QaArtifactManifest, "artifacts">,
 ): QaEvidenceAssessment {
   const warnings: string[] = [];
-  const mode = qaModeForTask();
   const paths = new Set(manifest.artifacts.map((artifact) => artifact.path));
   const claimedPaths = new Set(verdict.checks.flatMap((check) => check.evidence));
   const missingPaths = [...claimedPaths].filter((path) => !paths.has(path));
@@ -914,15 +1033,51 @@ export function assessQaEvidence(
     warnings.push(`The QA agent referenced files that do not exist: ${missingPaths.join(", ")}.`);
   }
 
-  if (mode !== "backend") {
-    if (!manifest.artifacts.some((artifact) => artifact.kind === "video" && artifact.bytes > 0)) {
-      warnings.push("No browser video was finalized.");
-    }
+  for (const check of verdict.checks) {
+    const associatedIds = new Set(evidenceIdsForCheck(check, manifest));
 
-    if (
-      !manifest.artifacts.some((artifact) => artifact.kind === "screenshot" && artifact.bytes > 0)
+    const artifacts = manifest.artifacts.filter(
+      (artifact) =>
+        artifact.bytes > 0 && (check.method === undefined || associatedIds.has(artifact.id)),
+    );
+
+    // Historical reports used an attempt-wide video/screenshot gate, without
+    // requiring per-check capture timing or explicit screenshot claims.
+    // Preserve that gate rather than inferring HTTP or accepting empty evidence.
+    const method = check.method ?? "browser";
+    const context = `Check ${check.checkId} (${check.method ?? "historical method absent; browser evidence required"})`;
+
+    if (method === "browser") {
+      if (!artifacts.some((artifact) => artifact.kind === "video")) {
+        warnings.push(`${context}: No browser video was finalized.`);
+      }
+
+      if (!artifacts.some((artifact) => artifact.kind === "screenshot")) {
+        warnings.push(`${context}: No browser screenshot was captured.`);
+      }
+    } else if (method === "http") {
+      if (
+        !artifacts.some(
+          (artifact) => artifact.kind === "network" && artifact.path === backendReceiptsPath(check),
+        )
+      ) {
+        warnings.push(`${context}: No saved backend request receipts were captured.`);
+      }
+    } else if (
+      !artifacts.some(
+        (artifact) =>
+          check.evidence.includes(artifact.path) &&
+          (artifact.kind === "console" || artifact.kind === "other") &&
+          artifact.capturedAt.some(
+            (capturedAt) =>
+              Date.parse(capturedAt) >= Date.parse(check.startedAt) &&
+              Date.parse(capturedAt) <= Date.parse(check.completedAt ?? ""),
+          ),
+      )
     ) {
-      warnings.push("No browser screenshot was captured.");
+      // Ambient browser console output is associated for review, but it is not
+      // a command capture unless the check explicitly identifies it as evidence.
+      warnings.push(`${context}: No captured command or log evidence was referenced.`);
     }
   }
 
@@ -961,6 +1116,7 @@ function createPackagedReport(
     checks: verdict.checks.map((check) => ({
       checkId: check.checkId,
       name: check.name,
+      method: check.method,
       status: check.status,
       expected: check.expected,
       observed: check.observed,
@@ -982,6 +1138,20 @@ function evidenceIdsForCheck(
 
   return manifest.artifacts
     .filter((artifact) => {
+      if (artifact.path.startsWith(CHECK_RECEIPTS_PREFIX)) {
+        return artifact.path === backendReceiptsPath(check);
+      }
+
+      // Explicit claims cannot bypass same-check screenshot timing for new
+      // browser checks. Historical absent-method claims retain compatibility.
+      if (check.method === "browser" && artifact.kind === "screenshot") {
+        return artifact.capturedAt.some((capturedAt) => {
+          const timestamp = Date.parse(capturedAt);
+
+          return timestamp >= startedAt && timestamp <= completedAt;
+        });
+      }
+
       if (claimedPaths.has(artifact.path)) {
         return true;
       }

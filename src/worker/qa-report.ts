@@ -20,12 +20,15 @@ const EVIDENCE_PATH = v.pipe(
   ),
 );
 
+const VERIFICATION_METHOD = v.picklist(["browser", "http", "command"]);
+
 const CHECK_STARTED_SCHEMA = v.strictObject({
   event: v.literal("check_started"),
   checkId: REQUIRED_TEXT,
   recordedAt: ISO_TIMESTAMP,
   name: REQUIRED_TEXT,
   expected: REQUIRED_TEXT,
+  method: v.optional(VERIFICATION_METHOD),
 });
 
 const CHECK_COMPLETED_SCHEMA = v.strictObject({
@@ -54,6 +57,7 @@ export const QA_FINAL_VERDICT_SCHEMA = v.strictObject({
 export const QA_CHECK_SCHEMA = v.strictObject({
   checkId: REQUIRED_TEXT,
   name: REQUIRED_TEXT,
+  method: v.optional(VERIFICATION_METHOD),
   status: v.picklist(["passed", "failed", "blocked"]),
   expected: REQUIRED_TEXT,
   observed: REQUIRED_TEXT,
@@ -314,6 +318,7 @@ function checksFromEvents(events: readonly QaCheckEvent[]): readonly QaCheck[] {
       readonly checkId: string;
       readonly name: string;
       readonly expected: string;
+      readonly method?: QaCheck["method"];
       readonly startedAt: string;
       completed?: Extract<QaCheckEvent, { readonly event: "check_completed" }>;
     }
@@ -329,6 +334,7 @@ function checksFromEvents(events: readonly QaCheckEvent[]): readonly QaCheck[] {
         checkId: event.checkId,
         name: event.name,
         expected: event.expected,
+        method: event.method,
         startedAt: event.recordedAt,
       });
       continue;
@@ -352,6 +358,7 @@ function checksFromEvents(events: readonly QaCheckEvent[]): readonly QaCheck[] {
       ? {
           checkId: check.checkId,
           name: check.name,
+          method: check.method,
           status: check.completed.status,
           expected: check.expected,
           observed: check.completed.observed,
@@ -365,6 +372,7 @@ function checksFromEvents(events: readonly QaCheckEvent[]): readonly QaCheck[] {
       : {
           checkId: check.checkId,
           name: check.name,
+          method: check.method,
           status: "blocked",
           expected: check.expected,
           observed: "The check started but did not complete.",

@@ -14,6 +14,59 @@ const PASSED_VERDICT: QaFinalVerdict = {
 };
 
 describe("QA reports", () => {
+  it.each(["browser", "http", "command"] as const)(
+    "retains the %s verification method through journal assembly and report delivery",
+    (method) => {
+      const report = assembleQaReport(
+        PASSED_VERDICT,
+        journal(
+          {
+            event: "check_started",
+            checkId: "method-check",
+            recordedAt: "2026-04-20T10:00:00.000Z",
+            name: "Method check",
+            expected: "The verification method survives delivery.",
+            method,
+          },
+          {
+            event: "check_completed",
+            checkId: "method-check",
+            recordedAt: "2026-04-20T10:01:00.000Z",
+            status: "passed",
+            observed: "Verified using the selected method.",
+          },
+        ),
+      );
+
+      expect(report).toMatchObject({ outcome: "passed", checks: [{ method }] });
+      expect(
+        parseQaReport(
+          JSON.stringify({
+            ...report,
+            evidencePackage: { status: "unavailable", warnings: ["Not packaged yet."] },
+          }),
+        ),
+      ).toMatchObject({ checks: [{ method }] });
+    },
+  );
+
+  it("blocks unsupported verification methods rather than treating them as historical checks", () => {
+    const report = assembleQaReport(
+      PASSED_VERDICT,
+      journal({
+        event: "check_started",
+        checkId: "unsupported",
+        recordedAt: "2026-04-20T10:00:00.000Z",
+        name: "Unsupported method",
+        expected: "Only supported methods are accepted.",
+        method: "inferred",
+      }),
+    );
+
+    expect(report.blockingReason).toContain("invalid journal");
+    expect(report.checks).toEqual([]);
+  });
+
   it.each(["passed", "failed"] as const)(
     "retains valid %s checks but never passes a journal containing an unsupported event",
     (status) => {

@@ -284,7 +284,353 @@ describe("QA artifacts", () => {
     });
   });
 
-  it("blocks publication of a pass when browser evidence is incomplete", async () => {
+  it.each([
+    { capturedAt: "2026-04-20T09:59:59Z", method: "browser", claimed: true, pass: false },
+    { capturedAt: "2026-04-20T10:01:01Z", method: "browser", claimed: true, pass: false },
+    { capturedAt: "2026-04-20T10:00:30Z", method: "browser", claimed: true, pass: true },
+    { capturedAt: "2026-04-20T09:59:59Z", method: undefined, claimed: true, pass: true },
+    { capturedAt: "2026-04-20T09:59:59Z", method: undefined, claimed: false, pass: true },
+    { capturedAt: "2026-04-20T09:59:59Z", method: "browser", claimed: false, pass: false },
+  ] as const)(
+    "times browser screenshots while preserving historical capture compatibility: $capturedAt $method claimed=$claimed",
+    async ({ capturedAt, method, claimed, pass }) => {
+      await withTemporaryAttempt(async (artifactDirectory) => {
+        await mkdir(join(artifactDirectory, "screenshots"));
+        await mkdir(join(artifactDirectory, "video"));
+        const path = "screenshots/claimed.png";
+        await writeFile(join(artifactDirectory, path), "screenshot");
+        await writeFile(join(artifactDirectory, "video/session.webm"), "session video");
+        await utimes(join(artifactDirectory, path), new Date(capturedAt), new Date(capturedAt));
+
+        const finalized = await finalizeQaArtifacts(qaInput(artifactDirectory), {
+          ...qaReport("passed"),
+          checks: [
+            {
+              ...qaCheck("browser", "2026-04-20T10:00:00Z", "2026-04-20T10:01:00Z"),
+              method,
+              evidence: claimed ? [path] : [],
+            },
+          ],
+        });
+
+        expect(finalized.deliveryReport.outcome).toBe(pass ? "passed" : "blocked");
+        expect(finalized.report.checks[0]?.evidenceIds.includes("screenshot-001")).toBe(
+          pass && claimed,
+        );
+      });
+    },
+  );
+
+  it("preserves separately claimed identical command logs and still deduplicates ambient logs", async () => {
+    await withTemporaryAttempt(async (artifactDirectory) => {
+      await mkdir(join(artifactDirectory, "diagnostics"));
+      const paths = ["diagnostics/console-command-a.log", "diagnostics/console-command-b.log"];
+      const captures = ["2026-04-20T10:00:30Z", "2026-04-20T10:02:30Z"];
+
+      await Promise.all(
+        paths.map(async (path, index) => {
+          const time = new Date(captures[index] ?? "");
+          await writeFile(join(artifactDirectory, path), "command succeeded");
+          await utimes(join(artifactDirectory, path), time, time);
+        }),
+      );
+
+      await writeFile(join(artifactDirectory, "diagnostics/console-ambient-a.log"), "ambient");
+      await writeFile(join(artifactDirectory, "diagnostics/console-ambient-b.log"), "ambient");
+
+      const checks = [
+        qaCheck("first", "2026-04-20T10:00:00Z", "2026-04-20T10:01:00Z"),
+        qaCheck("second", "2026-04-20T10:02:00Z", "2026-04-20T10:03:00Z"),
+      ].map((check, index) => ({
+        ...check,
+        method: "command" as const,
+        evidence: [paths[index] ?? ""],
+      }));
+
+      const finalized = await finalizeQaArtifacts(qaInput(artifactDirectory), {
+        ...qaReport("passed"),
+        checks,
+      });
+
+      expect(finalized.deliveryReport.outcome).toBe("passed");
+      expect(finalized.report.evidence.warnings).toEqual([]);
+      expect(
+        finalized.manifest.artifacts
+          .filter((artifact) => artifact.kind === "console")
+          .map((artifact) => artifact.path),
+      ).toEqual(["diagnostics/console-ambient-a.log", ...paths]);
+      expect(await readFile(join(artifactDirectory, paths[1] ?? ""), "utf8")).toBe(
+        "command succeeded",
+      );
+    });
+  });
+
+  it.each([
+    { method: "browser", files: ["video/run.webm", "screenshots/state.png"], pass: true },
+    { method: "browser", files: ["video/run.webm"], pass: false },
+    { method: "browser", files: ["screenshots/state.png"], pass: false },
+    { method: "http", files: ["diagnostics/backend-network-requests.jsonl"], pass: true },
+    { method: "http", files: [], pass: false },
+    { method: "http", files: ["diagnostics/network.json"], pass: false },
+    { method: "http", files: ["video/run.webm", "screenshots/state.png"], pass: false },
+    { method: "command", files: ["diagnostics/command.log"], pass: true },
+    { method: "command", files: ["diagnostics/console-command.log"], pass: true },
+    { method: "command", files: [], pass: false },
+    { method: "command", files: ["internal/qa-checks.jsonl"], pass: false },
+    { method: "command", files: ["video/run.webm", "screenshots/state.png"], pass: false },
+    { method: undefined, files: ["video/run.webm", "screenshots/state.png"], pass: true },
+    { method: undefined, files: ["diagnostics/backend-network-requests.jsonl"], pass: false },
+    { method: undefined, files: [], pass: false },
+  ] as const)(
+    "gates $method checks on their relevant saved evidence: $files",
+    async ({ method, files, pass }) => {
+      await withTemporaryAttempt(async (artifactDirectory) => {
+        await Promise.all(
+          files.map(async (path) => {
+            await mkdir(join(artifactDirectory, path, ".."), { recursive: true });
+            await writeFile(
+              join(artifactDirectory, path),
+              path === "diagnostics/backend-network-requests.jsonl"
+                ? JSON.stringify({
+                    startedAt: "2026-04-20T10:00:10.000Z",
+                    finishedAt: "2026-04-20T10:00:20.000Z",
+                    method: "GET",
+                    path: "boards",
+                  }) + "\n"
+                : "captured verification evidence",
+            );
+          }),
+        );
+
+        const report = qaReport("passed");
+
+        const finalized = await finalizeQaArtifacts(qaInput(artifactDirectory), {
+          ...report,
+          checks: report.checks.map((check) => ({ ...check, method, evidence: [...files] })),
+        });
+
+        expect(finalized.deliveryReport.outcome).toBe(pass ? "passed" : "blocked");
+        expect(finalized.report.evidence.status).toBe(pass ? "complete" : "incomplete");
+        expect(finalized.report.checks[0]).toMatchObject(
+          method ? { method } : { checkId: "task-check" },
+        );
+
+        const saved = v.parse(
+          v.object({ checks: v.array(v.object({ method: v.optional(v.string()) })) }),
+          JSON.parse(await readFile(join(artifactDirectory, "report.json"), "utf8")),
+        );
+
+        expect(saved.checks[0]?.method).toBe(method);
+      });
+    },
+  );
+
+  it.each([
+    { method: "http", path: "diagnostics/backend-network-requests.jsonl", contents: "" },
+    { method: "command", path: "diagnostics/command.log", contents: "" },
+    { method: "command", path: "diagnostics/command.log", contents: null },
+  ] as const)("blocks missing or empty $method evidence", async ({ method, path, contents }) => {
+    await withTemporaryAttempt(async (artifactDirectory) => {
+      if (contents !== null) {
+        await mkdir(join(artifactDirectory, "diagnostics"), { recursive: true });
+        await writeFile(join(artifactDirectory, path), contents);
+      }
+
+      const report = qaReport("passed");
+
+      const finalized = await finalizeQaArtifacts(qaInput(artifactDirectory), {
+        ...report,
+        checks: report.checks.map((check) => ({ ...check, method, evidence: [path] })),
+      });
+
+      expect(finalized.deliveryReport.outcome).toBe("blocked");
+      expect(finalized.report.evidence.status).toBe("incomplete");
+    });
+  });
+
+  it.each([
+    "not JSON",
+    JSON.stringify({ startedAt: "2026-04-20T10:00:10Z" }),
+    JSON.stringify({ startedAt: "invalid", finishedAt: "invalid" }),
+    JSON.stringify({ startedAt: "2026-04-20T10:00:20Z", finishedAt: "2026-04-20T10:00:10Z" }),
+    JSON.stringify({ startedAt: "2026-04-20T09:59:59Z", finishedAt: "2026-04-20T10:00:10Z" }),
+    JSON.stringify({ startedAt: "2026-04-20T10:00:10Z", finishedAt: "2026-04-20T10:01:01Z" }),
+  ])("does not accept broken or out-of-check HTTP receipts: %s", async (receipt) => {
+    await withTemporaryAttempt(async (artifactDirectory) => {
+      await mkdir(join(artifactDirectory, "diagnostics"), { recursive: true });
+      await writeFile(
+        join(artifactDirectory, "diagnostics/backend-network-requests.jsonl"),
+        receipt + "\n",
+      );
+
+      const finalized = await finalizeQaArtifacts(qaInput(artifactDirectory), {
+        ...qaReport("passed"),
+        checks: [
+          {
+            ...qaCheck("http", "2026-04-20T10:00:00Z", "2026-04-20T10:01:00Z"),
+            method: "http" as const,
+          },
+        ],
+      });
+
+      expect(finalized.deliveryReport.outcome).toBe("blocked");
+    });
+  });
+
+  it("associates timed HTTP receipts with matching checks, not later checks or stale captures", async () => {
+    await withTemporaryAttempt(async (artifactDirectory) => {
+      await mkdir(join(artifactDirectory, "diagnostics"), { recursive: true });
+      const path = join(artifactDirectory, "diagnostics/backend-network-requests.jsonl");
+      await writeFile(
+        path,
+        JSON.stringify({
+          startedAt: "2026-04-20T10:00:10Z",
+          finishedAt: "2026-04-20T10:00:20Z",
+          method: "GET",
+          path: "boards",
+        }) + "\n",
+      );
+
+      const http = {
+        ...qaCheck("http", "2026-04-20T10:00:00Z", "2026-04-20T10:01:00Z"),
+        method: "http" as const,
+      };
+
+      const report = { ...qaReport("passed"), checks: [http, { ...http, checkId: "overlap" }] };
+      const accepted = await finalizeQaArtifacts(qaInput(artifactDirectory), report);
+
+      expect(accepted.deliveryReport.outcome).toBe("passed");
+
+      const associations = accepted.report.checks.map((check) => check.evidenceIds);
+
+      expect(associations[0]).not.toEqual(associations[1]);
+
+      const rejected = await finalizeQaArtifacts(qaInput(artifactDirectory), {
+        ...report,
+        checks: [
+          ...report.checks,
+          {
+            ...http,
+            checkId: "later",
+            startedAt: "2026-04-20T10:02:00Z",
+            completedAt: "2026-04-20T10:03:00Z",
+          },
+        ],
+      });
+
+      expect(rejected.deliveryReport.outcome).toBe("blocked");
+      expect(rejected.report.evidence.warnings.join(" ")).toContain("later");
+
+      await writeFile(path, "");
+      const stale = await finalizeQaArtifacts(qaInput(artifactDirectory), report);
+      expect(stale.deliveryReport.outcome).toBe("blocked");
+    });
+  });
+
+  it("requires browser evidence for each browser check without burdening an HTTP check", async () => {
+    await withTemporaryAttempt(async (artifactDirectory) => {
+      const files = [
+        "video/run.webm",
+        "screenshots/first.png",
+        "diagnostics/backend-network-requests.jsonl",
+      ];
+
+      await Promise.all(
+        files.map(async (path) => {
+          await mkdir(join(artifactDirectory, path, ".."), { recursive: true });
+          await writeFile(
+            join(artifactDirectory, path),
+            path === "diagnostics/backend-network-requests.jsonl"
+              ? JSON.stringify({
+                  startedAt: "2026-04-20T10:02:10Z",
+                  finishedAt: "2026-04-20T10:02:20Z",
+                }) + "\n"
+              : "captured evidence",
+          );
+        }),
+      );
+
+      await utimes(
+        join(artifactDirectory, "screenshots/first.png"),
+        new Date("2026-04-20T10:00:30.000Z"),
+        new Date("2026-04-20T10:00:30.000Z"),
+      );
+
+      const first = {
+        ...qaCheck("first", "2026-04-20T10:00:00.000Z", "2026-04-20T10:01:00.000Z"),
+        method: "browser" as const,
+      };
+
+      const http = {
+        ...qaCheck("http", "2026-04-20T10:02:00.000Z", "2026-04-20T10:03:00.000Z"),
+        method: "http" as const,
+      };
+
+      const report = { ...qaReport("passed"), checks: [first, http] };
+      const accepted = await finalizeQaArtifacts(qaInput(artifactDirectory), report);
+
+      expect(accepted.deliveryReport.outcome).toBe("passed");
+
+      const rejected = await finalizeQaArtifacts(qaInput(artifactDirectory), {
+        ...report,
+        checks: [first, http, { ...http, checkId: "second", method: "browser" }],
+      });
+
+      expect(rejected.deliveryReport.outcome).toBe("blocked");
+      expect(rejected.report.evidence.warnings.join(" ")).toContain("second");
+    });
+  });
+
+  it("does not treat an unclaimed ambient console log as command evidence", async () => {
+    await withTemporaryAttempt(async (artifactDirectory) => {
+      await mkdir(join(artifactDirectory, "diagnostics"), { recursive: true });
+      await writeFile(join(artifactDirectory, "diagnostics/console-browser.log"), "browser noise");
+      const report = qaReport("passed");
+
+      const finalized = await finalizeQaArtifacts(qaInput(artifactDirectory), {
+        ...report,
+        checks: report.checks.map((check) => ({ ...check, method: "command" as const })),
+      });
+
+      expect(finalized.deliveryReport.outcome).toBe("blocked");
+    });
+  });
+
+  it.each([
+    { capturedAt: "2026-04-20T10:00:30Z", outcome: "passed" },
+    { capturedAt: "2026-04-20T09:59:30Z", outcome: "blocked" },
+  ] as const)(
+    "requires claimed command logs to be captured during the check: $capturedAt",
+    async ({ capturedAt, outcome }) => {
+      await withTemporaryAttempt(async (artifactDirectory) => {
+        await mkdir(join(artifactDirectory, "diagnostics"), { recursive: true });
+        const path = "diagnostics/console-command.log";
+        const secret = "fixture-command-credential";
+        await writeFile(join(artifactDirectory, path), `captured command result ${secret}`);
+        await utimes(join(artifactDirectory, path), new Date(capturedAt), new Date(capturedAt));
+
+        const finalized = await finalizeQaArtifacts(
+          qaInput(artifactDirectory),
+          {
+            ...qaReport("passed"),
+            checks: [
+              {
+                ...qaCheck("command", "2026-04-20T10:00:00Z", "2026-04-20T10:01:00Z"),
+                method: "command" as const,
+                evidence: [path],
+              },
+            ],
+          },
+          new Date(),
+          { SERVICE_API_KEY: secret },
+        );
+
+        expect(finalized.deliveryReport.outcome).toBe(outcome);
+      });
+    },
+  );
+
+  it("blocks publication of a historical pass when browser evidence is incomplete", async () => {
     await withTemporaryAttempt(async (artifactDirectory) => {
       await mkdir(join(artifactDirectory, "screenshots"), { recursive: true });
       await mkdir(join(artifactDirectory, "video"), { recursive: true });
@@ -301,7 +647,10 @@ describe("QA artifacts", () => {
         verdict: { outcome: "passed" },
         evidence: {
           status: "incomplete",
-          warnings: ["No browser video was finalized.", "No browser screenshot was captured."],
+          warnings: [
+            "Check task-check (historical method absent; browser evidence required): No browser video was finalized.",
+            "Check task-check (historical method absent; browser evidence required): No browser screenshot was captured.",
+          ],
         },
       });
     });

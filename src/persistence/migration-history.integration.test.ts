@@ -140,6 +140,7 @@ describe("migration history reconciliation", () => {
             { version: 27, filename: "027_cloud_auth_actor.sql" },
             { version: 28, filename: "028_cloud_conversations.sql" },
             { version: 29, filename: "029_warm_qa_sessions.sql" },
+            { version: 30, filename: "030_qa_idle_stop.sql" },
           ]);
 
           const newTimestamp: unknown = expect.any(String);

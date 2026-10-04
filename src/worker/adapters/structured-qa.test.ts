@@ -11,6 +11,7 @@ describe("CodexStructuredQaAdapter", () => {
   afterEach(() => vi.unstubAllEnvs());
 
   it("prepares repositories and invokes Codex with QA MCP overrides", async () => {
+    vi.stubEnv("PLAYWRIGHT_MCP_SECRETS_FILE", undefined);
     const workspaceResolver = new RecordingWorkspaceResolver();
     const commandRunner = new RecordingOutputCommandRunner(passedVerdict());
     const runtimePolicy = new StaticRuntimePolicy();
@@ -62,6 +63,8 @@ describe("CodexStructuredQaAdapter", () => {
           "mcp_servers.context7.enabled=false",
           "--config",
           'approval_policy="never"',
+          "--config",
+          "mcp_servers.backend_requests.enabled=false",
           "-",
         ],
       }),
@@ -148,6 +151,31 @@ describe("CodexStructuredQaAdapter", () => {
       expect(call?.input).not.toContain("/private/qa-secrets.env");
       expect(call?.input).toContain("Microphone input is synthetic, not a physical microphone");
       expect(call?.input).toContain("The factory microphone recording works.");
+      expect(call?.input.includes('auth: "jwt" | "api-key"')).toBe(Boolean(secretsFile));
+      expect(call?.input.includes("defaults to jwt")).toBe(Boolean(secretsFile));
+      expect(
+        call?.input.includes("authentication and identity proof appropriate to the chosen auth"),
+      ).toBe(Boolean(secretsFile));
+      expect(call?.input.includes("does not implement product MCP OAuth")).toBe(
+        Boolean(secretsFile),
+      );
+      expect(call?.input.includes("GET user/api-key")).toBe(Boolean(secretsFile));
+      expect(call?.input.includes("POST only on confirmed key-not-found")).toBe(
+        Boolean(secretsFile),
+      );
+      expect(call?.input.includes("authScheme")).toBe(Boolean(secretsFile));
+      expect(call?.input.includes("keyAcquisition")).toBe(Boolean(secretsFile));
+      expect(
+        call?.input.includes(
+          '{auth:"jwt",method:"POST",path:"user/api-key",email:"qa-<unique>@example.com"}',
+        ),
+      ).toBe(Boolean(secretsFile));
+      expect(call?.input.includes("Shared accounts may only reuse existing keys")).toBe(
+        Boolean(secretsFile),
+      );
+      expect(call?.input).not.toContain(
+        "Before task-specific backend checks, call backend_request",
+      );
 
       expect(call?.args.indexOf("mcp_servers.playwright.enabled=true")).toBeLessThan(
         call?.args.indexOf('mcp_servers.playwright.command="profile-command"') ?? -1,
@@ -190,15 +218,23 @@ describe("CodexStructuredQaAdapter", () => {
     expect(prompt).toContain("BACKEND_URL=http://api.test");
     expect(prompt).toContain("NEXT_PUBLIC_BACKEND_URL=http://api.test");
     expect(prompt).toContain("QA mode: full");
+    expect(prompt).toContain("both browser and HTTP capabilities are available");
+    expect(prompt).toContain("An unused method is not missing evidence");
+    expect(prompt).toContain("Understand the intended behavior");
+    expect(prompt).toContain("inspect relevant PR changes, callers, and guards");
+    expect(prompt).toContain("select affected contracts and supported verification methods");
+    expect(prompt).toContain("Required verification that is unavailable blocks the verdict");
     expect(prompt).toContain("Use Playwright to exercise the web application");
-    expect(prompt).toContain("Browser QA is UI-only");
     expect(prompt).toContain("Do not use Playwright APIRequestContext");
-    expect(prompt).toContain(
-      "Authenticate and create or modify test data through visible UI controls",
-    );
+    expect(prompt).toContain("UI behavior requires UI evidence; supported API setup is permitted");
+    expect(prompt).not.toContain("never use them to set up or prove browser behavior");
+    expect(prompt).toContain("Do not invent fixtures");
+    expect(prompt).toContain("Checkout behavior requires checkout evidence");
+    expect(prompt).toContain("The signup verification bypass does not grant a paid plan");
     expect(prompt).toContain("Default to the existing test@test.com QA account");
-    expect(prompt).toContain("use the configured AgentMail MCP to create unique inboxes");
-    expect(prompt).toContain("Create as many isolated QA accounts as the check requires");
+    expect(prompt).toContain("Exercise the real email flow rather than using the bypass");
+    expect(prompt).toContain("Create as many isolated accounts as the check requires");
+    expect(prompt).toContain("Leave the shared QA account unchanged");
     expect(prompt).toContain("test card 4242 4242 4242 4242");
     expect(prompt).toContain("Never enter test card data into a production or live-mode checkout");
     expect(prompt).toContain(
@@ -207,7 +243,12 @@ describe("CodexStructuredQaAdapter", () => {
     expect(prompt).toContain("never deploy, restart, mutate environment variables");
     expect(prompt).toContain("complete a fresh UI sign-in");
     expect(prompt).toContain("Use the configured Playwright MCP tools for all browser interaction");
-    expect(prompt).toContain("Exercise the backend directly through API requests");
+    expect(prompt).toContain("internal API ordinary login JWT");
+    expect(prompt).toContain("public API x-api-key");
+    expect(prompt).toContain("affected product MCP/OAuth contracts");
+    expect(prompt).toContain("Tool path restrictions are limitations, not task exclusions");
+    expect(prompt).not.toContain("outside this backend request scope");
+    expect(prompt).not.toContain("Prove ordinary authenticated requests with the login JWT");
     expect(prompt).toContain("Web URL: http://client.test");
     expect(prompt).toContain("API URL: http://api.test");
     expect(prompt).toContain(
@@ -217,12 +258,19 @@ describe("CodexStructuredQaAdapter", () => {
     expect(prompt).toContain("Browser video is recorded automatically");
     expect(prompt).toContain("call browser_take_screenshot without a filename");
     expect(prompt).toContain("factory organizes MCP output");
-    expect(prompt).toContain("clean up data you create through the same allowed interface");
+    expect(prompt).toContain("clean up data you create through supported interfaces");
     expect(prompt).toContain("FACTORY_QA_ARTIFACT_DIR");
     expect(prompt).toContain("internal/qa-checks.jsonl");
     expect(prompt).toContain('"event":"check_started"');
+    expect(prompt).toContain('"method":"browser"');
+    expect(prompt).toContain('Require method on every new check: "browser", "http", or "command"');
+    expect(prompt).toContain("nonsecret command output under the attempt diagnostics directory");
+    expect(prompt).toContain("Before completing each browser check");
+    expect(prompt).toContain("browser video and screenshot");
+    expect(prompt).toContain("diagnostics/backend-network-requests.jsonl");
+    expect(prompt).toContain("For command checks, list the relative paths");
     expect(prompt).toContain('"event":"check_completed"');
-    expect(prompt).toContain("Leave the evidence array empty");
+    expect(prompt).toContain("For browser and HTTP checks, leave the evidence array empty");
     expect(prompt).toContain("record only its final result, not superseded preliminary blockers");
     expect(prompt).toContain(
       "Do not create failed or blocked checks for diagnostics deterministically confirmed as unrelated",

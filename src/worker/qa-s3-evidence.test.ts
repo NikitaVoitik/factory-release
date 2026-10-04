@@ -3,11 +3,13 @@ import { createServer } from "node:http";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { S3Client } from "@aws-sdk/client-s3";
 import { afterEach, expect, it, vi } from "vitest";
 import * as v from "valibot";
 import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launcher.ts";
 import { finalizeQaArtifacts, parseQaArtifactManifest } from "./qa-artifacts.ts";
 import { parseQaReport, parseQaS3ManifestRef } from "./qa-report.ts";
+import { S3QaEvidenceVerifier } from "./qa-evidence-verifier.ts";
 import { runQaWorker } from "./qa-worker.ts";
 
 const directories: string[] = [];
@@ -249,6 +251,172 @@ it.each([
   }
 });
 /* eslint-enable vitest/no-conditional-expect */
+
+const hash = (bytes: Buffer): string => createHash("sha256").update(bytes).digest("hex");
+
+const validReceipt = JSON.stringify({
+  startedAt: "2026-04-20T10:00:10Z",
+  finishedAt: "2026-04-20T10:00:20Z",
+});
+
+it.each([
+  { name: "valid ordered timestamps", body: validReceipt + "\n", valid: true },
+  { name: "malformed JSON", body: "not JSON, not a request receipt\n", valid: false },
+  { name: "missing finish", body: '{"startedAt":"2026-04-20T10:00:10Z"}\n', valid: false },
+  {
+    name: "invalid timestamps",
+    body: '{"startedAt":"invalid","finishedAt":"invalid"}\n',
+    valid: false,
+  },
+  {
+    name: "reversed timestamps",
+    body: '{"startedAt":"2026-04-20T10:00:20Z","finishedAt":"2026-04-20T10:00:10Z"}\n',
+    valid: false,
+  },
+  {
+    name: "stale receipt",
+    body: '{"startedAt":"2026-04-20T09:59:59Z","finishedAt":"2026-04-20T10:00:10Z"}\n',
+    valid: false,
+  },
+  {
+    name: "future receipt",
+    body: '{"startedAt":"2026-04-20T10:00:10Z","finishedAt":"2026-04-20T10:01:01Z"}\n',
+    valid: false,
+  },
+  {
+    name: "valid receipt followed by malformed line",
+    body: validReceipt + "\nnot JSON\n",
+    valid: false,
+  },
+  { name: "unrelated derived file", body: validReceipt + "\n", valid: false, unrelated: true },
+] as const)(
+  "independently verifies hash-valid HTTP receipt content over S3: $name",
+  async (scenario) => {
+    const body = Buffer.from(scenario.body);
+
+    const path = `diagnostics/backend-network-check-${createHash("sha256")
+      .update("unrelated" in scenario ? "other" : "http")
+      .digest("hex")}.jsonl`;
+
+    const check = {
+      checkId: "http",
+      name: "Backend check",
+      method: "http",
+      status: "passed",
+      expected: "Request succeeds",
+      observed: "Request succeeded",
+      evidence: [],
+      startedAt: "2026-04-20T10:00:00Z",
+      completedAt: "2026-04-20T10:01:00Z",
+    };
+
+    const evidence = { status: "complete", warnings: [] };
+    const verdict = { outcome: "passed", summary: "QA passed.", blockingReason: null };
+    const { evidence: _paths, ...packagedCheck } = check;
+
+    const json = Buffer.from(
+      JSON.stringify({
+        schemaVersion: 1,
+        task: { id: "task-1" },
+        attempt: { id: "attempt-1" },
+        verdict,
+        repositories: [],
+        checks: [{ ...packagedCheck, evidenceIds: ["network-001"] }],
+        evidence,
+      }),
+    );
+
+    const markdown = Buffer.from("QA passed.");
+
+    const manifest = Buffer.from(
+      JSON.stringify({
+        schemaVersion: 1,
+        taskId: "task-1",
+        attemptId: "attempt-1",
+        generatedAt: check.completedAt,
+        artifacts: [
+          {
+            id: "network-001",
+            kind: "network",
+            path,
+            bytes: body.length,
+            sha256: hash(body),
+            createdAt: check.completedAt,
+            capturedAt: [check.completedAt],
+          },
+        ],
+        reportFiles: {
+          "report.json": { bytes: json.length, sha256: hash(json) },
+          "report.md": { bytes: markdown.length, sha256: hash(markdown) },
+        },
+      }),
+    );
+
+    const prefix = `qa/task-1/attempt-1/${hash(manifest)}-11111111-1111-4111-8111-111111111111/`;
+
+    const objects = new Map([
+      [`/private-evidence/${prefix}manifest.json`, manifest],
+      [`/private-evidence/${prefix}report.json`, json],
+      [`/private-evidence/${prefix}report.md`, markdown],
+      [`/private-evidence/${prefix}${path}`, body],
+    ]);
+
+    const server = createServer((request, response) => {
+      const data = objects.get(decodeURIComponent((request.url ?? "").split("?")[0] ?? ""));
+
+      if (request.method !== "GET" || !data) {
+        response.writeHead(404).end();
+
+        return;
+      }
+
+      response.writeHead(200, { "content-length": data.length }).end(data);
+    });
+
+    servers.push(server);
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    const address = server.address();
+
+    if (!address || !(address instanceof Object)) {
+      throw new Error("Missing fake S3 address");
+    }
+
+    const client = new S3Client({
+      region: "us-east-1",
+      endpoint: `http://127.0.0.1:${address.port}`,
+      forcePathStyle: true,
+      credentials: { accessKeyId: "offline-access-key", secretAccessKey: "offline-secret-key" },
+    });
+
+    try {
+      const report = parseQaReport(
+        JSON.stringify({
+          ...verdict,
+          repositories: [],
+          checks: [check],
+          evidencePackage: {
+            ...evidence,
+            manifestRef: {
+              bucket: "private-evidence",
+              key: `${prefix}manifest.json`,
+              sha256: hash(manifest),
+            },
+          },
+        }),
+      );
+
+      expect(
+        await new S3QaEvidenceVerifier("private-evidence", client).verify(
+          "task-1",
+          "attempt-1",
+          report,
+        ),
+      ).toBe(scenario.valid);
+    } finally {
+      client.destroy();
+    }
+  },
+);
 
 it("retains local evidence delivery by default", async () => {
   const directory = await mkdtemp(join(tmpdir(), "qa-local-"));

@@ -6,6 +6,8 @@ import { digestStream } from "../stream-integrity.ts";
 import {
   QA_EVIDENCE_MAX_METADATA_BYTES,
   assessQaEvidence,
+  backendReceiptsPath,
+  isBackendReceiptForCheck,
   parseQaArtifactManifest,
   type QaArtifactManifest,
 } from "./qa-artifacts.ts";
@@ -120,6 +122,38 @@ export class S3QaEvidenceVerifier implements QaEvidenceVerifier {
     for (const file of manifest.artifacts) {
       // Manifest parsing has already rejected traversal, duplicate paths and
       // unbounded files. Verify the bytes, not just S3 metadata.
+      const httpChecks = report.checks.filter(
+        (check) => check.method === "http" && backendReceiptsPath(check) === file.path,
+      );
+
+      if (httpChecks.length > 0) {
+        // Derived receipt files are small (the producer bounds its journal).
+        // Hash agreement alone cannot establish same-check receipt timing.
+        // eslint-disable-next-line no-await-in-loop -- bounded independent receipt read
+        const contents = await this.getBounded(
+          artifactPrefix + file.path,
+          Math.min(file.bytes, QA_EVIDENCE_MAX_METADATA_BYTES),
+        );
+
+        if (!contents || contents.length !== file.bytes || digest(contents) !== file.sha256) {
+          return false;
+        }
+
+        const lines = contents
+          .toString("utf8")
+          .split("\n")
+          .filter((line) => line.trim() !== "");
+
+        if (
+          lines.length === 0 ||
+          !httpChecks.every((check) => lines.every((line) => isBackendReceiptForCheck(line, check)))
+        ) {
+          return false;
+        }
+
+        continue;
+      }
+
       // eslint-disable-next-line no-await-in-loop -- each file has an independent bounded read
       if (!(await this.matches(artifactPrefix + file.path, file))) {
         return false;
