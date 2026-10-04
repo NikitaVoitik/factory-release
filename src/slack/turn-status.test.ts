@@ -72,8 +72,11 @@ it("shares one placeholder when progress calls overlap", async () => {
       "/chat.update",
       "/chat.update",
     ]);
-    expect(requests[1]?.fields).toMatchObject({ ts: "1.001", text: "⏳ *analyst* is working…" });
-    expect(requests[2]?.fields).toMatchObject({ ts: "1.001", text: "Final answer" });
+    expect(requests[1]?.fields).toMatchObject({
+      ts: "1.001",
+      markdown_text: "⏳ **analyst** is working…",
+    });
+    expect(requests[2]?.fields).toMatchObject({ ts: "1.001", markdown_text: "Final answer" });
   });
 });
 
@@ -91,7 +94,7 @@ it("replaces choosing and named progress with the final answer, then posts fresh
         fields: {
           channel: "C1",
           thread_ts: "10.001",
-          text: "⏳ Choosing an agent…",
+          markdown_text: "⏳ Choosing an agent…",
         },
       },
       {
@@ -99,7 +102,7 @@ it("replaces choosing and named progress with the final answer, then posts fresh
         fields: {
           channel: "C1",
           ts: "1.001",
-          text: "⏳ *analyst* is working…",
+          markdown_text: "⏳ **analyst** is working…",
         },
       },
       {
@@ -107,7 +110,7 @@ it("replaces choosing and named progress with the final answer, then posts fresh
         fields: {
           channel: "C1",
           ts: "1.001",
-          text: "Final answer",
+          markdown_text: "Final answer",
         },
       },
       {
@@ -115,7 +118,7 @@ it("replaces choosing and named progress with the final answer, then posts fresh
         fields: {
           channel: "C1",
           thread_ts: "10.001",
-          text: "⏳ *analyst* is working…",
+          markdown_text: "⏳ **analyst** is working…",
         },
       },
       {
@@ -123,7 +126,7 @@ it("replaces choosing and named progress with the final answer, then posts fresh
         fields: {
           channel: "C1",
           ts: "4.001",
-          text: "Continuation answer",
+          markdown_text: "Continuation answer",
         },
       },
     ]);
@@ -142,7 +145,7 @@ it.each([null, "analyst"])(
       await status.showProgress({ ...thread, agentName });
       await status.postReply({ ...thread, text: "Turn failed" });
       expect(requests.map(({ method }) => method)).toEqual(["/chat.postMessage", "/chat.update"]);
-      expect(requests[1]?.fields).toMatchObject({ ts: "1.001", text: "Turn failed" });
+      expect(requests[1]?.fields).toMatchObject({ ts: "1.001", markdown_text: "Turn failed" });
     });
   },
 );
@@ -167,12 +170,12 @@ it.each(["post", "update"])(
             ? ["/chat.postMessage", "/chat.postMessage"]
             : ["/chat.postMessage", "/chat.update", "/chat.postMessage"],
         );
-        expect(requests.at(-1)?.fields).toMatchObject({ text: "Final answer" });
+        expect(requests.at(-1)?.fields).toMatchObject({ markdown_text: "Final answer" });
       },
       ({ method, fields }) =>
         failure === "post"
-          ? method === "/chat.postMessage" && fields.text === "⏳ Choosing an agent…"
-          : method === "/chat.update" && fields.text === "⏳ *analyst* is working…",
+          ? method === "/chat.postMessage" && fields.markdown_text === "⏳ Choosing an agent…"
+          : method === "/chat.update" && fields.markdown_text === "⏳ **analyst** is working…",
     );
   },
 );
@@ -192,7 +195,10 @@ it("rejects an uncertain final update without replay; a later failure notice is 
         "/chat.update",
         "/chat.postMessage",
       ]);
-      expect(requests[2]?.fields).toMatchObject({ thread_ts: "10.001", text: "Turn failed" });
+      expect(requests[2]?.fields).toMatchObject({
+        thread_ts: "10.001",
+        markdown_text: "Turn failed",
+      });
     },
     ({ method }) => method === "/chat.update",
   );
@@ -225,7 +231,7 @@ it("keeps placeholders separate by channel and thread, and delegates replies wit
     await status.postReply({ ...thread, text: "Untracked reply" });
     expect(requests[6]).toMatchObject({
       method: "/chat.postMessage",
-      fields: { thread_ts: "10.001", text: "Untracked reply" },
+      fields: { thread_ts: "10.001", markdown_text: "Untracked reply" },
     });
   });
 });

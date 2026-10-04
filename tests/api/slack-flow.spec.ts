@@ -235,7 +235,11 @@ test("Slack selects once, saves the real session boundary and resumes it after c
     expect(sessions.get(sessionRef)?.version).toBe(2);
     expect(store.list()[0]?.sessionRef).toBe(binding.sessionRef);
     expect(
-      replies.map((reply) => [reply.get("channel"), reply.get("thread_ts"), reply.get("text")]),
+      replies.map((reply) => [
+        reply.get("channel"),
+        reply.get("thread_ts"),
+        reply.get("markdown_text"),
+      ]),
     ).toEqual([
       ["C123", "100.000001", "FIRST_REPLY"],
       ["C123", "100.000001", "RESUMED_REPLY"],

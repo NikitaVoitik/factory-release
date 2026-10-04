@@ -60,7 +60,7 @@ export class SlackClient {
     const message = await this.client.chat.postMessage({
       channel: reply.channelId,
       thread_ts: reply.threadTs,
-      text: reply.text,
+      markdown_text: reply.text,
       unfurl_links: false,
       unfurl_media: false,
     });
@@ -79,7 +79,7 @@ export class SlackClient {
     await this.client.chat.update({
       channel: message.channelId,
       ts: message.ts,
-      text: message.text,
+      markdown_text: message.text,
     });
   }
 }

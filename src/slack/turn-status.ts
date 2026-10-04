@@ -22,7 +22,7 @@ export class SlackTurnStatus {
     const text =
       progress.agentName === null
         ? "⏳ Choosing an agent…"
-        : `⏳ *${progress.agentName}* is working…`;
+        : `⏳ **${progress.agentName}** is working…`;
 
     const existing = this.pending.get(key);
 

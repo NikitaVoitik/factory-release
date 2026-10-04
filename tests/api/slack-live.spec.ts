@@ -49,7 +49,7 @@ test("fake Slack delivers real Jev selections and real Codex saved-session repli
         const ts = `100.${String(replies.length + 100).padStart(6, "0")}`;
         replies.push(params);
         messageByTs.set(ts, params);
-        statusTexts.push(params.get("text") ?? "");
+        statusTexts.push(params.get("markdown_text") ?? "");
         response.setHeader("content-type", "application/json");
         response.end(JSON.stringify({ ok: true, ts, channel: "C123" }));
       } else if (path === "/slack/chat.update") {
@@ -64,8 +64,8 @@ test("fake Slack delivers real Jev selections and real Codex saved-session repli
           return;
         }
 
-        message.set("text", params.get("text") ?? "");
-        statusTexts.push(params.get("text") ?? "");
+        message.set("markdown_text", params.get("markdown_text") ?? "");
+        statusTexts.push(params.get("markdown_text") ?? "");
         response.end(JSON.stringify({ ok: true, ts, channel: "C123" }));
       } else if (path.startsWith("/sessions/") && request.method === "PUT") {
         objects.set(path, await buffer(request));
@@ -200,7 +200,7 @@ test("fake Slack delivers real Jev selections and real Codex saved-session repli
     expect(first?.agentName).toBe("software");
     expect(first?.sessionRef).toBeTruthy();
     expect(first?.state).toBe("idle");
-    expect(replies[0]?.get("text")?.trim()).toBeTruthy();
+    expect(replies[0]?.get("markdown_text")?.trim()).toBeTruthy();
     router.accept({
       ...initial,
       initialMention: false,
@@ -209,7 +209,7 @@ test("fake Slack delivers real Jev selections and real Codex saved-session repli
       text: `Analyze this synthetic survey: option A received 12 votes and option B received 7 votes. Identify the option with more votes and its margin. Remember this exact marker for my next message: ${marker}. Reply A_BY_5 and nothing else now.`,
     });
     await router.drain();
-    expect(replies[1]?.get("text")).toBe("A_BY_5");
+    expect(replies[1]?.get("markdown_text")).toBe("A_BY_5");
     router.accept({
       ...initial,
       initialMention: false,
@@ -221,7 +221,7 @@ test("fake Slack delivers real Jev selections and real Codex saved-session repli
     const resumed = threads.list().find((binding) => binding.threadTs === initial.threadTs);
     expect(resumed?.sessionRef).toBe(first?.sessionRef);
     expect(sessions.get(v.parse(v.string(), resumed?.sessionRef))?.version).toBe(3);
-    expect(replies[2]?.get("text")).toBe(marker);
+    expect(replies[2]?.get("markdown_text")).toBe(marker);
     expect(selections).toEqual(["software"]);
 
     router.accept({
@@ -233,7 +233,7 @@ test("fake Slack delivers real Jev selections and real Codex saved-session repli
     });
     await router.drain();
     expect(selections).toEqual(["software", "qa"]);
-    expect(replies[3]?.get("text")).toContain("QA conversation — no checks run.");
+    expect(replies[3]?.get("markdown_text")).toContain("QA conversation — no checks run.");
     expect(new TaskStore(database).getQueuedEntries()).toEqual([]);
     expect(replies.map((reply) => reply.get("channel"))).toEqual(["C123", "C123", "C123", "C123"]);
     expect(replies.map((reply) => reply.get("thread_ts"))).toEqual([
@@ -249,7 +249,7 @@ test("fake Slack delivers real Jev selections and real Codex saved-session repli
         (statusText) => statusText.includes("qa") && statusText.includes("is working"),
       ),
     ).toBe(true);
-    expect(replies.every((reply) => !reply.get("text")?.startsWith("⏳"))).toBe(true);
+    expect(replies.every((reply) => !reply.get("markdown_text")?.startsWith("⏳"))).toBe(true);
 
     await testInfo.attach("live-slack-codex-receipt.json", {
       body: JSON.stringify(
@@ -270,7 +270,7 @@ test("fake Slack delivers real Jev selections and real Codex saved-session repli
           statusTexts,
           replies: replies.map((reply) => ({
             threadTs: reply.get("thread_ts"),
-            text: reply.get("text"),
+            text: reply.get("markdown_text"),
           })),
         },
         null,

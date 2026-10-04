@@ -52,7 +52,7 @@ test("Slack shows progress before completion and replaces it with the saved repl
     void (async () => {
       const method = new URL(request.url ?? "/", "http://fixture").pathname;
       const params = new URLSearchParams(await text(request));
-      calls.push({ method, text: params.get("text"), ts: params.get("ts") });
+      calls.push({ method, text: params.get("markdown_text"), ts: params.get("ts") });
       response.setHeader("content-type", "application/json");
 
       if (method === "/chat.postMessage") {
@@ -75,10 +75,10 @@ test("Slack shows progress before completion and replaces it with the saved repl
           return;
         }
 
-        message.set("text", params.get("text") ?? "");
+        message.set("markdown_text", params.get("markdown_text") ?? "");
         response.end(JSON.stringify({ ok: true, channel: "C123", ts }));
 
-        if (params.get("text")?.includes("is working")) {
+        if (params.get("markdown_text")?.includes("is working")) {
           workingUpdated.resolve();
         } else {
           const binding = threads.get(initial);
@@ -128,17 +128,17 @@ test("Slack shows progress before completion and replaces it with the saved repl
     router.start();
     router.accept(initial);
     await firstPosted.promise;
-    expect([...messages.values()][0]?.get("text")).toContain("Choosing an agent");
+    expect([...messages.values()][0]?.get("markdown_text")).toContain("Choosing an agent");
     expect(executionCalls).toBe(0);
     selection.resolve("analyst");
     await workingUpdated.promise;
     await executing.promise;
     expect(messages.size).toBe(1);
-    expect([...messages.values()][0]?.get("text")).toContain("analyst");
+    expect([...messages.values()][0]?.get("markdown_text")).toContain("analyst");
     expect(threads.get(initial)?.incorporatedTs).toBeNull();
     firstTurn.resolve({ sessionRef: "saved-session", reply: "First saved answer" });
     await router.drain();
-    expect([...messages.values()][0]?.get("text")).toBe("First saved answer");
+    expect([...messages.values()][0]?.get("markdown_text")).toBe("First saved answer");
 
     router.accept({
       ...initial,
@@ -148,12 +148,12 @@ test("Slack shows progress before completion and replaces it with the saved repl
       text: "Follow up",
     });
     await followupPosted.promise;
-    expect([...messages.values()][1]?.get("text")).toContain("analyst");
-    expect([...messages.values()][1]?.get("text")).toContain("is working");
+    expect([...messages.values()][1]?.get("markdown_text")).toContain("analyst");
+    expect([...messages.values()][1]?.get("markdown_text")).toContain("is working");
     expect(selectionCalls).toBe(1);
     secondTurn.resolve({ sessionRef: "saved-session", reply: "Second saved answer" });
     await router.drain();
-    expect([...messages.values()].map((message) => message.get("text"))).toEqual([
+    expect([...messages.values()].map((message) => message.get("markdown_text"))).toEqual([
       "First saved answer",
       "Second saved answer",
     ]);
@@ -179,7 +179,7 @@ test("Slack shows progress before completion and replaces it with the saved repl
           boundaries: "real router/SQLite/Slack SDK; local HTTP and controlled turn fixtures",
           calls,
           stateAtReply,
-          finalMessages: [...messages.values()].map((message) => message.get("text")),
+          finalMessages: [...messages.values()].map((message) => message.get("markdown_text")),
           selectionCalls,
         },
         null,
@@ -274,7 +274,7 @@ test("a stalled progress request is aborted and does not prevent selection or ex
     expect(executed).toBe(true);
     expect(errors).toHaveLength(1);
     expect(errors[0]).toContain("timeout");
-    expect(calls.map((call) => call.get("text"))).toEqual([
+    expect(calls.map((call) => call.get("markdown_text"))).toEqual([
       "⏳ Choosing an agent…",
       "Saved answer after progress abort",
     ]);

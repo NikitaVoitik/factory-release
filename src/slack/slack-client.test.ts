@@ -51,7 +51,7 @@ it("posts a threaded reply through Slack's HTTP contract and surfaces rejection"
     expect(Object.fromEntries(fields)).toMatchObject({
       channel: "C1",
       thread_ts: "1.001",
-      text: "https://public.example/report",
+      markdown_text: "https://public.example/report",
       unfurl_links: "false",
       unfurl_media: "false",
     });
