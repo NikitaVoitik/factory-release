@@ -1,5 +1,8 @@
-import { access, readFile } from "node:fs/promises";
-import { isAbsolute } from "node:path";
+import { execFile } from "node:child_process";
+import { access, mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as v from "valibot";
 import type { QaWorkerProcessInput } from "../../dispatcher/local-qa-process-launcher.ts";
@@ -10,6 +13,61 @@ import type { ResolvedRuntime, RuntimePolicy } from "../runtime-policy.ts";
 
 describe("CodexStructuredQaAdapter", () => {
   afterEach(() => vi.unstubAllEnvs());
+
+  // Failure inventory: disabling an absent server creates an invalid transport;
+  // inherited servers stay enabled; staging loses its authenticated transport.
+  // The native CLI owns parsing, without credentials, server startup or model turns.
+  it.skipIf(process.env.FACTORY_CODEX_CONFIG_PROOF !== "1").each([
+    { backend: "local", secretsFile: "/synthetic/secrets.env", enabled: false },
+    { backend: "staging", secretsFile: undefined, enabled: false },
+    { backend: "staging", secretsFile: "/synthetic/secrets.env", enabled: true },
+  ] as const)(
+    "loads native Codex configuration for $backend with tool enabled=$enabled",
+    async ({ backend, secretsFile, enabled }) => {
+      const root = await mkdtemp(join(tmpdir(), "qa-codex-config-"));
+
+      try {
+        vi.stubEnv("PLAYWRIGHT_MCP_SECRETS_FILE", secretsFile);
+        const runner = new RecordingOutputCommandRunner(passedVerdict());
+
+        const agent = new CodexStructuredQaAdapter(
+          new RecordingWorkspaceResolver(),
+          new StaticRuntimePolicy(),
+          "QA",
+          "codex",
+          undefined,
+          undefined,
+          { enabled: [], disabled: [] },
+          runner,
+          async () => PASSED_JOURNAL,
+        );
+
+        await agent.run({ ...qaInput(), runtimeSelection: { client: "local", backend } });
+        const args = runner.calls[0]?.args ?? [];
+
+        const overrides = args.flatMap((arg, index) =>
+          arg === "--config" ? ["--config", args[index + 1] ?? ""] : [],
+        );
+
+        const result = await promisify(execFile)("codex", ["mcp", "list", "--json", ...overrides], {
+          env: { PATH: process.env.PATH, HOME: root, CODEX_HOME: root },
+          timeout: 10_000,
+        });
+
+        const registry = v.parse(
+          v.array(v.object({ name: v.string(), enabled: v.boolean() })),
+          JSON.parse(result.stdout),
+        );
+
+        expect(registry.find((server) => server.name === "backend_requests")).toEqual({
+          name: "backend_requests",
+          enabled,
+        });
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("prepares repositories and invokes Codex with QA MCP overrides", async () => {
     vi.stubEnv("PLAYWRIGHT_MCP_SECRETS_FILE", undefined);
@@ -64,6 +122,10 @@ describe("CodexStructuredQaAdapter", () => {
           "mcp_servers.context7.enabled=false",
           "--config",
           'approval_policy="never"',
+          "--config",
+          `mcp_servers.backend_requests.command=${JSON.stringify(process.execPath)}`,
+          "--config",
+          `mcp_servers.backend_requests.args=${JSON.stringify([join(import.meta.dirname, "..", "backend-requests-mcp.ts")])}`,
           "--config",
           "mcp_servers.backend_requests.enabled=false",
           "-",

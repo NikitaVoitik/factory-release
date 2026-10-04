@@ -26,6 +26,17 @@ export interface QaAgent {
   run(input: QaAgentInput): Promise<QaAgentReport>;
 }
 
+/** Only fixed, code-owned descriptions may cross the report boundary. */
+export class QaAgentFailure extends Error {
+  constructor(stage: "invocation" | "report") {
+    super(
+      stage === "invocation"
+        ? "The QA agent invocation failed before producing a reply. Check the Codex configuration and execution environment."
+        : "The QA agent reply or check journal could not be validated.",
+    );
+  }
+}
+
 export interface QaWorkerDependencies {
   readonly agent: QaAgent;
   readonly fetch: typeof fetch;
@@ -46,8 +57,12 @@ export async function runQaWorker(
   try {
     const { authorization: _authorization, ...agentInput } = input;
     verdict = await dependencies.agent.run(agentInput);
-  } catch {
-    verdict = createBlockedQaReport("The QA agent failed before producing a valid report.");
+  } catch (error) {
+    verdict = createBlockedQaReport(
+      error instanceof QaAgentFailure
+        ? error.message
+        : "The QA agent failed before producing a valid report.",
+    );
   }
 
   let deliveryReport: QaReport | undefined;

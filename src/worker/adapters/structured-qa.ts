@@ -15,7 +15,7 @@ import {
   type QaWorkspaceResolver,
 } from "../product-workspace-resolver.ts";
 import { SpawnCommandRunner, type OutputCommandRunner } from "../command-runner.ts";
-import type { QaAgent } from "../qa-worker.ts";
+import { QaAgentFailure, type QaAgent } from "../qa-worker.ts";
 import { prepareQaArtifactDirectory } from "../qa-artifacts.ts";
 import { qaModeForTask } from "../qa-mode.ts";
 import {
@@ -137,6 +137,7 @@ export class CodexStructuredQaAdapter implements QaAgent {
       : "Direct staging backend request tool: unavailable for this runtime or credential configuration. Never read secret files to replace it.";
 
     let report: QaAgentReport;
+    let stage: "invocation" | "report" = "invocation";
 
     try {
       // A resident session supplies execution; workspace, evidence and report
@@ -172,14 +173,17 @@ export class CodexStructuredQaAdapter implements QaAgent {
         ],
       });
 
+      stage = "report";
       const journal = await this.readJournal(input.artifactDirectory);
       report = assembleQaReport(parseQaFinalVerdict(output), journal, []);
-    } catch (error) {
+    } catch {
+      const failure = new QaAgentFailure(stage);
+
       if (this.invoke) {
-        throw error;
+        throw failure;
       }
 
-      report = createBlockedQaReport("The QA agent failed before producing a valid report.");
+      report = createBlockedQaReport(failure.message);
     }
 
     const revisions = await this.readRepositoryRevisions(prepared);
@@ -290,14 +294,20 @@ function factoryBackendRequestMcpOverrides(
   secretsFile: string | undefined,
   artifactDirectory: string,
 ): string[] {
+  // Codex validates transport even for disabled entries. Always define our
+  // transport, including when the base registry has no backend_requests server.
+  const transport = [
+    `mcp_servers.backend_requests.command=${JSON.stringify(process.execPath)}`,
+    `mcp_servers.backend_requests.args=${JSON.stringify([BACKEND_REQUESTS_MCP_PATH])}`,
+  ];
+
   if (!configured || !secretsFile) {
-    return ["mcp_servers.backend_requests.enabled=false"];
+    return [...transport, "mcp_servers.backend_requests.enabled=false"];
   }
 
   return [
     "mcp_servers.backend_requests.enabled=true",
-    `mcp_servers.backend_requests.command=${JSON.stringify(process.execPath)}`,
-    `mcp_servers.backend_requests.args=${JSON.stringify([BACKEND_REQUESTS_MCP_PATH])}`,
+    ...transport,
     'mcp_servers.backend_requests.default_tools_approval_mode="approve"',
     `mcp_servers.backend_requests.env.FACTORY_QA_BACKEND_URL=${JSON.stringify(apiUrl)}`,
     `mcp_servers.backend_requests.env.FACTORY_QA_BACKEND_SECRETS_FILE=${JSON.stringify(secretsFile)}`,
