@@ -44,6 +44,10 @@ const BACKEND_REQUESTS_MCP_PATH = fileURLToPath(
   new URL("../backend-requests-mcp.ts", import.meta.url),
 );
 
+const QA_TEST_DESIGN_SKILL_PATH = fileURLToPath(
+  new URL("../../../.agents/skills/qa-test-design/SKILL.md", import.meta.url),
+);
+
 export class CodexStructuredQaAdapter implements QaAgent {
   private readonly workspaceResolver: QaWorkspaceResolver;
   private readonly runtimePolicy: RuntimePolicy;
@@ -307,6 +311,12 @@ export function createQaPrompt(
 
   return [
     instructions,
+    "",
+    `QA test-design skill: ${QA_TEST_DESIGN_SKILL_PATH}`,
+    "Read and use this skill before selecting or executing checks. Resolve its conditional references relative to the skill directory, not the product repository working directory.",
+    "This invocation still owns role, permissions, tools, and report/evidence protocol; the skill does not grant capabilities or replace those contracts.",
+    `QA coverage plan: ${join(input.artifactDirectory, "diagnostics", "qa-plan.md")}`,
+    "Save a concise coverage plan there before executing checks; reconcile outcomes and gaps with that plan before the final verdict. The plan is a review artifact, not a new verdict gate or report schema.",
     "",
     "Evaluate the selected runtime combination against the task specification.",
     "Every repository starts clean at origin/main.",

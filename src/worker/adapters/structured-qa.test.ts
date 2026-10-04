@@ -1,4 +1,6 @@
-import { access } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
+import { isAbsolute } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as v from "valibot";
 import type { QaWorkerProcessInput } from "../../dispatcher/local-qa-process-launcher.ts";
@@ -69,6 +71,26 @@ describe("CodexStructuredQaAdapter", () => {
         ],
       }),
     ]);
+    const prompt = commandRunner.calls.find((call) => call.executable !== "git")?.input;
+    const skillPath = prompt?.match(/^QA test-design skill: (.+)$/mu)?.[1] ?? "";
+    expect(isAbsolute(skillPath)).toBe(true);
+    expect(skillPath).toBe(
+      fileURLToPath(new URL("../../../.agents/skills/qa-test-design/SKILL.md", import.meta.url)),
+    );
+    await expect(readFile(skillPath, "utf8")).resolves.toMatch(/^# QA test design/mu);
+    expect(prompt).toContain("Read and use this skill before selecting or executing checks");
+    expect(prompt).toContain("Resolve its conditional references relative to the skill directory");
+    expect(prompt).toContain(
+      "QA coverage plan: /artifacts/task-task-1/attempt-qa-attempt-1/diagnostics/qa-plan.md",
+    );
+    expect(prompt).toContain("Save a concise coverage plan there before executing checks");
+    expect(prompt).toContain("reconcile outcomes and gaps with that plan before the final verdict");
+    expect(prompt).toContain(
+      "The plan is a review artifact, not a new verdict gate or report schema",
+    );
+    expect(prompt).toContain(
+      "This invocation still owns role, permissions, tools, and report/evidence protocol",
+    );
     expect(runtimePolicy.selections).toEqual([{ client: "local", backend: "staging" }]);
     expect((await agent.run(qaInput())).repositories).toHaveLength(9);
   });
