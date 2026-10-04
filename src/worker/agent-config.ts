@@ -73,7 +73,7 @@ export async function loadAgentConfig(
     throw new Error(`Invalid agent name: ${name}`);
   }
 
-  const path = join(root, `${name}.json`);
+  const path = join(root, name, "config.json");
 
   return parseAgentConfigSnapshot(name, await readFile(path, "utf8"));
 }

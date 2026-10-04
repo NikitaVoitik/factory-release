@@ -63,8 +63,7 @@ COPY --from=runtime-tools --chown=0:0 /opt/runtime-tools/gh /usr/local/bin/
 COPY --from=dependencies /app/node_modules ./node_modules
 COPY package.json ./
 COPY src ./src
-COPY agents/*.json ./agents/
-COPY guidance ./guidance
+COPY agents ./agents
 
 # Mount a persistent volume here. Do not keep the authoritative DB in the image.
 RUN mkdir -p /var/lib/factory /home/node/.codex /home/node/.config/gh \

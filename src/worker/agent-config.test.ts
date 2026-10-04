@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -17,6 +17,9 @@ afterEach(async () => {
 async function configDirectory(): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), "factory-agent-config-"));
   directories.push(directory);
+  await Promise.all(
+    ["analyst", "writer", "qa", "software", "reviewer"].map((name) => mkdir(join(directory, name))),
+  );
 
   return directory;
 }
@@ -42,9 +45,9 @@ it("loads the selected agent setup anew for each invocation", async () => {
   const directory = await configDirectory();
   const config = setup();
 
-  await writeFile(join(directory, "analyst.json"), JSON.stringify(config));
+  await writeFile(join(directory, "analyst/config.json"), JSON.stringify(config));
   await writeFile(
-    join(directory, "writer.json"),
+    join(directory, "writer/config.json"),
     JSON.stringify({
       ...setup(),
       instructions: "Writing assistant.",
@@ -69,7 +72,7 @@ it("loads the selected agent setup anew for each invocation", async () => {
 
   config.codex.model = "gpt-5.1";
   config.instructions = "Updated instructions.";
-  await writeFile(join(directory, "analyst.json"), JSON.stringify(config));
+  await writeFile(join(directory, "analyst/config.json"), JSON.stringify(config));
 
   expect((await loadAgentConfig("analyst", directory)).codex.model).toBe("gpt-5.1");
   expect(runningInvocation.codex.model).toBe("gpt-5");
@@ -78,9 +81,9 @@ it("loads the selected agent setup anew for each invocation", async () => {
 
 it("validates a saved conversation setup independently of later file edits", async () => {
   const directory = await configDirectory();
-  await writeFile(join(directory, "analyst.json"), JSON.stringify(setup()));
+  await writeFile(join(directory, "analyst/config.json"), JSON.stringify(setup()));
   const original = await loadAgentConfig("analyst", directory);
-  await writeFile(join(directory, "analyst.json"), "{");
+  await writeFile(join(directory, "analyst/config.json"), "{");
 
   expect(parseAgentConfigSnapshot("analyst", JSON.stringify(original))).toEqual(original);
   expect(() =>
@@ -200,7 +203,7 @@ it.each([
 ])("rejects %s before launching Codex", async (_scenario, contents) => {
   const directory = await configDirectory();
 
-  await writeFile(join(directory, "qa.json"), contents);
+  await writeFile(join(directory, "qa/config.json"), contents);
   await expect(loadAgentConfig("qa", directory)).rejects.toThrow(
     /Invalid|Expected|enables and disables|requires|not supported/u,
   );
@@ -209,7 +212,7 @@ it.each([
 it("keeps QA and software completion contracts indivisible and rejects unavailable invocations", async () => {
   const directory = await configDirectory();
   await writeFile(
-    join(directory, "qa.json"),
+    join(directory, "qa/config.json"),
     JSON.stringify({
       ...setup(),
       instructions: undefined,
@@ -220,7 +223,7 @@ it("keeps QA and software completion contracts indivisible and rejects unavailab
     }),
   );
   await writeFile(
-    join(directory, "software.json"),
+    join(directory, "software/config.json"),
     JSON.stringify({
       ...setup(),
       instructions: undefined,
@@ -232,7 +235,7 @@ it("keeps QA and software completion contracts indivisible and rejects unavailab
     }),
   );
   await writeFile(
-    join(directory, "reviewer.json"),
+    join(directory, "reviewer/config.json"),
     JSON.stringify({
       ...setup(),
       workspace: "product-software",
@@ -258,7 +261,7 @@ it("keeps QA and software completion contracts indivisible and rejects unavailab
 it("allows QA text conversations without weakening the structured evidence contract", async () => {
   const directory = await configDirectory();
   await writeFile(
-    join(directory, "qa.json"),
+    join(directory, "qa/config.json"),
     JSON.stringify({
       ...setup(),
       workspace: "product-qa",

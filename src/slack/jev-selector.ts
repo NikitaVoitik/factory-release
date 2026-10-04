@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, open, readdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as v from "valibot";
-import { loadAgentConfig } from "../worker/agent-config.ts";
+import { loadAgentConfig, type AgentConfig } from "../worker/agent-config.ts";
 import { CodexRuntime, type CodexRuntimeSettings } from "../worker/codex-runtime.ts";
 import { LocalAgentCommand, withLocalAgentEnvironment } from "../worker/local-agent-command.ts";
 
@@ -154,18 +154,30 @@ export class JevSelector {
       this.options.agentConfigRoot || environment.FACTORY_AGENT_CONFIG_ROOT || DEFAULT_CONFIG_ROOT,
     );
 
-    const files = (await readdir(root)).filter((file) => file.endsWith(".json")).toSorted();
+    const directories = (await readdir(root, { withFileTypes: true }))
+      .filter((entry) => entry.isDirectory() && entry.name !== "skills")
+      .map((entry) => entry.name)
+      .toSorted();
 
     const agents = await Promise.all(
-      files.map(async (file) => {
-        const name = file.slice(0, -5);
-        const config = await loadAgentConfig(name, root);
+      directories.map(async (name) => {
+        let config: AgentConfig;
+
+        try {
+          config = await loadAgentConfig(name, root);
+        } catch (error) {
+          if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+            return undefined;
+          }
+
+          throw error;
+        }
 
         if (!config.invocations.conversation) {
           return undefined;
         }
 
-        return { name, description: config.instructions };
+        return { name, description: config.instructions || name };
       }),
     );
 

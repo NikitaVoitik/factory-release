@@ -35,7 +35,7 @@ test("Cloud keeps model pins but refreshes guidance on every conversation turn",
   };
 
   try {
-    await mkdir(configRoot);
+    await mkdir(join(configRoot, "software"), { recursive: true });
     await mkdir(join(guidance, "qa"), { recursive: true });
     await mkdir(join(guidance, "software"), { recursive: true });
     await mkdir(join(guidance, "skills", "design", "references"), { recursive: true });
@@ -51,7 +51,7 @@ test("Cloud keeps model pins but refreshes guidance on every conversation turn",
       "CLOUD_REFERENCE_CONTENT",
     );
     vi.stubEnv("FACTORY_GUIDANCE_ROOT", guidance);
-    await writeFile(join(configRoot, "software.json"), JSON.stringify(config));
+    await writeFile(join(configRoot, "software/config.json"), JSON.stringify(config));
     await writeFile(
       cli,
       `#!/usr/bin/env node
@@ -96,7 +96,7 @@ else if (args[0]==="conversation-create") {
 
     config.codex.model = "gpt-6.1-sol";
     config.codex.reasoningEffort = "high";
-    await writeFile(join(configRoot, "software.json"), JSON.stringify(config));
+    await writeFile(join(configRoot, "software/config.json"), JSON.stringify(config));
     await writeFile(join(guidance, "shared.md"), "SHARED_CURRENT_TWO");
     await writeFile(join(guidance, "software", "playbook.md"), "SOFTWARE_CURRENT_TWO");
 

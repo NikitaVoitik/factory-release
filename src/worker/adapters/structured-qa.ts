@@ -389,7 +389,7 @@ export function createQaPrompt(
                 "- For authenticated browser flows that do not require account isolation, use the supplied default staging QA account.",
               ]
             : [
-                "- For the isolated local backend, do not use the staging QA account. Create a unique local test account through the visible UI with an AgentMail inbox, or use a repository-documented local seed account, and clean up the data you create.",
+                "- The staging QA account and its credentials are not authorized for the isolated local backend.",
               ]),
           "- Use the configured Playwright MCP tools for all browser interaction and evidence. Do not write or run ad hoc browser automation scripts.",
           "- Keep direct API checks separate from browser checks, even when an API is used for supported browser setup.",

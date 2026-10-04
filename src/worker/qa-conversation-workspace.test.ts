@@ -52,8 +52,9 @@ fs.writeFileSync(args[args.indexOf("--output-last-message") + 1], resume ? "Resu
   );
   await chmod(executable, 0o700);
   const qa = await loadAgentConfig("qa");
+  await mkdir(join(root, "qa"));
   await writeFile(
-    join(root, "qa.json"),
+    join(root, "qa/config.json"),
     JSON.stringify({ ...qa, codex: { ...qa.codex, executable } }),
   );
   const deploy = join(root, "qa-deploy");
@@ -157,7 +158,7 @@ it("persists and resumes QA text with private context and rejects another agent 
     expect(await readdir(conversationDirectory)).toEqual(beforeEntries);
 
     // Live role edits must not change an existing conversation's saved setup.
-    await writeFile(join(root, "qa.json"), "{");
+    await writeFile(join(root, "qa/config.json"), "{");
     const resumed = await runner.continue(start.conversationId, "Clarify what you can do", "qa");
     expect(resumed.reply).toBe("Resumed clarification; still not a QA verdict.");
     expect(await readFile(resumed.artifactPath, "utf8")).toBe(resumed.reply);

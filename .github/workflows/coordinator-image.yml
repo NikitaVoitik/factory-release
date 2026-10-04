@@ -3,11 +3,11 @@ name: Coordinator image
 on:
   pull_request:
     paths-ignore:
-      - "guidance/**"
+      - "agents/**/*.md"
   push:
     branches: [main]
     paths-ignore:
-      - "guidance/**"
+      - "agents/**/*.md"
   workflow_dispatch:
 
 permissions:

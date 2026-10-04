@@ -167,8 +167,9 @@ else if (!["reset", "clean", "fetch", "checkout"].includes(args[2])) process.exi
 `,
   );
   await Promise.all([chmod(codex, 0o700), chmod(join(bin, "git"), 0o700)]);
+  await mkdir(join(configRoot, "qa"));
   await writeFile(
-    join(configRoot, "qa.json"),
+    join(configRoot, "qa/config.json"),
     JSON.stringify({
       instructions: "Synthetic offline QA only.",
       workspace: "product-qa",

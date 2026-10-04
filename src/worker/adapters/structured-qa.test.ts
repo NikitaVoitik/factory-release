@@ -295,9 +295,7 @@ describe("CodexStructuredQaAdapter", () => {
       prepared,
     );
 
-    expect(prompt).toContain("do not use the staging QA account");
-    expect(prompt).toContain("Create a unique local test account through the visible UI");
-    expect(prompt).toContain("with an AgentMail inbox");
+    expect(prompt).toMatch(/staging QA account.*not authorized.*local backend/u);
     expect(prompt).not.toContain("use PRODUCT_STAGING_QA_EMAIL and PRODUCT_STAGING_QA_PASSWORD");
   });
 });

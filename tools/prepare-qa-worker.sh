@@ -79,7 +79,7 @@ worker_uid=$(id -u -- "$worker_user") || die "Worker user does not exist."
 worker_home=$(getent passwd "$worker_user" | cut -d: -f6)
 [[ "$worker_home" = /* && -d "$worker_home" ]] || die "Worker needs an existing home directory."
 factory_root=$(realpath -e "$factory_root")
-for file in Dockerfile package.json pnpm-lock.yaml pnpm-workspace.yaml src/worker/reusable-worker-main.ts tools/playwright-mcp.json agents/qa.json; do
+for file in Dockerfile package.json pnpm-lock.yaml pnpm-workspace.yaml src/worker/reusable-worker-main.ts tools/playwright-mcp.json agents/qa/config.json; do
   [[ -f "$factory_root/$file" ]] || die "Factory checkout is incomplete."
 done
 

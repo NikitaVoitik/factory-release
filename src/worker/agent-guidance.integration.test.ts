@@ -19,6 +19,7 @@ import { prepareAgentGuidance } from "./agent-guidance.ts";
 // - global skills disappear when selecting a role;
 // - global/role name collisions silently shadow a skill.
 // - missing optional instructions prevent publishing or using valid skills.
+// - co-located runtime JSON or operator docs become remote agent instructions.
 // Real publisher process + SDK HTTP transport own these contracts. Invocation
 // suites separately protect routing on start/resume, not these storage cases.
 
@@ -94,6 +95,11 @@ async function fixture() {
   }
 
   await edit(files);
+  await edit({
+    "qa/config.json": '{"marker":"RUNTIME_CONFIG_NOT_GUIDANCE"}',
+    "software/config.json": '{"marker":"RUNTIME_CONFIG_NOT_GUIDANCE"}',
+    "README.md": "OPERATOR_DOC_NOT_GUIDANCE",
+  });
 
   return {
     root,
@@ -192,6 +198,8 @@ test("publishing edits refreshes native and Cloud guidance without frozen role t
     expect(cloud).not.toContain("qa/skills/");
     expect(cloud).not.toContain(f.root);
     expect(cloud).not.toContain("LEGACY_ROLE");
+    expect(cloud).not.toContain("RUNTIME_CONFIG_NOT_GUIDANCE");
+    expect(cloud).not.toContain("OPERATOR_DOC_NOT_GUIDANCE");
     expect(f.requests).toEqual([
       "PUT /synthetic-guidance/guidance/current.json?x-id=PutObject",
       "GET /synthetic-guidance/guidance/current.json?x-id=GetObject",
@@ -324,10 +332,10 @@ test("publisher refuses executable files and symlinks before changing S3", async
   const f = await fixture();
 
   try {
-    await writeFile(join(f.source, "script.sh"), "not a guidance file");
+    await writeFile(join(f.source, "skills/common/script.sh"), "not a guidance file");
     expect((await f.publish()).code).not.toBe(0);
     expect(f.requests).toEqual([]);
-    await rm(join(f.source, "script.sh"));
+    await rm(join(f.source, "skills/common/script.sh"));
     const outside = join(f.root, "private.md");
     await writeFile(outside, "SYNTHETIC_PRIVATE_CONTENT");
     await symlink(outside, join(f.source, "qa/skills/test-design/private.md"));

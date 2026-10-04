@@ -166,8 +166,9 @@ test("consecutive structured software worker processes clean their synthetic wor
     const fakeCodex = join(root, "fake-codex");
     await writeFile(fakeCodex, FAKE_CODEX);
     await chmod(fakeCodex, 0o700);
+    await mkdir(join(config, "software"));
     await writeFile(
-      join(config, "software.json"),
+      join(config, "software/config.json"),
       JSON.stringify({
         instructions: "Synthetic software worker.",
         codex: {

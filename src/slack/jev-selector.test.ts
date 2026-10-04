@@ -14,6 +14,11 @@ it("selects only text-capable agents including QA using isolated Codex CLI and s
     const capture = join(root, "capture.json");
     const executable = join(root, "codex");
     await mkdir(configs);
+    await Promise.all(
+      ["qa", "software", "specialist", "reviewer", "skills"].map((name) =>
+        mkdir(join(configs, name)),
+      ),
+    );
     await mkdir(runs);
     await writeFile(
       executable,
@@ -42,9 +47,8 @@ process.stdin.on("end", () => {
     };
 
     await writeFile(
-      join(configs, "qa.json"),
+      join(configs, "qa/config.json"),
       JSON.stringify({
-        instructions: "Independent QA",
         codex,
         workspace: "product-qa",
         invocations: {
@@ -61,9 +65,9 @@ process.stdin.on("end", () => {
       invocations: { conversation: { input: "message", completion: "reply" } },
     };
 
-    await writeFile(join(configs, "specialist.json"), JSON.stringify(specialist));
+    await writeFile(join(configs, "specialist/config.json"), JSON.stringify(specialist));
     await writeFile(
-      join(configs, "software.json"),
+      join(configs, "software/config.json"),
       JSON.stringify({
         ...specialist,
         workspace: "product-software",
@@ -73,7 +77,7 @@ process.stdin.on("end", () => {
       }),
     );
     await writeFile(
-      join(configs, "reviewer.json"),
+      join(configs, "reviewer/config.json"),
       JSON.stringify({
         instructions: "Alternate structured QA",
         codex,
@@ -119,7 +123,8 @@ process.stdin.on("end", () => {
     );
 
     expect(captured.prompt).toContain("Verify the release");
-    expect(captured.prompt).toContain("Independent QA");
+    expect(captured.prompt).toContain('"name":"qa","description":"qa"');
+    expect(captured.schema.properties.agent.enum).toEqual(["qa", "specialist"]);
     expect(captured.prompt).toContain('"name":"specialist"');
     expect(captured.prompt).toContain(
       "For greetings, small talk or unclear intent, prefer software when eligible",
@@ -143,13 +148,13 @@ process.stdin.on("end", () => {
 
     await expect(unavailable.select("Verify")).rejects.toThrow(/selection/i);
     // Eligibility is refreshed, not a stale startup snapshot.
-    await rm(join(configs, "qa.json"));
+    await rm(join(configs, "qa/config.json"));
     await expect(selector.select("Verify")).rejects.toThrow(/selection/i);
     // Text-capable QA remains selectable even without a structured-run backend.
-    await writeFile(join(configs, "qa.json"), JSON.stringify(specialist));
+    await writeFile(join(configs, "qa/config.json"), JSON.stringify(specialist));
     expect(await selector.select("Explain QA")).toBe("qa");
     await writeFile(
-      join(configs, "qa.json"),
+      join(configs, "qa/config.json"),
       JSON.stringify({
         ...specialist,
         workspace: "product-qa",
@@ -159,7 +164,7 @@ process.stdin.on("end", () => {
       }),
     );
     await expect(selector.select("Verify")).rejects.toThrow(/selection/i);
-    await rm(join(configs, "qa.json"));
+    await rm(join(configs, "qa/config.json"));
 
     for (const response of [
       "qa",

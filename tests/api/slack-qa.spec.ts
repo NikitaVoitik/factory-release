@@ -70,10 +70,10 @@ test("Slack QA clarifies in a saved conversation and checkpoints verified regula
   await chmod(executable, 0o700);
   const configs = join(root, "agents");
   const codexHome = join(root, "codex-home");
-  await mkdir(configs);
+  await mkdir(join(configs, "qa"), { recursive: true });
   await mkdir(codexHome);
   await writeFile(
-    join(configs, "qa.json"),
+    join(configs, "qa/config.json"),
     JSON.stringify({
       instructions: "Clarify the QA environment before admitting checks.",
       codex: {
@@ -205,7 +205,7 @@ test("Slack QA clarifies in a saved conversation and checkpoints verified regula
     const prefix = `qa/${request.task.id}/${request.attemptId}/${digest}-11111111-1111-4111-8111-111111111111/`;
 
     await Promise.all(
-      ["manifest.json", "report.json", "report.md"].map(async (file) => {
+      ["manifest.json", ...Object.keys(finalized.manifest.reportFiles)].map(async (file) => {
         objects.set(`/evidence/${prefix}${file}`, await readFile(join(artifactDirectory, file)));
       }),
     );

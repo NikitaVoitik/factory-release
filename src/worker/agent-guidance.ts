@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as v from "valibot";
 
-const DEFAULT_ROOT = fileURLToPath(new URL("../../guidance/", import.meta.url));
+const DEFAULT_ROOT = fileURLToPath(new URL("../../agents/", import.meta.url));
 
 const OBJECT_KEY = "guidance/current.json";
 
@@ -89,6 +89,14 @@ async function readDirectory(root: string): Promise<GuidanceFiles> {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
       const path = join(directory, entry.name);
       const relative = prefix + entry.name;
+
+      if (prefix === "" && !/^(?:shared\.md|skills|qa|software)$/u.test(entry.name)) {
+        continue;
+      }
+
+      if (relative === "qa/config.json" || relative === "software/config.json") {
+        continue;
+      }
 
       if (entry.isDirectory()) {
         // eslint-disable-next-line no-await-in-loop -- inspect each directory before descending

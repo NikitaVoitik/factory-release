@@ -36,14 +36,14 @@ interface ConcurrentSubmissionReceipt {
 test("Cloud loads current software guidance per submission without resubmitting pending work", async () => {
   const root = await mkdtemp(join(tmpdir(), "factory-cloud-role-"));
   const database = openFactoryDatabase(join(root, "factory.sqlite"));
-  const configPath = join(root, "software.json");
+  const configPath = join(root, "software/config.json");
   const promptsPath = join(root, "prompts.json");
   const cli = join(root, "codex");
   const guidance = join(root, "guidance");
 
   const roleConfig = parseAgentConfigSnapshot(
     "software",
-    await readFile(new URL("../../agents/software.json", import.meta.url), "utf8"),
+    await readFile(new URL("../../agents/software/config.json", import.meta.url), "utf8"),
   );
 
   const receipt = { boundary: "fake-cli-stdin-role" as const, submissions: 0 };
@@ -51,6 +51,7 @@ test("Cloud loads current software guidance per submission without resubmitting 
   try {
     vi.stubEnv("FACTORY_AGENT_CONFIG_ROOT", root);
     vi.stubEnv("FACTORY_GUIDANCE_ROOT", guidance);
+    await mkdir(join(root, "software"));
     await mkdir(join(guidance, "qa"), { recursive: true });
     await mkdir(join(guidance, "software"), { recursive: true });
     await writeFile(join(guidance, "shared.md"), "SYNTHETIC_SHARED_GUIDANCE");

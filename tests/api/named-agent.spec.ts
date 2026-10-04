@@ -106,12 +106,13 @@ test("a second configured role completes a local message run without a second wo
       [
         ["analyst", "You are an analyst."],
         ["writer", "You are a writer."],
-      ].map(([name, role]) =>
-        writeFile(
-          join(configs, `${name}.json`),
+      ].map(async ([name, role]) => {
+        await mkdir(join(configs, name));
+        await writeFile(
+          join(configs, name, "config.json"),
           conversationConfig(fakeCodex, role ?? "", ["sample@test"]),
-        ),
-      ),
+        );
+      }),
     );
 
     const message = join(root, "request.md");
@@ -189,10 +190,10 @@ test("an unsupported invocation or failed Codex exit cannot return a successful 
   const message = join(root, "request.md");
 
   try {
-    await mkdir(configs);
+    await mkdir(join(configs, "qa"), { recursive: true });
     await writeFile(message, "Help me");
     await writeFile(
-      join(configs, "qa.json"),
+      join(configs, "qa/config.json"),
       JSON.stringify({
         instructions: "Independent QA.",
         codex: {
@@ -221,7 +222,7 @@ test("an unsupported invocation or failed Codex exit cannot return a successful 
     await expect(readdir(runs)).rejects.toThrow("ENOENT");
 
     await writeFile(
-      join(configs, "qa.json"),
+      join(configs, "qa/config.json"),
       conversationConfig(fakeCodex, "Independent analyst."),
     );
     await writeFile(fakeCodex, "#!/bin/sh\nexit 3\n");
@@ -255,8 +256,11 @@ test("deep private runs get isolated socket-safe temporary directories cleaned a
   const executable = join(root, "codex");
 
   try {
-    await mkdir(configs);
-    await writeFile(join(configs, "analyst.json"), conversationConfig(executable, "Be helpful."));
+    await mkdir(join(configs, "analyst"), { recursive: true });
+    await writeFile(
+      join(configs, "analyst/config.json"),
+      conversationConfig(executable, "Be helpful."),
+    );
     await writeFile(
       executable,
       `#!/usr/bin/env node
@@ -384,8 +388,11 @@ process.stdin.resume();
 `;
 
   try {
-    await mkdir(configs);
-    await writeFile(join(configs, "analyst.json"), conversationConfig(executable, "Be helpful."));
+    await mkdir(join(configs, "analyst"), { recursive: true });
+    await writeFile(
+      join(configs, "analyst/config.json"),
+      conversationConfig(executable, "Be helpful."),
+    );
     await writeFile(executable, parentCode, { mode: 0o700 });
     await writeFile(message, "Do a small task");
 
