@@ -1,5 +1,6 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
+import { createHash, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -11,6 +12,7 @@ import { expect, test } from "@playwright/test";
 import * as v from "valibot";
 import { openFactoryDatabase } from "../../src/persistence/database.ts";
 import { TaskStore } from "../../src/persistence/task-store.ts";
+import { QA_SESSION_WORK_SCHEMA, type QaSessionResult } from "../../src/worker/qa-session-work.ts";
 
 const main = fileURLToPath(new URL("../../src/api/main.ts", import.meta.url));
 
@@ -23,7 +25,7 @@ const workerId = "qa-slot";
 const keyArn = "arn:aws:kms:us-east-1:123456789012:key/11111111-2222-3333-4444-555555555555";
 
 // Failure matrix at the real startup/process boundary: implicit remote opt-in;
-// missing Cloud environment/base branch, pinned slot/KMS/HTTPS/evidence;
+// missing Cloud environment/base branch, pinned slot/KMS/HTTPS/evidence/session bucket;
 // legacy fallback launch; QA consuming software; Stop before successful cleanup;
 // stale boot; restart replaying non-idempotent Start/Stop/mailbox clear.
 test("main defaults to local and incomplete remote opt-in fails before binding", async ({
@@ -114,7 +116,15 @@ test("main defaults to local and incomplete remote opt-in fails before binding",
   }
 });
 
-for (const recovery of ["restart", "observe-stopped"] as const) {
+// Failed warm callbacks quarantine their lease, so negative cases must own
+// separate processes rather than continuing the happy path after a rejection.
+for (const recovery of [
+  "restart",
+  "observe-stopped",
+  "restart-stopping",
+  "premature-cleanup",
+  "stale-boot",
+] as const) {
   test(`real main uses Cloud software and pinned QA: ${recovery}`, async ({
     request: _request,
   }, testInfo) => {
@@ -122,7 +132,10 @@ for (const recovery of ["restart", "observe-stopped"] as const) {
     const database = openFactoryDatabase(join(root, "factory.sqlite"));
     const store = new TaskStore(database);
     const events: string[] = [];
-    let payload: { attemptId: string; bearerToken: string } | undefined;
+    let payload: { leaseId: string; bearerToken: string } | undefined;
+    let mailbox = "";
+    let snapshotKey = "";
+    let snapshotBody = "";
     let version = 0;
     let stopRequested = false;
     let stopped = false;
@@ -144,17 +157,45 @@ for (const recovery of ["restart", "observe-stopped"] as const) {
 
           expect(input.Name).toBe(`/product/factory/workers/${workerId}/bootstrap`);
           expect(input.KeyId).toBe(keyArn);
+          mailbox = input.Value;
           events.push(input.Value === '{"inactive":true}' ? "clear" : "publish");
 
           if (input.Value !== '{"inactive":true}') {
             payload = v.parse(
-              v.object({ attemptId: v.string(), bearerToken: v.string() }),
+              v.object({
+                kind: v.literal("qa-session"),
+                leaseId: v.string(),
+                bearerToken: v.string(),
+              }),
               JSON.parse(input.Value),
             );
           }
 
           response.setHeader("content-type", "application/x-amz-json-1.1");
           response.end(JSON.stringify({ Version: ++version }));
+
+          return;
+        }
+
+        if (request.headers["x-amz-target"] === "AmazonSSM.GetParameter") {
+          const input = v.parse(
+            v.object({ Name: v.string(), WithDecryption: v.literal(true) }),
+            JSON.parse(body),
+          );
+
+          expect(input.Name).toBe(`/product/factory/workers/${workerId}/bootstrap`);
+          events.push("observe-mailbox");
+          response.setHeader("content-type", "application/x-amz-json-1.1");
+          response.end(
+            JSON.stringify({
+              Parameter: {
+                Name: input.Name,
+                Type: "SecureString",
+                Value: mailbox,
+                Version: version,
+              },
+            }),
+          );
 
           return;
         }
@@ -181,11 +222,28 @@ for (const recovery of ["restart", "observe-stopped"] as const) {
       })().catch(() => response.writeHead(500).end());
     });
 
+    const objects = createServer((request, response) => {
+      expect(request.method).toBe("GET");
+      expect(decodeURIComponent(new URL(request.url ?? "/", "http://localhost").pathname)).toBe(
+        `/offline-sessions/${snapshotKey}`,
+      );
+      events.push("restore-checkpoint");
+      response.writeHead(200, { "content-type": "application/octet-stream" });
+      response.end(snapshotBody);
+    });
+
     try {
       await new Promise<void>((resolve) => external.listen(0, "127.0.0.1", resolve));
+      await new Promise<void>((resolve) => objects.listen(0, "127.0.0.1", resolve));
       const address = external.address();
+      const objectsAddress = objects.address();
 
-      if (!address || !(address instanceof Object)) {
+      if (
+        !address ||
+        !(address instanceof Object) ||
+        !objectsAddress ||
+        !(objectsAddress instanceof Object)
+      ) {
         throw new Error("No fake endpoint");
       }
 
@@ -291,12 +349,15 @@ process.stdout.write("[]");
         FACTORY_QA_EVIDENCE_MODE: "s3",
         FACTORY_QA_EVIDENCE_BUCKET: "offline-evidence",
         FACTORY_QA_EVIDENCE_REGION: "us-east-1",
+        FACTORY_AGENT_SESSION_BUCKET: "offline-sessions",
+        FACTORY_AGENT_SESSION_REGION: "us-east-1",
+        FACTORY_QA_WORKER_IDLE_TIMEOUT_MS: "0",
         AWS_ACCESS_KEY_ID: "SYNTHETIC",
         AWS_SECRET_ACCESS_KEY: "SYNTHETIC",
         AWS_EC2_METADATA_DISABLED: "true",
         AWS_ENDPOINT_URL_EC2: endpoint,
         AWS_ENDPOINT_URL_SSM: endpoint,
-        AWS_ENDPOINT_URL_S3: endpoint,
+        AWS_ENDPOINT_URL_S3: `http://127.0.0.1:${objectsAddress.port}`,
       };
 
       if (recovery === "restart") {
@@ -311,6 +372,8 @@ process.stdout.write("[]");
           "FACTORY_WORKER_TLS_CERT_PATH",
           "FACTORY_QA_EVIDENCE_BUCKET",
           "FACTORY_QA_EVIDENCE_REGION",
+          "FACTORY_AGENT_SESSION_BUCKET",
+          "FACTORY_AGENT_SESSION_REGION",
         ]) {
           // eslint-disable-next-line no-await-in-loop -- isolate every invalid startup
           await expect(
@@ -319,7 +382,11 @@ process.stdout.write("[]");
               env: { ...env, [name]: "" },
               timeout: 5_000,
             }),
-          ).rejects.toThrow(/Codex Cloud|Work-order transport|Remote QA evidence|Worker HTTPS/u);
+          ).rejects.toThrow(
+            name.startsWith("FACTORY_AGENT_SESSION_")
+              ? /Remote QA requires the pinned EC2 worker, HTTPS origin and session bucket/u
+              : /Codex Cloud|Work-order transport|Remote QA evidence|Worker HTTPS/u,
+          );
         }
 
         expect(events).toEqual([]);
@@ -373,28 +440,33 @@ process.stdout.write("[]");
         throw new Error("Missing bootstrap");
       }
 
-      const { attemptId, bearerToken } = payload;
+      const { leaseId, bearerToken } = payload;
 
       const callback = (
         action: string,
-        body: { workerId: string; bootId: string; bootstrapVersion?: number },
+        body?: { workerId: string; bootId: string; bootstrapVersion?: number } | QaSessionResult,
       ) =>
-        new Promise<number>((resolve, reject) => {
+        new Promise<{ status: number; body: string }>((resolve, reject) => {
           const request = httpsRequest(
             {
               hostname: "127.0.0.1",
               port: httpsPort,
               ca: cert,
-              path: `/tasks/${qaTaskId}/qa-attempts/${attemptId}/${action}`,
-              method: "POST",
+              path: `/qa-sessions/${leaseId}/${action}`,
+              method: body === undefined ? "GET" : "POST",
               headers: {
                 authorization: `Bearer ${bearerToken}`,
                 "content-type": "application/json",
               },
             },
             (response) => {
-              response.resume();
-              response.once("end", () => resolve(response.statusCode ?? 0));
+              let output = "";
+              response.on("data", (chunk: Buffer) => {
+                output += chunk.toString("utf8");
+              });
+              response.once("end", () =>
+                resolve({ status: response.statusCode ?? 0, body: output }),
+              );
             },
           );
 
@@ -402,25 +474,52 @@ process.stdout.write("[]");
           request.end(JSON.stringify(body));
         });
 
-      expect(await callback("boot", { workerId, bootId: "boot-1", bootstrapVersion: 1 })).toBe(204);
-      expect(await callback("cleanup", { workerId, bootId: "boot-1" })).toBe(409);
-      expect(events).toEqual(["DescribeInstances", "publish", "StartInstances"]);
       expect(
-        store.finishQaAttempt(qaTaskId, attemptId, {
-          outcome: "failed",
-          summary: "Synthetic failure to exercise cleanup without remote evidence",
-          blockingReason: null,
-          checks: [],
-          repositories: [],
-          evidencePackage: { status: "unavailable", warnings: [] },
-        }).accepted,
-      ).toBe(true);
-      expect(await callback("cleanup", { workerId, bootId: "stale-boot" })).toBe(409);
-      expect(await callback("cleanup", { workerId, bootId: "boot-1" })).toBe(204);
-      await expect
-        .poll(() => events.filter((event) => event === "DescribeInstances").length)
-        .toBeGreaterThanOrEqual(2);
-      expect(store.getReusableWorker(workerId)?.state).toBe("stopping");
+        (await callback("boot", { workerId, bootId: "boot-1", bootstrapVersion: 1 })).status,
+      ).toBe(204);
+      const delivered = await callback("work");
+      expect(delivered.status).toBe(200);
+      const work = v.parse(QA_SESSION_WORK_SCHEMA, JSON.parse(delivered.body));
+      expect(work.kind).toBe("structured-qa");
+
+      if (work.kind !== "structured-qa") {
+        throw new Error("QA lease delivered non-QA work");
+      }
+
+      expect(work.input.request.task.id).toBe(qaTaskId);
+      const attemptId = work.input.request.attemptId;
+      expect(store.getAttempts("software")).toMatchObject([{ workType: "software" }]);
+      expect(events).toEqual(["DescribeInstances", "publish", "StartInstances"]);
+
+      if (recovery !== "restart" && recovery !== "premature-cleanup") {
+        expect(
+          store.finishQaAttempt(qaTaskId, attemptId, {
+            outcome: "failed",
+            summary: "Synthetic failure to exercise cleanup without remote evidence",
+            blockingReason: null,
+            checks: [],
+            repositories: [],
+            evidencePackage: { status: "unavailable", warnings: [] },
+          }).accepted,
+        ).toBe(true);
+        const threadId = randomUUID();
+        snapshotBody = `${JSON.stringify({ type: "session_meta", payload: { id: threadId } })}\n`;
+        snapshotKey = `sessions/${work.conversationId}/v1/${threadId}-${randomUUID()}.jsonl`;
+        expect(
+          (
+            await callback("complete", {
+              threadId,
+              reply: "Synthetic QA complete",
+              snapshot: {
+                key: snapshotKey,
+                relativePath: `sessions/2026/01/01/rollout-2026-01-01T00-00-00-${threadId}.jsonl`,
+                bytes: Buffer.byteLength(snapshotBody),
+                sha256: createHash("sha256").update(snapshotBody).digest("hex"),
+              },
+            })
+          ).status,
+        ).toBe(204);
+      }
 
       if (recovery === "restart") {
         await stop(child);
@@ -431,14 +530,46 @@ process.stdout.write("[]");
         await expect.poll(() => store.getReusableWorker(workerId)?.state).toBe("quarantined");
         expect(events).toEqual(beforeRestart);
         expect(events).not.toContain("clear");
-      } else {
+      } else if (recovery === "observe-stopped" || recovery === "restart-stopping") {
+        expect((await callback("cleanup", { workerId, bootId: "boot-1" })).status).toBe(204);
+        await expect.poll(() => store.getReusableWorker(workerId)?.state).toBe("stopping");
+        // Warm cleanup clears/releases the session first; Stop belongs to the
+        // idle policy and stopped requires a separate provider observation.
+        expect(events.indexOf("clear")).toBeLessThan(events.indexOf("StopInstances"));
+
+        if (recovery === "restart-stopping") {
+          await stop(child);
+          const observations = events.filter((event) => event === "DescribeInstances").length;
+
+          child = launch();
+          await expect
+            .poll(() => events.filter((event) => event === "DescribeInstances").length)
+            .toBeGreaterThan(observations);
+          expect(store.getReusableWorker(workerId)?.state).toBe("stopping");
+        }
+
         stopped = true;
         await expect.poll(() => store.getReusableWorker(workerId)?.state).toBe("stopped");
-        expect(events.at(-1)).toBe("clear");
         expect(store.getReusableWorker(workerId)?.clearedVersion).toBe(2);
+        expect(events.filter((event) => event === "StopInstances")).toHaveLength(1);
+        expect(events.filter((event) => event === "clear")).toHaveLength(1);
+      } else {
+        expect(
+          (
+            await callback("cleanup", {
+              workerId,
+              bootId: recovery === "stale-boot" ? "stale-boot" : "boot-1",
+            })
+          ).status,
+        ).toBe(409);
+        expect(store.getReusableWorker(workerId)?.state).toBe("quarantined");
+        expect(events).not.toContain("clear");
       }
 
-      expect(events.filter((event) => event === "StopInstances")).toHaveLength(1);
+      if (recovery !== "observe-stopped" && recovery !== "restart-stopping") {
+        expect(events).not.toContain("StopInstances");
+      }
+
       await testInfo.attach("main-remote-readiness-receipt", {
         body: JSON.stringify({
           cloud,
@@ -454,6 +585,7 @@ process.stdout.write("[]");
 
       database.$client.close();
       await new Promise<void>((resolve) => external.close(() => resolve()));
+      await new Promise<void>((resolve) => objects.close(() => resolve()));
       await rm(root, { recursive: true, force: true });
     }
   });

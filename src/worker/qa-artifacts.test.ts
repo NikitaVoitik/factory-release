@@ -732,6 +732,252 @@ describe("QA artifacts", () => {
     });
   });
 
+  it.each([
+    { key: "bpc_client_secret", encoding: "raw", source: "snapshot", padding: 65_530 },
+    { key: "client_secret", encoding: "value", source: "snapshot", padding: 65_470 },
+    { key: "bpc_client_secret", encoding: "url", source: "report", padding: 0 },
+    { key: "access_token", encoding: "value", source: "snapshot", padding: 65_530 },
+    { key: "code", encoding: "value", source: "task", padding: 0 },
+  ])(
+    "protects generated $key ($encoding, $source) across finalization without env secrets",
+    async ({ key, encoding, source, padding }) => {
+      await withTemporaryAttempt(async (artifactDirectory) => {
+        const secret = 'SYNTHETIC-only/portal+credential&quote"123';
+        const encoded = encodeURIComponent(secret);
+
+        const url = `https://billing.synthetic.invalid/session?view=plans&${key}=${
+          encoding === "raw" ? "SYNTHETIC-only-portal-raw-123" : encoded
+        }&task=task-1`;
+
+        const value = encoding === "raw" ? "SYNTHETIC-only-portal-raw-123" : secret;
+
+        const lowerEncoded = encodeURIComponent(value).replace(/%[\da-f]{2}/giu, (part) =>
+          part.toLowerCase(),
+        );
+
+        const capturedUrl = encoding === "url" ? encodeURIComponent(url) : url;
+        const snapshotHeading = "\nPortal opened\n";
+
+        const prefixLength = Math.max(
+          0,
+          padding - snapshotHeading.length - capturedUrl.indexOf(key),
+        );
+
+        const snapshotPath = join(artifactDirectory, "snapshots", "portal.yml");
+        const logPath = join(artifactDirectory, "runtime-logs", "cleanup.log");
+        const jsonPath = join(artifactDirectory, "diagnostics", "capture.json");
+
+        const receiptsPath = join(
+          artifactDirectory,
+          "diagnostics",
+          "backend-network-requests.jsonl",
+        );
+
+        await Promise.all(
+          [snapshotPath, logPath, jsonPath, receiptsPath].map((path) =>
+            mkdir(dirname(path), { recursive: true }),
+          ),
+        );
+
+        await writeFile(
+          snapshotPath,
+          `${"x".repeat(prefixLength)}${snapshotHeading}${
+            source === "snapshot" ? capturedUrl : value
+          }\nTask task-1 cleanup complete\n`,
+        );
+        // Echoes precede discovery and span the stream boundary too.
+        await writeFile(
+          logPath,
+          `${"x".repeat(65_530)}${value}\nencoded=${lowerEncoded}\nexit=0\n`,
+        );
+        await writeFile(jsonPath, JSON.stringify({ echo: value, task: "task-1" }));
+        const capturedAt = new Date("2026-04-20T10:01:00.000Z");
+
+        const receipt = {
+          startedAt: "2026-04-20T10:00:10.000Z",
+          finishedAt: "2026-04-20T10:00:11.000Z",
+          method: "POST",
+          path: "/synthetic/cleanup",
+          status: 200,
+          echo: value,
+        };
+
+        await writeFile(receiptsPath, `${JSON.stringify(receipt)}\n`);
+        await utimes(snapshotPath, capturedAt, capturedAt);
+        await utimes(logPath, capturedAt, capturedAt);
+
+        await Promise.all(
+          ["screenshots/portal.png", "video/portal.webm"].map(async (path) => {
+            await mkdir(dirname(join(artifactDirectory, path)), { recursive: true });
+            await writeFile(join(artifactDirectory, path), "synthetic binary fixture");
+            await utimes(join(artifactDirectory, path), capturedAt, capturedAt);
+          }),
+        );
+
+        const baseInput = qaInput(artifactDirectory);
+
+        const input = {
+          ...baseInput,
+          request: {
+            ...baseInput.request,
+            task: {
+              ...baseInput.request.task,
+              title: source === "task" ? capturedUrl : baseInput.request.task.title,
+            },
+          },
+        };
+
+        const report = qaReport("passed");
+
+        const finalized = await finalizeQaArtifacts(
+          input,
+          {
+            ...report,
+            summary: source === "report" ? capturedUrl : `Cleanup ${value}`,
+            checks: [
+              { ...report.checks[0], method: "browser", evidence: ["snapshots/portal.yml"] },
+              {
+                ...report.checks[0],
+                checkId: "cleanup-command",
+                method: "command",
+                evidence: ["runtime-logs/cleanup.log"],
+              },
+              { ...report.checks[0], checkId: "cleanup-http", method: "http" },
+            ],
+          },
+          new Date("2026-04-20T10:02:00.000Z"),
+          {},
+        );
+
+        expect(finalized.deliveryReport.outcome).toBe("passed");
+        expect(finalized.report.evidence.status).toBe("complete");
+
+        await Promise.all(
+          [
+            ...finalized.manifest.artifacts.map((artifact) => artifact.path),
+            "report.json",
+            "report.md",
+            "report.html",
+            "manifest.json",
+          ].map(async (file) => {
+            const contents = await readFile(join(artifactDirectory, file), "utf8");
+
+            expect(contents).not.toContain(value);
+            expect(contents).not.toContain(encodeURIComponent(value));
+            expect(contents).not.toContain(lowerEncoded);
+            expect(contents).not.toContain(JSON.stringify(value).slice(1, -1));
+
+            if (file.endsWith(".json")) {
+              JSON.parse(contents);
+            }
+
+            if (file.endsWith(".jsonl")) {
+              for (const line of contents.trim().split("\n")) {
+                JSON.parse(line);
+              }
+            }
+          }),
+        );
+
+        expect(JSON.stringify(finalized)).not.toContain(encodeURIComponent(value));
+        expect(await readFile(jsonPath, "utf8")).toBe(
+          JSON.stringify({ echo: "[REDACTED]", task: "task-1" }),
+        );
+        expect(await readFile(logPath, "utf8")).toContain("exit=0");
+        expect(await readFile(snapshotPath, "utf8")).toContain("Task task-1 cleanup complete");
+
+        const httpEvidence = finalized.report.checks[2]?.evidenceIds.map((id) =>
+          finalized.manifest.artifacts.find((artifact) => artifact.id === id),
+        );
+
+        const checkReceipt = httpEvidence?.find((artifact) =>
+          artifact?.path.startsWith("diagnostics/backend-network-check-"),
+        );
+
+        expect(checkReceipt).toBeDefined();
+
+        if (!checkReceipt) {
+          throw new Error("Missing per-check HTTP receipt");
+        }
+
+        expect(
+          JSON.parse(await readFile(join(artifactDirectory, checkReceipt.path), "utf8")),
+        ).toMatchObject({ ...receipt, echo: "[REDACTED]" });
+
+        for (const path of ["snapshots/portal.yml", "runtime-logs/cleanup.log"]) {
+          expect(
+            finalized.manifest.artifacts.find((artifact) => artifact.path === path),
+          ).toMatchObject({
+            capturedAt: [capturedAt.toISOString()],
+          });
+        }
+      });
+    },
+  );
+
+  it.each([
+    {
+      reason: "oversized",
+      syntheticValue: `SYNTHETIC-${"x".repeat(70_000)}`,
+      error: "Generated sensitive URL query value exceeds the safe discovery limit",
+    },
+    {
+      reason: "short, ambiguous with ordinary evidence",
+      syntheticValue: "0",
+      error: "Generated sensitive URL query value cannot be safely redacted",
+    },
+    {
+      reason: "numeric, unsafe to substitute in JSON atoms",
+      syntheticValue: "876543210123",
+      error: "Generated sensitive URL query value cannot be safely redacted",
+    },
+  ])("fails closed for a $reason credential", async ({ syntheticValue, error }) => {
+    await withTemporaryAttempt(async (artifactDirectory) => {
+      await mkdir(join(artifactDirectory, "snapshots"), { recursive: true });
+      await mkdir(join(artifactDirectory, "diagnostics"), { recursive: true });
+      await writeFile(
+        join(artifactDirectory, "diagnostics", "atoms.json"),
+        '{"status":200,"syntheticNumber":876543210123}',
+      );
+      await writeFile(
+        join(artifactDirectory, "snapshots", "unsafe.yml"),
+        `https://billing.synthetic.invalid/?bpc_client_secret=${syntheticValue}`,
+      );
+      await expect(
+        finalizeQaArtifacts(qaInput(artifactDirectory), qaReport("passed"), new Date(), {}),
+      ).rejects.toThrow(error);
+      await expect(readFile(join(artifactDirectory, "manifest.json"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+    });
+  });
+
+  it("retains nonsecret empty query fields", async () => {
+    await withTemporaryAttempt(async (artifactDirectory) => {
+      const contents = "https://billing.synthetic.invalid/?client_secret=&task=task-1\n";
+      const path = join(artifactDirectory, "runtime-logs", "cleanup.log");
+
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(path, contents);
+      const report = qaReport("passed");
+
+      const finalized = await finalizeQaArtifacts(
+        qaInput(artifactDirectory),
+        {
+          ...report,
+          checks: [
+            { ...report.checks[0], method: "command", evidence: ["runtime-logs/cleanup.log"] },
+          ],
+        },
+        new Date(),
+        {},
+      );
+
+      expect(finalized.deliveryReport.outcome).toBe("passed");
+      expect(await readFile(path, "utf8")).toBe(contents);
+    });
+  });
+
   it("sanitizes derived and chunk-spanning secrets and removes unsafe paths and binaries", async () => {
     await withTemporaryAttempt(async (artifactDirectory) => {
       const secret = "sensitive/value+123";

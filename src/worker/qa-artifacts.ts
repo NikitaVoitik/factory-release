@@ -14,6 +14,7 @@ import {
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import * as v from "valibot";
 import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launcher.ts";
@@ -353,11 +354,16 @@ export async function finalizeQaArtifacts(
   generatedAt = new Date(),
   environment: NodeJS.ProcessEnv = process.env,
 ): Promise<FinalizedQaArtifacts> {
-  const secrets = knownSensitiveValues(environment);
-  const sanitizedVerdict = redactReport(verdict, secrets);
   await ensureArtifactDirectories(input.artifactDirectory);
   await normalizePlaywrightOutput(input.artifactDirectory);
   await collectNetworkDiagnostics(input.artifactDirectory);
+  const generatedSecrets = await discoverSensitiveQueryValues(input, verdict);
+
+  const secrets = [
+    ...new Set([...knownSensitiveValues(environment), ...generatedSecrets]),
+  ].toSorted((left, right) => right.length - left.length);
+
+  const sanitizedVerdict = redactReport(verdict, secrets);
   const credentialWarnings = await sanitizeArtifactFiles(input.artifactDirectory, secrets);
   await collectCheckBackendReceipts(input.artifactDirectory, sanitizedVerdict.checks);
 
@@ -383,7 +389,26 @@ export async function finalizeQaArtifacts(
     warnings: [...assessedEvidence.warnings, ...credentialWarnings],
   };
 
-  const report = createPackagedReport(input, sanitizedVerdict, baseManifest, evidence, generatedAt);
+  const packagedReport = createPackagedReport(
+    input,
+    sanitizedVerdict,
+    baseManifest,
+    evidence,
+    generatedAt,
+  );
+
+  const report: QaPackagedReport = {
+    ...packagedReport,
+    task: {
+      ...packagedReport.task,
+      title: redactText(packagedReport.task.title, secrets),
+      pullRequests: packagedReport.task.pullRequests.map((pullRequest) => ({
+        ...pullRequest,
+        branch: redactText(pullRequest.branch, secrets),
+        url: redactText(pullRequest.url, secrets),
+      })),
+    },
+  };
 
   const publishableReport =
     sanitizedVerdict.outcome === "passed" && evidence.status === "incomplete"
@@ -441,6 +466,155 @@ export async function finalizeQaArtifacts(
   return { deliveryReport, manifest, report };
 }
 
+// Exact query names, not provider token shapes: generated credentials need not be in env.
+// Both ordinary queries and percent-encoded URLs occur in browser/command captures.
+const SENSITIVE_QUERY_START =
+  /(?:[?&]|&amp;|\\u0026|%3f|%26)(?:bpc_client_secret|client_secret|access_token|refresh_token|id_token|auth_token|token|code)(=|%3d)/giu;
+
+const MAX_QUERY_VALUE_CHARACTERS = 65_536;
+
+async function discoverSensitiveQueryValues(
+  input: QaWorkerProcessInput,
+  verdict: QaAgentReport,
+): Promise<readonly string[]> {
+  const values = new Set<string>();
+  let totalBytes = 0;
+
+  const remember = (value: string): void => {
+    if (!value || values.has(value)) {
+      return;
+    }
+
+    totalBytes += Buffer.byteLength(value);
+
+    if (totalBytes > QA_EVIDENCE_MAX_METADATA_BYTES || values.size >= 2_048) {
+      throw new Error("Generated sensitive URL query values exceed the safe discovery budget");
+    }
+
+    values.add(value);
+  };
+
+  const discover = (raw: string): void => {
+    if (!raw) {
+      return;
+    }
+
+    const decoded = new Set([raw]);
+    let value = raw;
+
+    // A value in a fully encoded URL has one extra encoding layer.
+    for (let layer = 0; layer < 2; layer += 1) {
+      try {
+        value = decodeURIComponent(value);
+        decoded.add(value);
+        decoded.add(value.replaceAll("+", " "));
+      } catch {
+        break; // Retain and redact malformed encoded bytes too.
+      }
+    }
+
+    for (const secret of decoded) {
+      // Do not corrupt unrelated evidence or unquoted JSON atoms by substituting
+      // tiny/numeric credentials. Refuse finalization rather than publish them.
+      if (secret.length < 8 || /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:e[+-]?\d+)?$/iu.test(secret)) {
+        throw new Error("Generated sensitive URL query value cannot be safely redacted");
+      }
+
+      for (const variant of [
+        secret,
+        encodeURIComponent(secret),
+        Buffer.from(secret).toString("base64"),
+      ]) {
+        remember(variant);
+        remember(variant.replace(/%[\da-f]{2}/giu, (part) => part.toLowerCase()));
+        remember(JSON.stringify(variant).slice(1, -1));
+      }
+    }
+  };
+
+  // Already-parsed report/task objects are small; JSON also preserves text boundaries.
+  createSensitiveQueryScanner(discover)(JSON.stringify(verdict), true);
+  createSensitiveQueryScanner(discover)(JSON.stringify(input.request.task), true);
+
+  // Discover across ALL captures before rewriting any: a secret may be echoed in an
+  // earlier file. Keep only an unfinished query value, never a whole artifact.
+  await mapSequential(await listFiles(input.artifactDirectory), async (path) => {
+    if (!SANITIZABLE_TEXT_EXTENSIONS.has(extname(path).toLowerCase())) {
+      return;
+    }
+
+    const scan = createSensitiveQueryScanner(discover);
+    const decoder = new StringDecoder("utf8");
+
+    const scanner = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        try {
+          scan(decoder.write(chunk), false);
+          callback();
+        } catch (error) {
+          callback(error instanceof Error ? error : new Error("Sensitive query discovery failed"));
+        }
+      },
+      flush(callback) {
+        try {
+          scan(decoder.end(), true);
+          callback();
+        } catch (error) {
+          callback(error instanceof Error ? error : new Error("Sensitive query discovery failed"));
+        }
+      },
+    });
+
+    await pipeline(createReadStream(path), scanner);
+  });
+
+  return [...values].toSorted((left, right) => right.length - left.length);
+}
+
+function createSensitiveQueryScanner(
+  onValue: (value: string) => void,
+): (chunk: string, finished: boolean) => void {
+  let pending = "";
+
+  return (chunk, finished) => {
+    pending += chunk;
+
+    while (pending) {
+      SENSITIVE_QUERY_START.lastIndex = 0;
+      const match = SENSITIVE_QUERY_START.exec(pending);
+
+      if (!match) {
+        // Longest supported key/separator fits in this bounded header overlap.
+        pending = finished ? "" : pending.slice(-256);
+
+        return;
+      }
+
+      const start = match.index + match[0].length;
+      const tail = pending.slice(start);
+
+      const delimiter =
+        match[1] === "=" ? /[&#\s"'<>\\]/u : /[&#\s"'<>\\]|%(?:26|23|20|22|27|3c|3e|5c)/iu;
+
+      const end = tail.search(delimiter);
+      const length = end < 0 ? tail.length : end;
+
+      if (length > MAX_QUERY_VALUE_CHARACTERS) {
+        throw new Error("Generated sensitive URL query value exceeds the safe discovery limit");
+      }
+
+      if (end < 0 && !finished) {
+        pending = pending.slice(match.index);
+
+        return;
+      }
+
+      onValue(tail.slice(0, length));
+      pending = end < 0 ? "" : tail.slice(end);
+    }
+  };
+}
+
 export function knownSensitiveValues(environment: NodeJS.ProcessEnv): readonly string[] {
   const sensitiveName =
     /(?:PASSWORD|PASSWD|TOKEN|SECRET|PRIVATE|ACCESS|API_?KEY|CREDENTIAL|AUTH|COOKIE|SESSION)/iu;
@@ -464,8 +638,7 @@ export function knownSensitiveValues(environment: NodeJS.ProcessEnv): readonly s
 }
 
 export function redactReport(value: QaAgentReport, secrets: readonly string[]): QaAgentReport {
-  const redact = (text: string): string =>
-    secrets.reduce((result, secret) => result.split(secret).join("[REDACTED]"), text);
+  const redact = (text: string): string => redactText(text, secrets);
 
   return {
     ...value,
@@ -484,6 +657,10 @@ export function redactReport(value: QaAgentReport, secrets: readonly string[]): 
       evidence: check.evidence.map(redact),
     })),
   };
+}
+
+function redactText(text: string, secrets: readonly string[]): string {
+  return secrets.reduce((result, secret) => result.split(secret).join("[REDACTED]"), text);
 }
 
 async function sanitizeArtifactFiles(

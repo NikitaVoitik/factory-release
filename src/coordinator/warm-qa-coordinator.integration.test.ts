@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -9,10 +10,194 @@ import { S3SessionStore } from "../conversation/s3-session-store.ts";
 import { Ec2WorkerControlPlane } from "../dispatcher/ec2-worker-control-plane.ts";
 import { openFactoryDatabase } from "../persistence/database.ts";
 import { QaSessionStore } from "../persistence/qa-session-store.ts";
+import { qaSessionBindings } from "../persistence/schema.ts";
 import { TaskStore } from "../persistence/task-store.ts";
+import { loadAgentConfig } from "../worker/agent-config.ts";
 import { WorkerBootstrapMailbox } from "../worker/ssm-bootstrap.ts";
 import { CoordinatorRunner } from "./coordinator-runner.ts";
 import { WarmQaCoordinator } from "./warm-qa-coordinator.ts";
+
+function policySnapshot(id: string, thread: string) {
+  return {
+    key: `sessions/${id}/v1/${thread}-${randomUUID()}.jsonl`,
+    relativePath: `sessions/2026/10/01/rollout-2026-10-01T10-00-00-${thread}.jsonl`,
+    sha256: "a".repeat(64),
+    bytes: 123,
+  };
+}
+
+test("Notion QA admission isolates legacy policy context and reuses the current checkpoint", async () => {
+  const root = await mkdtemp(join(tmpdir(), "factory-qa-policy-context-"));
+  const database = openFactoryDatabase(join(root, "factory.sqlite"));
+  const store = new TaskStore(database);
+  const sessions = new QaSessionStore(database);
+  const instanceId = "i-12345678";
+  const control = new Ec2WorkerControlPlane(instanceId, { region: "us-east-1" });
+  const mailbox = new WorkerBootstrapMailbox({ region: "us-east-1" });
+  const objects = new S3SessionStore("synthetic-bucket", "us-east-1");
+  const agentConfigRoot = fileURLToPath(new URL("../../agents/", import.meta.url));
+  const configured = JSON.stringify(await loadAgentConfig("qa", agentConfigRoot));
+
+  const legacyConfig = JSON.stringify({
+    ...JSON.parse(configured),
+    instructions: "Legacy context: API-key checks are explicitly excluded.",
+  });
+
+  const legacyId = randomUUID();
+  const legacyThread = randomUUID();
+
+  const input = {
+    source: "notion" as const,
+    sourceId: "synthetic-policy-page",
+    title: "Synthetic policy rerun",
+    description: "Task-driven API-key QA",
+    complexity: "S" as const,
+    taskTypes: [],
+  };
+
+  const describe = vi.spyOn(control, "describeInstance").mockResolvedValue({
+    instanceId,
+    state: "stopped",
+  });
+
+  vi.spyOn(control, "startInstance").mockResolvedValue({ instanceId });
+  const publish = vi.spyOn(mailbox, "publishWarm").mockResolvedValue(1);
+  vi.spyOn(mailbox, "observeWarm").mockResolvedValue({ inactive: true, version: 2 });
+  const restore = vi.spyOn(objects, "restore").mockRejectedValue(new Error("Unexpected restore"));
+
+  const coordinator = new WarmQaCoordinator({
+    database,
+    store,
+    objects,
+    bucket: "synthetic-bucket",
+    region: "us-east-1",
+    workerId: "qa",
+    instanceId,
+    keyArn: "synthetic-key",
+    origin: "https://qa.invalid",
+    control,
+    mailbox,
+    agentConfigRoot,
+  });
+
+  try {
+    const triggered = store.acceptNotionTrigger(input, "In QA", "2026-10-01T10:00:00.000Z");
+
+    if (triggered.outcome !== "accepted") {
+      throw new Error("Expected QA trigger");
+    }
+
+    const taskId = triggered.task.id;
+    const legacySource = `task:${taskId}`;
+    database
+      .insert(qaSessionBindings)
+      .values({
+        conversationId: legacyId,
+        sourceRef: legacySource,
+        configSnapshot: legacyConfig,
+        agentName: "qa",
+      })
+      .run();
+    sessions.conversations.create(
+      legacyId,
+      "qa",
+      legacyThread,
+      legacyConfig,
+      policySnapshot(legacyId, legacyThread),
+    );
+    const legacyBinding = sessions.binding(legacyId);
+    const legacySession = sessions.conversations.get(legacyId);
+    expect(await coordinator.dispatchNext(() => false)).toEqual({ type: "paused" });
+    expect(describe).not.toHaveBeenCalled();
+
+    const first = await coordinator.dispatchNext();
+    expect(first.type).toBe("started");
+    const firstId = sessions.slot("qa")?.qaSessionLeaseId;
+    const lease = firstId && sessions.get(firstId);
+
+    if (!lease || !lease.taskAttemptId) {
+      throw new Error("Expected structured reservation");
+    }
+
+    expect(lease.conversationId).not.toBe(legacyId);
+    expect(lease).toMatchObject({
+      sourceRef: `task:${taskId}:structured-qa-policy:task-api-key-v1`,
+      configSnapshot: configured,
+      expectedVersion: 0,
+      expectedThreadId: null,
+      expectedSnapshotJson: null,
+      kind: "structured-qa",
+    });
+    expect(sessions.binding(legacyId)).toEqual(legacyBinding);
+    expect(sessions.conversations.get(legacyId)).toEqual(legacySession);
+    const currentBinding = sessions.binding(lease.conversationId);
+    expect(await coordinator.dispatchNext()).toEqual({ type: "paused" });
+    expect(publish).toHaveBeenCalledTimes(1);
+
+    // Simulate the worker's acknowledged completion through the real stores;
+    // no AWS, Notion or snapshot object is touched.
+    sessions.boot(lease, "qa", "synthetic-boot", 1);
+    const running = sessions.get(lease.id);
+
+    if (!running) {
+      throw new Error("Expected running reservation");
+    }
+
+    sessions.fetchOnce(running);
+    const currentThread = randomUUID();
+    const currentSnapshot = policySnapshot(lease.conversationId, currentThread);
+    sessions.complete(running, {
+      threadId: currentThread,
+      snapshot: currentSnapshot,
+      reply: "Synthetic completion",
+    });
+    expect(
+      store.finishQaAttempt(taskId, lease.taskAttemptId, {
+        outcome: "passed",
+        summary: "Synthetic pass",
+        blockingReason: null,
+        checks: [],
+        repositories: [],
+        evidencePackage: {
+          status: "complete",
+          warnings: [],
+          directory: "synthetic",
+          report: "report.json",
+          manifest: "manifest.json",
+        },
+      }).accepted,
+    ).toBe(true);
+    sessions.cleanup(running, "qa", "synthetic-boot");
+    sessions.release(running, 2);
+    expect(store.getTask(taskId)?.state).toBe("qa_passed");
+    expect(store.acceptNotionTrigger(input, "In QA", "2026-10-01T11:00:00.000Z").outcome).toBe(
+      "accepted",
+    );
+    describe.mockResolvedValue({ instanceId, state: "running" });
+    publish.mockResolvedValue(3);
+
+    expect((await coordinator.dispatchNext()).type).toBe("started");
+    const nextId = sessions.slot("qa")?.qaSessionLeaseId;
+    expect(nextId && sessions.get(nextId)).toMatchObject({
+      conversationId: lease.conversationId,
+      sourceRef: lease.sourceRef,
+      configSnapshot: configured,
+      expectedVersion: 1,
+      expectedThreadId: currentThread,
+      expectedSnapshotJson: JSON.stringify(currentSnapshot),
+    });
+    expect(sessions.binding(lease.conversationId)).toEqual(currentBinding);
+    expect(sessions.binding(legacyId)).toEqual(legacyBinding);
+    expect(sessions.conversations.get(legacyId)).toEqual(legacySession);
+    expect(restore).not.toHaveBeenCalled();
+  } finally {
+    vi.restoreAllMocks();
+    control.destroy();
+    mailbox.destroy();
+    database.$client.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test.each(["publication failure", "blocked HTTP action"])(
   "%s settles callers and fences work without feeding runner wakes on reconciliation",
