@@ -23,6 +23,7 @@ export async function readCommand(
   executable: string,
   args: readonly string[],
   input = "",
+  outputLimit = 2_000_000,
 ): Promise<string> {
   const child = spawn(executable, [...args], {
     stdio: ["pipe", "pipe", "ignore"],
@@ -35,7 +36,7 @@ export async function readCommand(
   child.stdout.on("data", (part: Buffer) => {
     size += part.length;
 
-    if (size > 2_000_000) {
+    if (size > outputLimit) {
       child.kill("SIGKILL");
     } else {
       output.push(part);
@@ -50,7 +51,7 @@ export async function readCommand(
     child.once("close", resolve);
   });
 
-  if (code !== 0 || size > 2_000_000) {
+  if (code !== 0 || size > outputLimit) {
     throw new Error("Cloud command did not complete safely");
   }
 

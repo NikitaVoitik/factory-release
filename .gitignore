@@ -29,6 +29,8 @@ reports/mutation/
 .vite/
 .vitest/
 .eslintcache
+__pycache__/
+*.py[cod]
 
 # Local runtime data
 .factory-runs/

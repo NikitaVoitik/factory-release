@@ -30,17 +30,22 @@ never calculate trust from the same S3 download being verified.
 Run this installer with run-qa-worker.py and qa-worker.service beside it in a
 root-owned, nonwritable directory, not the runtime-writable factory checkout.
 Invoke it with /usr/bin/python3 -I to isolate Python from inherited search paths.
---tool-bin and node/gh/codex (including symlink targets) must be root-managed.
+--tool-bin and node/gh/codex/codex-code-mode-host (including symlink targets)
+must be root-managed. Keep the complete Codex package layout, including its
+codex-package.json, codex-resources/bwrap and codex-path/rg, beside bin/.
 Creates unit/config, then daemon-reload. No start, AWS call, package installation
 or preparation. --enable explicitly enables future power-on; otherwise existing
 enablement is unchanged. Merely preparing prerequisites never installs a service.
 
 Normal lifecycle: coordinator reserves/publishes mailbox before EC2 power-on;
 service downloads auth/config/CA as root on HOST then execs existing native
-reusable-worker-main as USER. One lease per boot; Restart=no; success leaves unit
-active(exited) until coordinator verifies cleanup and stops EC2. Failure never
-acknowledges cleanup/stop. systemctl stop is emergency process termination, NOT
-verified cleanup. Never restart/reboot an uncertain active lease.
+reusable-worker-main as USER. One supervisor per boot; serialized invocation
+leases; Restart=no. Coordinator verifies cleanup, then stops EC2 after
+FACTORY_QA_WORKER_IDLE_TIMEOUT_MS (coordinator env, default 120000).
+Credentials sync once per boot; the attempted fence and Restart=no still apply.
+There is no separate warm/one-shot lifecycle. Failure never acknowledges cleanup.
+systemctl stop is emergency process termination, NOT verified cleanup. Never
+restart/reboot an uncertain active lease.
 
 First start: sudo systemctl start product-factory-qa.service ONLY after coordinator
 reserved/published a lease and no jobs run. Repair before a lease starts can retry

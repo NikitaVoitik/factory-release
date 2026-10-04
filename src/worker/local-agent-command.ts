@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { isCoordinatorOnlyEnvironmentVariable } from "../dispatcher/worker-environment.ts";
 import type { CommandRunner } from "./command-runner.ts";
@@ -8,48 +9,130 @@ const DEFAULT_RUN_MS = 2 * 60 * 60_000;
 const STOP_GRACE_MS = 1_000;
 
 /**
- * The one-shot conversation runs as a POSIX process group. Unlike the
- * structured workers, this runner has no coordinator to abort its children.
+ * Standalone conversations own a POSIX process group. Managed QA inherits
+ * the supervised invocation group; its caller owns descendant quiescence.
  */
 export class LocalAgentCommand implements CommandRunner {
   private readonly environment: NodeJS.ProcessEnv;
   private readonly cwd: string | undefined;
+  private readonly ownership: "standalone" | "managed-qa";
 
-  constructor(environment: NodeJS.ProcessEnv, cwd?: string) {
+  constructor(
+    environment: NodeJS.ProcessEnv,
+    cwd?: string,
+    ownership: "standalone" | "managed-qa" = "standalone",
+  ) {
     this.environment = environment;
     this.cwd = cwd;
+    this.ownership = ownership;
   }
 
   async run(executable: string, args: readonly string[], input: string): Promise<boolean> {
-    if (process.platform === "win32") {
-      throw new Error("Local agent runs require a POSIX operating system");
-    }
-
     const timeoutMs = Number(this.environment.FACTORY_AGENT_RUN_TIMEOUT_MS ?? DEFAULT_RUN_MS);
 
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) {
       throw new Error("FACTORY_AGENT_RUN_TIMEOUT_MS must be a positive timer-safe integer");
     }
 
+    return (await this.execute(executable, args, input, timeoutMs)).success;
+  }
+
+  /** Read-only CLI discovery; private command output never enters error diagnostics. */
+  async read(
+    executable: string,
+    args: readonly string[],
+    bounds: { readonly maxBytes: number; readonly timeoutMs: number },
+  ): Promise<string> {
+    if (
+      !Number.isSafeInteger(bounds.maxBytes) ||
+      bounds.maxBytes < 1 ||
+      bounds.maxBytes > 2_147_483_647 ||
+      !Number.isSafeInteger(bounds.timeoutMs) ||
+      bounds.timeoutMs < 1 ||
+      bounds.timeoutMs > 2_147_483_647
+    ) {
+      throw new Error("Invalid local command read bounds");
+    }
+
+    try {
+      const result = await this.execute(executable, args, "", bounds.timeoutMs, bounds.maxBytes);
+
+      if (!result.success) {
+        throw new Error("Local command read failed");
+      }
+
+      return result.output;
+    } catch {
+      throw new Error("Local command read failed or exceeded its bounds");
+    }
+  }
+
+  private async execute(
+    executable: string,
+    args: readonly string[],
+    input: string,
+    timeoutMs: number,
+    maxBytes?: number,
+  ): Promise<{ readonly success: boolean; readonly output: string }> {
+    if (process.platform === "win32") {
+      throw new Error("Local agent runs require a POSIX operating system");
+    }
+
+    const standalone = this.ownership === "standalone";
+
     const child = spawn(executable, args, {
-      detached: true,
+      // Managed QA's supervisor owns the invocation group and descendants.
+      detached: standalone,
       env: this.environment,
       cwd: this.cwd,
-      stdio: ["pipe", "ignore", "ignore"],
+      stdio: ["pipe", maxBytes === undefined ? "ignore" : "pipe", "ignore"],
     });
 
     let timedOut = false;
     let interrupted = false;
     let inputFailed = false;
+    let outputExceeded = false;
+    let bytes = 0;
+    const chunks: Buffer[] = [];
+    let forceStop: NodeJS.Timeout | undefined;
+
+    const terminate = () => {
+      // A descendant may retain the pipe after the direct child exits.
+      // Release our reader so bounded reads can reach caller-owned cleanup.
+      child.stdout?.destroy();
+
+      if (!standalone && (child.exitCode !== null || child.signalCode !== null)) {
+        return;
+      }
+
+      signalChild(child.pid, "SIGTERM", standalone);
+
+      forceStop ??= setTimeout(() => {
+        if (standalone || (child.exitCode === null && child.signalCode === null)) {
+          signalChild(child.pid, "SIGKILL", standalone);
+        }
+      }, STOP_GRACE_MS);
+    };
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      bytes += chunk.length;
+
+      if (maxBytes !== undefined && bytes > maxBytes) {
+        outputExceeded = true;
+        terminate();
+      } else if (!outputExceeded) {
+        chunks.push(chunk);
+      }
+    });
 
     const interrupt = () => {
       interrupted = true;
-      signalGroup(child.pid, "SIGTERM");
+      terminate();
     };
 
     const timer = setTimeout(() => {
       timedOut = true;
-      signalGroup(child.pid, "SIGTERM");
+      terminate();
     }, timeoutMs);
 
     process.once("SIGINT", interrupt);
@@ -61,34 +144,47 @@ export class LocalAgentCommand implements CommandRunner {
         child.once("close", (code, signal) => resolve(code === 0 && signal === null));
       });
 
+      const stdin = child.stdin;
+
+      if (!stdin) {
+        throw new Error("Local command input is unavailable");
+      }
+
       // A command that exits before reading its prompt can close stdin early.
-      child.stdin.on("error", () => {
+      stdin.on("error", () => {
         inputFailed = true;
       });
-      child.stdin.end(input);
+      stdin.end(input);
       const success = await completed;
 
       if (timedOut || interrupted) {
         throw new Error("The named agent run timed out or was interrupted");
       }
 
-      return success && !inputFailed;
+      return {
+        success: success && !inputFailed && !outputExceeded,
+        output: outputExceeded ? "" : Buffer.concat(chunks).toString("utf8"),
+      };
     } finally {
       clearTimeout(timer);
+      clearTimeout(forceStop);
       process.removeListener("SIGINT", interrupt);
       process.removeListener("SIGTERM", interrupt);
-      await stopProcessGroup(child.pid);
+
+      if (standalone) {
+        await stopProcessGroup(child.pid);
+      }
     }
   }
 }
 
-function signalGroup(pid: number | undefined, signal: NodeJS.Signals): void {
+function signalChild(pid: number | undefined, signal: NodeJS.Signals, group = true): void {
   if (!pid) {
     return;
   }
 
   try {
-    process.kill(-pid, signal);
+    process.kill(group ? -pid : pid, signal);
   } catch (error) {
     if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) {
       throw error;
@@ -115,13 +211,13 @@ async function stopProcessGroup(pid: number | undefined): Promise<void> {
     return;
   }
 
-  signalGroup(pid, "SIGTERM");
+  signalChild(pid, "SIGTERM");
   const deadline = Date.now() + STOP_GRACE_MS;
 
   await waitForGroupExit(pid, deadline);
 
   if (groupExists(pid)) {
-    signalGroup(pid, "SIGKILL");
+    signalChild(pid, "SIGKILL");
     await waitForGroupExit(pid, Date.now() + STOP_GRACE_MS);
 
     if (groupExists(pid)) {
@@ -150,11 +246,18 @@ const BASE_ENVIRONMENT = [
   "FACTORY_AGENT_RUN_TIMEOUT_MS",
 ];
 
-/** No coordinator-only settings or arbitrary inherited secrets enter Codex. */
-export function localAgentEnvironment(
+/**
+ * Own a short private temporary directory for the invocation, independent of
+ * retained HOME/session paths. Managed callers must quiesce their descendants
+ * before removal; standalone LocalAgentCommand calls already own their groups.
+ * No coordinator-only settings or arbitrary inherited secrets enter Codex.
+ */
+export async function withLocalAgentEnvironment<Result>(
   source: NodeJS.ProcessEnv,
   runDirectory: string,
-): NodeJS.ProcessEnv {
+  run: (environment: NodeJS.ProcessEnv) => Promise<Result>,
+  quiesce?: () => Promise<void>,
+): Promise<Result> {
   const environment: NodeJS.ProcessEnv = {};
 
   for (const name of BASE_ENVIRONMENT) {
@@ -179,7 +282,6 @@ export function localAgentEnvironment(
   }
 
   environment.HOME = runDirectory;
-  environment.TMPDIR = join(runDirectory, "tmp");
   // Authentication and installed MCP definitions remain in the operator's
   // Codex home. This is not a host filesystem read boundary.
   const codexHome = source.CODEX_HOME ?? (source.HOME ? join(source.HOME, ".codex") : undefined);
@@ -189,6 +291,15 @@ export function localAgentEnvironment(
   }
 
   environment.CODEX_HOME = codexHome;
+  // os.tmpdir() may itself be an inherited long session path. POSIX /tmp is
+  // intentionally short enough for Chromium's Unix socket suffixes.
+  const temporaryDirectory = await mkdtemp("/tmp/fa-");
+  environment.TMPDIR = temporaryDirectory;
 
-  return environment;
+  try {
+    return await run(environment);
+  } finally {
+    await quiesce?.();
+    await rm(temporaryDirectory, { recursive: true, force: true });
+  }
 }

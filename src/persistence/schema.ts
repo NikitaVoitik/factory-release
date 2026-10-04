@@ -1,5 +1,13 @@
 import { sql } from "drizzle-orm";
-import { check, index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import {
+  check,
+  index,
+  integer,
+  sqliteTable,
+  text,
+  uniqueIndex,
+  type AnySQLiteColumn,
+} from "drizzle-orm/sqlite-core";
 import type { Complexity, TaskState, WorkType } from "../task.ts";
 import { TASK_COMPLEXITIES, TASK_SOURCES, type TaskType } from "../tasks/task-input.ts";
 import type { AttemptStatus, QueueEntryStatus } from "./types.ts";
@@ -8,6 +16,48 @@ import { SOFTWARE_REPOSITORIES, type SoftwareRepositoryName } from "../tasks/rep
 import type { NotionQaTriggerStatus, NotionTriggerStatus } from "../notion/notion-task-source.ts";
 
 const COMPLEXITIES = TASK_COMPLEXITIES satisfies readonly Complexity[];
+
+export const cloudConversations = sqliteTable(
+  "cloud_conversations",
+  {
+    id: text().primaryKey(),
+    sourceRef: text("source_ref").notNull().unique(),
+    agentName: text("agent_name").notNull(),
+    configSnapshot: text("config_snapshot").notNull(),
+    environmentId: text("environment_id").notNull(),
+    authActor: text("auth_actor").notNull(),
+    cloudThreadId: text("cloud_thread_id"),
+    status: text({ enum: ["creating", "idle", "running", "blocked"] }).notNull(),
+    version: integer().notNull(),
+  },
+  (table) => [
+    uniqueIndex("unique_cloud_conversation_thread").on(table.authActor, table.cloudThreadId),
+  ],
+);
+
+export const cloudConversationTurns = sqliteTable(
+  "cloud_conversation_turns",
+  {
+    id: text().primaryKey(),
+    conversationId: text("conversation_id")
+      .notNull()
+      .references(() => cloudConversations.id),
+    version: integer().notNull(),
+    status: text({ enum: ["submitting", "accepted", "completed", "blocked"] }).notNull(),
+    cloudTurnId: text("cloud_turn_id"),
+    reply: text(),
+  },
+  (table) => [
+    uniqueIndex("unique_cloud_conversation_turn_version").on(table.conversationId, table.version),
+    uniqueIndex("unique_cloud_conversation_turn_receipt").on(
+      table.conversationId,
+      table.cloudTurnId,
+    ),
+    uniqueIndex("one_active_cloud_conversation_turn")
+      .on(table.conversationId)
+      .where(sql`${table.status} IN ('submitting', 'accepted')`),
+  ],
+);
 
 export const slackThreads = sqliteTable(
   "slack_threads",
@@ -233,16 +283,85 @@ export const codexCloudAttempts = sqliteTable(
   (table) => [index("codex_cloud_attempts_by_status").on(table.status, table.createdAt)],
 );
 
+export const qaSessionBindings = sqliteTable("qa_session_bindings", {
+  conversationId: text("conversation_id").primaryKey(),
+  sourceRef: text("source_ref").notNull().unique(),
+  configSnapshot: text("config_snapshot").notNull(),
+  agentName: text("agent_name", { enum: ["qa"] }).notNull(),
+});
+
+export const qaSessionLeases = sqliteTable(
+  "qa_session_leases",
+  {
+    id: text().primaryKey(),
+    workerId: text("worker_id")
+      .notNull()
+      .references((): AnySQLiteColumn => reusableWorkers.workerId),
+    generation: integer().notNull(),
+    kind: text({ enum: ["conversation", "structured-qa"] }).notNull(),
+    taskAttemptId: text("task_attempt_id")
+      .unique()
+      .references(() => attempts.id),
+    conversationId: text("conversation_id")
+      .notNull()
+      .references(() => qaSessionBindings.conversationId),
+    sourceRef: text("source_ref").notNull(),
+    configSnapshot: text("config_snapshot").notNull(),
+    message: text(),
+    expectedVersion: integer("expected_version").notNull(),
+    expectedThreadId: text("expected_thread_id"),
+    expectedSnapshotJson: text("expected_snapshot_json"),
+    credentialDigest: text("credential_digest").notNull(),
+    status: text({ enum: ["reserved", "running", "completed", "blocked"] }).notNull(),
+    fetched: integer({ mode: "boolean" }).notNull().default(false),
+    warmBoot: integer("warm_boot", { mode: "boolean" }).notNull(),
+    reply: text(),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("one_active_qa_session")
+      .on(table.conversationId)
+      .where(sql`${table.status} IN ('reserved', 'running', 'blocked')`),
+    uniqueIndex("unique_qa_worker_generation").on(table.workerId, table.generation),
+    check("qa_session_generation", sql`${table.generation} > 0 AND ${table.expectedVersion} >= 0`),
+    check("qa_session_config", sql`json_valid(${table.configSnapshot})`),
+    check(
+      "qa_session_mode",
+      sql`(
+      (${table.kind} = 'conversation' AND ${table.taskAttemptId} IS NULL AND ${table.message} IS NOT NULL)
+      OR (${table.kind} = 'structured-qa' AND ${table.taskAttemptId} IS NOT NULL AND ${table.message} IS NULL)
+    )`,
+    ),
+    check(
+      "qa_session_checkpoint",
+      sql`(
+      (${table.expectedVersion} = 0 AND ${table.expectedThreadId} IS NULL AND ${table.expectedSnapshotJson} IS NULL)
+      OR (${table.expectedVersion} > 0 AND ${table.expectedThreadId} IS NOT NULL AND ${table.expectedSnapshotJson} IS NOT NULL AND json_valid(${table.expectedSnapshotJson}))
+    )`,
+    ),
+    check("qa_session_reply", sql`${table.status} <> 'completed' OR ${table.reply} IS NOT NULL`),
+    check(
+      "qa_session_digest",
+      sql`length(${table.credentialDigest}) = 64 AND ${table.credentialDigest} NOT GLOB '*[^0-9a-f]*'`,
+    ),
+  ],
+);
+
 export const reusableWorkers = sqliteTable(
   "reusable_workers",
   {
     workerId: text("worker_id").primaryKey(),
     instanceId: text("instance_id").notNull().unique(),
-    state: text({ enum: ["stopped", "starting", "running", "stopping", "quarantined"] }).notNull(),
+    state: text({
+      enum: ["stopped", "idle", "starting", "running", "stopping", "releasing", "quarantined"],
+    }).notNull(),
     generation: integer().notNull(),
     attemptId: text("attempt_id")
       .unique()
       .references(() => attempts.id),
+    qaSessionLeaseId: text("qa_session_lease_id")
+      .unique()
+      .references((): AnySQLiteColumn => qaSessionLeases.id),
     bootId: text("boot_id"),
     lastBootId: text("last_boot_id"),
     bootstrapVersion: integer("bootstrap_version"),
@@ -259,11 +378,17 @@ export const reusableWorkers = sqliteTable(
     check(
       "worker_lease_matches_state",
       sql`(
-        (${table.state} = 'stopped' AND ${table.attemptId} IS NULL AND ${table.bootId} IS NULL AND ${table.bootstrapVersion} IS NULL)
-        OR (${table.state} = 'starting' AND ${table.attemptId} IS NOT NULL AND ${table.bootId} IS NULL)
-        OR (${table.state} IN ('running', 'stopping') AND ${table.attemptId} IS NOT NULL AND ${table.bootId} IS NOT NULL)
-        OR (${table.state} = 'quarantined' AND ${table.attemptId} IS NOT NULL)
+        (${table.state} = 'stopped' AND ${table.attemptId} IS NULL AND ${table.qaSessionLeaseId} IS NULL AND ${table.bootId} IS NULL AND ${table.bootstrapVersion} IS NULL)
+        OR (${table.state} = 'idle' AND ${table.attemptId} IS NULL AND ${table.qaSessionLeaseId} IS NULL AND ${table.bootId} IS NULL AND ${table.bootstrapVersion} IS NULL AND ${table.lastBootId} IS NOT NULL AND ${table.clearedVersion} IS NOT NULL)
+        OR (${table.state} = 'stopping' AND ${table.attemptId} IS NULL AND ${table.qaSessionLeaseId} IS NULL AND ${table.bootId} IS NULL AND ${table.bootstrapVersion} IS NULL AND ${table.lastBootId} IS NOT NULL AND ${table.clearedVersion} IS NOT NULL)
+        OR (${table.state} = 'starting' AND (${table.attemptId} IS NOT NULL OR ${table.qaSessionLeaseId} IS NOT NULL) AND ${table.bootId} IS NULL)
+        OR (${table.state} IN ('running', 'stopping', 'releasing') AND (${table.attemptId} IS NOT NULL OR ${table.qaSessionLeaseId} IS NOT NULL) AND ${table.bootId} IS NOT NULL)
+        OR ${table.state} = 'quarantined'
       )`,
+    ),
+    check(
+      "one_worker_lease_protocol",
+      sql`${table.attemptId} IS NULL OR ${table.qaSessionLeaseId} IS NULL`,
     ),
   ],
 );

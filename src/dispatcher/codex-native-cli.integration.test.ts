@@ -23,11 +23,13 @@ const actor = createHash("sha256").update(`${account}\0${user}`).digest("hex");
 const PARAMS = v.object({
   threadId: v.optional(v.string()),
   cursor: v.optional(v.string()),
+  model: v.optional(v.string()),
+  effort: v.optional(v.string()),
   input: v.optional(v.array(v.object({ type: v.string(), text: v.string() }))),
 });
 
 type FixtureResult = {
-  thread?: { id: string };
+  thread?: { id: string; environments?: { environmentConfigId: string }[] };
   model?: string;
   turn?: { id: string; status: string };
   nextCursor?: string | null;
@@ -156,7 +158,10 @@ async function fixture(mode = "accepted") {
         let result: FixtureResult = {};
 
         if (packet.method === "thread/start") {
-          result = { thread: { id: "thread-1" }, model: "provider-default" };
+          result = {
+            thread: { id: "thread-1", environments: [{ environmentConfigId: environment }] },
+            model: "provider-default",
+          };
         }
 
         if (packet.method === "turn/start") {
@@ -164,7 +169,9 @@ async function fixture(mode = "accepted") {
         }
 
         if (packet.method === "thread/read") {
-          result = { thread: { id: "thread-1" } };
+          result = {
+            thread: { id: "thread-1", environments: [{ environmentConfigId: environment }] },
+          };
         }
 
         if (packet.method === "thread/turns/list") {
@@ -256,6 +263,12 @@ async function fixture(mode = "accepted") {
             clearTimeout(deadline);
             done({ code, stdout, stderr });
           });
+          child.stdin.on("error", (error: NodeJS.ErrnoException) => {
+            // Argument validation may exit before reading a large prompt.
+            if (error.code !== "EPIPE") {
+              reject(error);
+            }
+          });
           child.stdin.end(prompt);
         },
       );
@@ -287,7 +300,23 @@ test("CLI-only discovery, submission and same-actor readback run through real tr
       { id: environment, name: "synthetic", auth_actor: actor },
     ]);
     const prompt = "Synthetic pinned software instructions.\n" + "x".repeat(3 * 1024 * 1024);
-    const started = await f.run(["exec", "--env", environment, "--auth-actor", actor, "-"], prompt);
+
+    const started = await f.run(
+      [
+        "exec",
+        "--env",
+        environment,
+        "--auth-actor",
+        actor,
+        "--model",
+        "gpt-6.1-sol",
+        "--reasoning-effort",
+        "high",
+        "-",
+      ],
+      prompt,
+    );
+
     expect(started.code).toBe(0);
     const newline = started.stdout.indexOf("\n");
     expect(JSON.parse(started.stdout.slice(newline + 1))).toMatchObject({
@@ -320,13 +349,64 @@ test("CLI-only discovery, submission and same-actor readback run through real tr
     });
     expect(f.httpAuth.every((header) => header.startsWith("Bearer "))).toBe(true);
     expect(f.calls.filter((c) => c.method === "thread/start")).toHaveLength(1);
+    expect(f.calls.find((c) => c.method === "thread/start")?.params?.model).toBe("gpt-6.1-sol");
     expect(f.calls.find((c) => c.method === "turn/start")?.params).toMatchObject({
       threadId: "thread-1",
+      effort: "high",
       input: [{ type: "text", text: prompt }],
     });
     expect(started.stdout + started.stderr + status.stdout + status.stderr).not.toContain(
       f.cache.tokens.access_token,
     );
+  } finally {
+    await f.cleanup();
+  }
+}, 30_000);
+
+test.each([undefined, "high"] as const)(
+  "Cloud conversation turn delivers its captured model/effort without inventing a default: %s",
+  async (effort) => {
+    const f = await fixture();
+
+    try {
+      const result = await f.run([
+        "conversation-continue",
+        "thread-1",
+        "--env",
+        environment,
+        "--auth-actor",
+        actor,
+        ...(effort ? ["--model", "gpt-6.1-sol", "--reasoning-effort", effort] : []),
+        "-",
+      ]);
+
+      expect(result.code).toBe(0);
+      const turn = f.calls.find((call) => call.method === "turn/start")?.params;
+      expect(turn?.model).toBe(effort ? "gpt-6.1-sol" : undefined);
+      expect(turn?.effort).toBe(effort);
+      expect(f.calls.filter((call) => call.method === "turn/start")).toHaveLength(1);
+    } finally {
+      await f.cleanup();
+    }
+  },
+  30_000,
+);
+
+test("invalid reasoning effort fails before any remote request", async () => {
+  const f = await fixture();
+
+  try {
+    const result = await f.run([
+      "exec",
+      "--env",
+      environment,
+      "--reasoning-effort",
+      "not-an-effort",
+      "-",
+    ]);
+
+    expect(result.code).not.toBe(0);
+    expect(f.calls).toEqual([]);
   } finally {
     await f.cleanup();
   }

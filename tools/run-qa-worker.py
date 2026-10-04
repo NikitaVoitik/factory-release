@@ -9,6 +9,7 @@ import shlex
 import stat
 import subprocess
 import sys
+import time
 
 SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
 INSTALLATION_PENDING = Path("/opt/product-factory-qa/service/installation-pending")
@@ -16,6 +17,7 @@ INSTALLATION_PENDING = Path("/opt/product-factory-qa/service/installation-pendin
 BROWSER_KEYS = {
     "PLAYWRIGHT_MCP_BROWSER", "PLAYWRIGHT_MCP_HEADLESS",
     "PLAYWRIGHT_MCP_SANDBOX", "PLAYWRIGHT_MCP_EXECUTABLE_PATH",
+    "PLAYWRIGHT_BROWSERS_PATH",
 }
 RUNTIME_KEYS = {
     "FACTORY_REUSABLE_WORKER_ID", "FACTORY_WORKER_HTTPS_ORIGIN",
@@ -49,8 +51,12 @@ def runtime_tools(directory):
     directory = root_path(directory)
     if not directory.is_dir():
         raise ValueError("Runtime tools require a root-managed directory")
-    for name in ("node", "gh", "codex"):
-        path = directory / name
+    root_file(directory.parent / "codex-package.json")
+    # Keep the canonical package layout intact. Checking only the CLI or
+    # code-mode host misses failures that occur on the first sandboxed shell.
+    paths = [directory / name for name in ("node", "gh", "codex", "codex-code-mode-host")]
+    paths += [directory.parent / member for member in ("codex-resources/bwrap", "codex-path/rg")]
+    for path in paths:
         # Prepared node is a symlink into a root-owned versioned prefix. Check
         # every symlink hop's parent, then the resolved file and its ancestors.
         seen = set()
@@ -106,16 +112,21 @@ def require_idle():
             continue
         if any(Path(os.fsdecode(argument)).name in {
             "reusable-worker-main.ts", "qa-worker-main.ts", "software-worker-main.ts",
+            "qa-session-worker-main.ts",
         } for argument in arguments):
             raise ValueError("An existing factory worker is active")
 
 
-def sync(config):
+def sync(config, startup):
+    startup["stage"] = "installation_checks"
     if os.geteuid() != 0:
         raise ValueError("Credential sync requires root")
     require_complete_installation()
+    startup["stage"] = "runtime_tools"
     runtime_tools(config["tool_bin"])
+    startup["stage"] = "idle_check"
     require_idle()
+    startup["stage"] = "state_and_boot_fence"
     state = Path(config["state"])
     if not state.exists():
         root_path(state.parent)
@@ -133,6 +144,7 @@ def sync(config):
         "AWS_EC2_METADATA_DISABLED": "false", "AWS_EC2_METADATA_V1_DISABLED": "true",
         "LANG": "C.UTF-8",
     }
+    startup["stage"] = "credential_tool_validation"
     root_file(Path(config["credential_tool"]).with_name("private_tls.py"))
     command = [
         "/usr/bin/python3", str(root_file(config["credential_tool"])), "download",
@@ -143,8 +155,10 @@ def sync(config):
         "--tls-ca-sha256", config["tls_ca_sha256"],
     ]
     # Credential failures are fatal; diagnostics may contain private data.
+    startup["stage"] = "credential_download"
     subprocess.run(command, env=clean, check=True, stdout=subprocess.DEVNULL,
                    stderr=subprocess.DEVNULL)
+    startup["stage"] = "environment_validation"
     environment = env_data(config["runtime_env"], RUNTIME_KEYS)
     pinned = {
         "AWS_REGION": config["region"],
@@ -155,6 +169,7 @@ def sync(config):
     for key, value in pinned.items():
         if key in environment and environment[key] != value:
             raise ValueError("Runtime identity does not match installation")
+    startup["stage"] = "browser_validation"
     browser = env_data(config["browser_env"], BROWSER_KEYS, exports=True)
     if set(browser) != BROWSER_KEYS or any(
         browser.get(key) != value for key, value in {
@@ -164,7 +179,12 @@ def sync(config):
         }.items()
     ):
         raise ValueError("Worker browser preparation is incomplete")
+    cache = Path(browser["PLAYWRIGHT_BROWSERS_PATH"])
+    if not cache.is_absolute() or not cache.is_dir():
+        raise ValueError("Worker browser cache must be an existing absolute directory")
+    startup["stage"] = "tls_validation"
     root_file(config["ca"])
+    startup["stage"] = "environment_installation"
     environment.update(pinned)
     environment.update(browser)
     environment.update({
@@ -195,18 +215,24 @@ def sync(config):
         json.dump(environment, stream)
         stream.flush()
         os.fsync(stream.fileno())
+    startup["stage"] = "boot_fence_installation"
     # Fence retries BEFORE ExecStart can read a mailbox or perform any cleanup.
+    # In warm mode this fences the single supervisor, not each invocation.
     with guard.open("x") as stream:
         os.fchmod(stream.fileno(), 0o600)
         stream.write(Path("/proc/sys/kernel/random/boot_id").read_text())
 
 
-def run(config):
+def run(config, startup):
+    startup["stage"] = "installation_checks"
     if os.geteuid() != config["uid"] or os.geteuid() == 0:
         raise ValueError("Runtime must use the configured nonroot identity")
     require_complete_installation()
+    startup["stage"] = "runtime_tools"
     runtime_tools(config["tool_bin"])
+    startup["stage"] = "environment_loading"
     environment = json.loads(root_file(Path(config["state"]) / "runtime.json").read_text())
+    startup["stage"] = "private_auth_validation"
     for key, filename in (("codex_dir", "auth.json"), ("codex_dir", "config.toml"),
                           ("github_dir", "hosts.yml")):
         directory = Path(config[key])
@@ -224,9 +250,11 @@ def run(config):
         with path.open("rb") as stream:
             if not stream.read(1):
                 raise ValueError("Private authentication is empty")
+    startup["stage"] = "tls_validation"
     with root_file(config["ca"]).open("rb") as stream:
         if not stream.read(1):
             raise ValueError("Trusted CA is empty")
+    startup["stage"] = "browser_secrets_validation"
     secret_path = Path(config["runtime_env"]).with_name("playwright-secrets.env")
     if environment.get("PLAYWRIGHT_MCP_SECRETS_FILE") != str(secret_path):
         raise ValueError("Staging secrets do not match installation")
@@ -246,36 +274,65 @@ def run(config):
             raise ValueError("Staging secrets are empty")
     # Validate installed authentication as the actual runtime UID, never root.
     # Status is not proof of per-repository scopes; clone still owns that check.
-    for command in (
-        [config["tool_bin"] + "/gh", "auth", "status", "--hostname", "github.com"],
-        [config["tool_bin"] + "/codex", "login", "status"],
+    for stage, command in (
+        ("github_auth_status", [config["tool_bin"] + "/gh", "auth", "status", "--hostname", "github.com"]),
+        ("codex_login_status", [config["tool_bin"] + "/codex", "login", "status"]),
     ):
+        startup["stage"] = stage
         subprocess.run(command, env=environment, cwd="/", check=True, timeout=20,
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL)
+    startup["stage"] = "runtime_directory_validation"
     for directory in ("workspace_root", "artifact_root", "agent_run_root"):
         path = Path(config[directory])
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
         info = path.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != config["uid"] or info.st_mode & 0o077:
             raise ValueError("Runtime roots must be private and worker-owned")
+    startup["stage"] = "supervisor_exec"
     os.chdir(config["factory_root"])
     os.execve(config["tool_bin"] + "/node",
               [config["tool_bin"] + "/node", "src/worker/reusable-worker-main.ts"], environment)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("sync", "run"))
-    parser.add_argument("--config", required=True)
-    args = parser.parse_args()
-    config = json.loads(root_file(args.config).read_text())
-    (sync if args.phase == "sync" else run)(config)
+class StartupArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse's default error includes untrusted argument values.
+        raise ValueError("Invalid startup arguments")
+
+
+def main(args=None):
+    started = time.monotonic()
+    startup = {"phase": "startup", "stage": "arguments"}
+    try:
+        parser = StartupArgumentParser(description=__doc__)
+        parser.add_argument("phase", choices=("sync", "run"))
+        parser.add_argument("--config", required=True)
+        args = parser.parse_args(args)
+        startup.update(phase=args.phase, stage="configuration")
+        config = json.loads(root_file(args.config).read_text())
+        (sync if args.phase == "sync" else run)(config, startup)
+    except Exception as error:
+        # Never format exception text, command arguments, output, or environment.
+        reason = next((kind.__name__ for kind in (
+            subprocess.TimeoutExpired, subprocess.CalledProcessError,
+            json.JSONDecodeError, UnicodeError, ValueError, KeyError, TypeError,
+            OSError,
+        ) if isinstance(error, kind)), "Exception")
+        detail = ""
+        if isinstance(error, subprocess.TimeoutExpired):
+            detail = " timeout=true"
+        elif isinstance(error, subprocess.CalledProcessError) and type(error.returncode) is int:
+            detail = f" returncode={error.returncode}"
+        print(
+            f"QA worker startup failed phase={startup['phase']} stage={startup['stage']} "
+            f"error={reason}{detail} elapsed_seconds={time.monotonic() - started:.3f}; "
+            "no lease cleanup or stop was acknowledged.",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception:
-        print("QA worker startup failed; no lease cleanup or stop was acknowledged.", file=sys.stderr)
-        sys.exit(1)
+    sys.exit(main())

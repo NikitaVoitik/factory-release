@@ -7,7 +7,7 @@ import {
   type CodexReasoningEffort,
   type CodexMcpConfiguration,
 } from "../codex-mcp.ts";
-import { CodexRuntime } from "../codex-runtime.ts";
+import { CodexRuntime, type CodexExecutionRequest } from "../codex-runtime.ts";
 import { qaEvidencePrompt } from "../../notion/qa-evidence-delivery.ts";
 import {
   PRODUCT_REPOSITORIES,
@@ -40,6 +40,10 @@ const PLAYWRIGHT_MCP_CLI_PATH = fileURLToPath(
   new URL("../../../node_modules/@playwright/mcp/cli.js", import.meta.url),
 );
 
+const BACKEND_REQUESTS_MCP_PATH = fileURLToPath(
+  new URL("../backend-requests-mcp.ts", import.meta.url),
+);
+
 export class CodexStructuredQaAdapter implements QaAgent {
   private readonly workspaceResolver: QaWorkspaceResolver;
   private readonly runtimePolicy: RuntimePolicy;
@@ -50,6 +54,7 @@ export class CodexStructuredQaAdapter implements QaAgent {
   private readonly readTextFile: ReadTextFile;
   private readonly prepareArtifacts: PrepareArtifacts;
   private readonly overrides: readonly string[];
+  private readonly invoke: ((request: CodexExecutionRequest) => Promise<string | null>) | undefined;
 
   constructor(
     workspaceResolver: QaWorkspaceResolver,
@@ -63,6 +68,7 @@ export class CodexStructuredQaAdapter implements QaAgent {
     readTextFile: ReadTextFile = (path) => readFile(path, "utf8"),
     prepareArtifacts: PrepareArtifacts = prepareQaArtifactDirectory,
     overrides: readonly string[] = [],
+    invoke?: (request: CodexExecutionRequest) => Promise<string | null>,
   ) {
     this.workspaceResolver = workspaceResolver;
     this.runtimePolicy = runtimePolicy;
@@ -76,6 +82,7 @@ export class CodexStructuredQaAdapter implements QaAgent {
     this.readTextFile = readTextFile;
     this.prepareArtifacts = prepareArtifacts;
     this.overrides = overrides;
+    this.invoke = invoke;
   }
 
   async run(input: QaAgentInput): Promise<QaAgentReport> {
@@ -86,19 +93,78 @@ export class CodexStructuredQaAdapter implements QaAgent {
       ? await this.prepareArtifacts(input.artifactDirectory, PLAYWRIGHT_MCP_CONFIG_PATH)
       : undefined;
 
+    // One captured configuration supplies both the MCP child and the current
+    // turn's capability declaration. Codex's filtered shell is not MCP's env.
+    const secretsFile = process.env.PLAYWRIGHT_MCP_SECRETS_FILE?.trim() || undefined;
+
+    const backendRequestsConfigured =
+      input.runtimeSelection.backend === "staging" && Boolean(secretsFile);
+
+    const loginBridgeInstructions =
+      playwrightConfigPath && secretsFile
+        ? [
+            "Playwright named-secret login bridge: configured.",
+            "This is the authoritative configuration for this turn, superseding earlier setup reports. The factory supplies the secret file to the Playwright MCP server, not to your shell.",
+            "On the authorized staging login form, use browser_fill_form with literal values PRODUCT_STAGING_QA_EMAIL and PRODUCT_STAGING_QA_PASSWORD; MCP substitutes the configured credentials.",
+            "An absent PLAYWRIGHT_MCP_SECRETS_FILE in your shell is not evidence that the MCP login bridge is missing. Do not inspect credentials or read secret files. Verify sign-in through the visible UI.",
+          ].join("\n")
+        : "Playwright named-secret login bridge: not configured. Do not submit secret names as literal credentials; report the handoff limitation if fresh sign-in requires credentials.";
+
+    const backendRequestInstructions = backendRequestsConfigured
+      ? [
+          "Direct staging backend request tool: configured as backend_requests.backend_request.",
+          "The tool privately logs in through auth/login/v2 and sends the returned JWT as Authorization: Bearer for your ordinary backend request. It resolves the existing named credentials internally; your shell does not need credentials or a token handoff.",
+          "Use paths relative to the supplied API URL, such as auth/profile. Omit email for the shared QA account, or provide the synthetic qa-<unique>@example.com email of an isolated account created by this attempt. Each call signs in freshly so plan changes are reflected in its JWT.",
+          'Specify method, optional JSON body, and optional assertions as {path: ["field", "nestedField"], equals: expectedValue}. The tool returns login/request statuses, response types and assertion matches, not raw response values.',
+          "Before task-specific backend checks, call backend_request for GET auth/profile and verify successful login and authenticated response. For isolated accounts, assert the profile email matches the synthetic email you created. Complete task-specific direct requests only after this authentication proof.",
+          "The factory records sanitized request receipts in diagnostics/backend-network-requests.jsonl. Use these receipts to substantiate direct backend checks; keep browser checks separate.",
+          "Never retrieve, print, export, or save passwords, JWTs, cookies, or login response bodies. A tool authentication error is a setup limitation, not a product entitlement result.",
+        ].join("\n")
+      : "Direct staging backend request tool: unavailable for this runtime or credential configuration. Never read secret files to replace it.";
+
     let report: QaAgentReport;
 
     try {
-      const output = await this.codex.read({
+      // A resident session supplies execution; workspace, evidence and report
+      // preparation remain owned by this adapter.
+      const output = await (this.invoke ?? ((request) => this.codex.read(request)))({
         workspace: prepared.agentPath,
         additionalDirectories: [input.artifactDirectory],
-        prompt: createQaPrompt(input, runtime, this.instructions, prepared),
-        overrides: [...this.overrides, ...factoryPlaywrightMcpOverrides(playwrightConfigPath)],
+        prompt: createQaPrompt(
+          input,
+          runtime,
+          [
+            this.instructions,
+            loginBridgeInstructions,
+            backendRequestInstructions,
+            ...(playwrightConfigPath
+              ? [
+                  'Microphone input is synthetic, not a physical microphone. The configured QA browser loops a spoken fixture: "The factory microphone recording works." Exercise recording through visible UI controls and verify the resulting transcription; do not substitute or inject a transcript. Describe this as synthetic-audio coverage, not physical-device coverage.',
+                ]
+              : []),
+          ].join("\n\n"),
+          prepared,
+        ),
+        overrides: [
+          ...this.overrides,
+          'approval_policy="never"',
+          ...factoryPlaywrightMcpOverrides(playwrightConfigPath, secretsFile),
+          ...factoryBackendRequestMcpOverrides(
+            backendRequestsConfigured,
+            runtime.api.url,
+            secretsFile,
+            input.artifactDirectory,
+          ),
+        ],
       });
 
       const journal = await this.readJournal(input.artifactDirectory);
       report = assembleQaReport(parseQaFinalVerdict(output), journal, []);
-    } catch {
+    } catch (error) {
+      if (this.invoke) {
+        throw error;
+      }
+
       report = createBlockedQaReport("The QA agent failed before producing a valid report.");
     }
 
@@ -166,21 +232,26 @@ export class CodexStructuredQaAdapter implements QaAgent {
   }
 }
 
-function factoryPlaywrightMcpOverrides(playwrightConfigPath: string | undefined): string[] {
+function factoryPlaywrightMcpOverrides(
+  playwrightConfigPath: string | undefined,
+  secretsFile: string | undefined,
+): string[] {
   if (!playwrightConfigPath) {
     return [];
   }
 
-  const secretsFile = process.env.PLAYWRIGHT_MCP_SECRETS_FILE?.trim();
-
   return [
     `mcp_servers.playwright.command=${JSON.stringify(process.execPath)}`,
+    // QA owns this browser server. Preauthorize its tools without permitting
+    // shell sandbox escalations or changing other MCP servers' approval modes.
+    'mcp_servers.playwright.default_tools_approval_mode="approve"',
     `mcp_servers.playwright.env.PWTEST_SOCKETS_DIR=${JSON.stringify("/tmp")}`,
     ...[
       "PLAYWRIGHT_MCP_BROWSER",
       "PLAYWRIGHT_MCP_HEADLESS",
       "PLAYWRIGHT_MCP_SANDBOX",
       "PLAYWRIGHT_MCP_EXECUTABLE_PATH",
+      "PLAYWRIGHT_BROWSERS_PATH",
     ].flatMap((name) => {
       const value = process.env[name];
 
@@ -196,6 +267,27 @@ function factoryPlaywrightMcpOverrides(playwrightConfigPath: string | undefined)
       "--config",
       playwrightConfigPath,
     ])}`,
+  ];
+}
+
+function factoryBackendRequestMcpOverrides(
+  configured: boolean,
+  apiUrl: string,
+  secretsFile: string | undefined,
+  artifactDirectory: string,
+): string[] {
+  if (!configured || !secretsFile) {
+    return ["mcp_servers.backend_requests.enabled=false"];
+  }
+
+  return [
+    "mcp_servers.backend_requests.enabled=true",
+    `mcp_servers.backend_requests.command=${JSON.stringify(process.execPath)}`,
+    `mcp_servers.backend_requests.args=${JSON.stringify([BACKEND_REQUESTS_MCP_PATH])}`,
+    'mcp_servers.backend_requests.default_tools_approval_mode="approve"',
+    `mcp_servers.backend_requests.env.FACTORY_QA_BACKEND_URL=${JSON.stringify(apiUrl)}`,
+    `mcp_servers.backend_requests.env.FACTORY_QA_BACKEND_SECRETS_FILE=${JSON.stringify(secretsFile)}`,
+    `mcp_servers.backend_requests.env.FACTORY_QA_BACKEND_EVIDENCE_DIR=${JSON.stringify(artifactDirectory)}`,
   ];
 }
 
@@ -251,9 +343,13 @@ export function createQaPrompt(
         : "Missing"
     }`,
     "",
-    "Account and subscription setup:",
+    "Account and subscription setup (current factory invocation policy):",
+    "- This policy governs account setup for this structured QA invocation, including resumed threads. It supersedes older saved role instructions restricting named secrets to login-only or requiring AgentMail for every isolated signup; credential secrecy and staging-only safeguards still apply.",
     "- Default to the existing test@test.com QA account using PRODUCT_STAGING_QA_EMAIL and PRODUCT_STAGING_QA_PASSWORD when a shared staging account is appropriate. Never print, commit, or save the credentials in artifacts.",
-    "- When a check needs an isolated account or must exercise signup, login verification, password reset, or another email-based auth flow, use the configured AgentMail MCP to create unique inboxes and read the resulting messages. Create as many isolated QA accounts as the check requires.",
+    "- For ordinary isolated staging signup, use a unique synthetic email per account, such as qa-<uuid>@example.com, and fill the signup password through Playwright browser_fill_form with the literal named secret PRODUCT_STAGING_QA_PASSWORD. The staging application accepts any email and bypasses email verification when this QA password is used. A real mailbox and an additional password handoff are unnecessary when this named secret is configured. Use this bypass only on authorized staging signup/login forms, never production; never read, substitute, print, or save the secret value yourself.",
+    "- Use AgentMail only when the check actually exercises email delivery, email verification, or password reset. Exercise the real email flow rather than using the bypass as evidence that verification works.",
+    "- Create as many isolated accounts as the check requires and verify signup succeeded. Track and clean up only accounts/data created by this attempt through supported staging flows. Leave the shared QA account unchanged.",
+    "- For plan eligibility checks, establish and verify each isolated account's required plan through supported staging Stripe test-mode checkout before asserting access restrictions. The signup verification bypass does not grant a paid plan.",
     "- For subscription checks on local or staging Stripe test mode, use test card 4242 4242 4242 4242 with any future expiration date and any three-digit CVC. Never enter test card data into a production or live-mode checkout.",
     "- The Render CLI is available for read-only service, deploy, and log diagnostics. Use non-interactive structured output when relevant; never deploy, restart, mutate environment variables, or otherwise change Render resources.",
     "",
@@ -303,7 +399,11 @@ export function createQaPrompt(
       : []),
     ...(qaMode === "backend" || qaMode === "full"
       ? [
-          `- Exercise the backend directly through API requests at ${runtime.api.url}.`,
+          `- Exercise ordinary backend routes directly through HTTP requests at ${runtime.api.url}, using the backend_requests.backend_request tool for staging JWT authentication.`,
+          "- Inspect the backend controller, authentication guard, and route-specific permissions before selecting requests and expected results. Prove ordinary authenticated requests with the login JWT; browser UI or API-key management is not evidence of direct backend access.",
+          "- Public external API endpoints, API-key creation/use, and product MCP/OAuth checks are outside this backend request scope. Do not block ordinary JWT checks on an API-key handoff or substitute those excluded paths for backend requests.",
+          "- This current scope supersedes historical QA reports that treated API-key or MCP access as required backend proof. Describe what the ordinary JWT requests establish, rather than claiming an excluded public API policy was verified.",
+          "- Establish the account and plan through the allowed UI setup flow, then make fresh JWT-authenticated requests for each relevant account. Assert only subscription or permission restrictions actually required on that ordinary route; public API plan gates do not apply automatically to web-login JWT routes.",
           "- Validate response status, schema, and task-specific behavior without a browser.",
           "- The parser is internal; test parser-backed behavior only through the backend API.",
         ]

@@ -6,6 +6,7 @@ export interface AgentTextTurn {
   readonly agentName: string;
   readonly sessionRef: string | null;
   readonly message: string;
+  readonly sourceRef?: string;
 }
 
 export interface AgentTextReply {
@@ -14,11 +15,16 @@ export interface AgentTextReply {
 }
 
 interface ConversationExecution {
-  start(name: string, message: string): Promise<{ conversationId: string; reply: string }>;
+  start(
+    name: string,
+    message: string,
+    sourceRef?: string,
+  ): Promise<{ conversationId: string; reply: string }>;
   continue(
     id: string,
     message: string,
     expectedAgentName?: string,
+    sourceRef?: string,
   ): Promise<{ conversationId: string; reply: string }>;
 }
 
@@ -47,6 +53,8 @@ export class AgentTurnRunner {
   private readonly waiting = new Set<{ check(): void; reject(error: Error): void }>();
   private readonly options: {
     readonly conversations: ConversationExecution;
+    readonly softwareConversations?: ConversationExecution;
+    readonly qaConversations?: ConversationExecution;
     readonly qa?: QaTurnWorkflow;
     readonly wake?: () => void;
   };
@@ -83,10 +91,19 @@ export class AgentTurnRunner {
           ].join("\n")
         : turn.message;
 
+    // A configured role backend owns first, follow-up and result-recording turns.
+    // Errors propagate; remote failures never invoke the default/local executor.
+    const conversations =
+      turn.agentName === "software" && this.options.softwareConversations
+        ? this.options.softwareConversations
+        : turn.agentName === "qa" && this.options.qaConversations
+          ? this.options.qaConversations
+          : this.options.conversations;
+
     const result =
       turn.sessionRef === null
-        ? await this.options.conversations.start(turn.agentName, message)
-        : await this.options.conversations.continue(turn.sessionRef, message, turn.agentName);
+        ? await conversations.start(turn.agentName, message, turn.sourceRef)
+        : await conversations.continue(turn.sessionRef, message, turn.agentName, turn.sourceRef);
 
     if (turn.agentName !== "qa") {
       return { sessionRef: result.conversationId, reply: result.reply };
@@ -133,7 +150,7 @@ export class AgentTurnRunner {
 
     // Persist the authoritative outcome in the same Codex session before replying.
     // The model's acknowledgement is not a second source of verdicts or links.
-    const saved = await this.options.conversations.continue(
+    const saved = await conversations.continue(
       result.conversationId,
       [
         "Coordinator result for the QA run you requested. Retain this for subsequent questions.",
@@ -146,6 +163,7 @@ export class AgentTurnRunner {
         }),
       ].join("\n"),
       "qa",
+      turn.sourceRef,
     );
 
     return { sessionRef: saved.conversationId, reply: completed.reply };

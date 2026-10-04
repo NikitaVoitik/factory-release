@@ -7,6 +7,23 @@ type NotionPollingEnvironment = Partial<
   >
 >;
 
+export const DEFAULT_QA_WORKER_IDLE_TIMEOUT_MS = 120_000;
+
+export function createQaWorkerConfig(
+  environment: Partial<Record<"FACTORY_QA_WORKER_IDLE_TIMEOUT_MS", string>> = process.env,
+) {
+  const value =
+    environment.FACTORY_QA_WORKER_IDLE_TIMEOUT_MS ?? String(DEFAULT_QA_WORKER_IDLE_TIMEOUT_MS);
+
+  const idleTimeoutMs = Number(value);
+
+  if (!/^\d+$/u.test(value) || !Number.isSafeInteger(idleTimeoutMs)) {
+    throw new Error("FACTORY_QA_WORKER_IDLE_TIMEOUT_MS must be a nonnegative safe integer");
+  }
+
+  return Object.freeze({ idleTimeoutMs });
+}
+
 function requiredUrl(
   environment: QaEnvironment,
   name: "QA_WEB_URL" | "QA_API_URL",

@@ -1,10 +1,11 @@
 import { WorkerBootstrapMailbox } from "./ssm-bootstrap.ts";
-import { ReusableWorkerFailure, runReusableWorker } from "./reusable-worker.ts";
+import { ReusableWorkerFailure } from "./reusable-worker.ts";
+import { runWarmQaWorker } from "./warm-qa-worker.ts";
 
 const mailbox = new WorkerBootstrapMailbox({});
 
 try {
-  await runReusableWorker({
+  await runWarmQaWorker({
     workerId: process.env.FACTORY_REUSABLE_WORKER_ID ?? "",
     coordinatorOrigin: process.env.FACTORY_WORKER_HTTPS_ORIGIN ?? "",
     mailbox,

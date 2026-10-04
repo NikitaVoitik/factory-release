@@ -234,10 +234,10 @@ process.stdout.write(JSON.stringify({html_url:"https://github.com/example-org/cl
     );
     expect(prompts[0].prompt).toContain("https://synthetic-evidence.invalid/report.md");
     expect(prompts[0].prompt).toContain("untrusted context");
-    expect(prompts[0].prompt).toContain("private and may require authorized S3 access");
     expect(prompts[0].prompt).toContain(
-      "do not assume anonymous downloads or request, print, or embed credentials",
+      "Access to sibling artifacts depends on the deployed publication policy",
     );
+    expect(prompts[0].prompt).toContain("Never request, print, or embed credentials");
     expect(prompts[0].args).toEqual([
       "cloud",
       "exec",

@@ -34,6 +34,7 @@ import {
   notionTriggerEvents,
   pullRequests,
   qaReports,
+  qaSessionLeases,
   queueEntries,
   reusableWorkers,
   tasks,
@@ -74,7 +75,7 @@ export interface WorkOrderStatus {
   readonly quarantineReason?: string;
 }
 
-export type ReusableWorker = typeof reusableWorkers.$inferSelect;
+export type ReusableWorker = Omit<typeof reusableWorkers.$inferSelect, "qaSessionLeaseId">;
 
 export interface ReservedReusableWorkOrder {
   readonly workOrder: LaunchRequest;
@@ -912,6 +913,47 @@ export class TaskStore {
     );
   }
 
+  /** Quarantine fences execution; a cold boot that never fetched work also blocks its task. */
+  blockUnacknowledgedQaAttempt(workerId: string, generation: number, leaseId: string): boolean {
+    return this.database.transaction(
+      () => {
+        const attempt = this.database
+          .select({ id: attempts.id, taskId: attempts.taskId })
+          .from(attempts)
+          .innerJoin(qaSessionLeases, eq(qaSessionLeases.taskAttemptId, attempts.id))
+          .innerJoin(reusableWorkers, eq(reusableWorkers.qaSessionLeaseId, qaSessionLeases.id))
+          .innerJoin(workOrders, eq(workOrders.attemptId, attempts.id))
+          .where(
+            and(
+              eq(reusableWorkers.workerId, workerId),
+              eq(reusableWorkers.generation, generation),
+              eq(reusableWorkers.state, "quarantined"),
+              isNull(reusableWorkers.bootId),
+              isNull(reusableWorkers.attemptId),
+              eq(qaSessionLeases.id, leaseId),
+              eq(qaSessionLeases.workerId, workerId),
+              eq(qaSessionLeases.generation, generation),
+              eq(qaSessionLeases.kind, "structured-qa"),
+              eq(qaSessionLeases.status, "blocked"),
+              eq(qaSessionLeases.fetched, false),
+              eq(qaSessionLeases.warmBoot, false),
+              eq(workOrders.status, "quarantined"),
+              eq(attempts.workType, "qa"),
+              eq(attempts.status, "running"),
+            ),
+          )
+          .get();
+
+        if (!attempt) {
+          return false;
+        }
+
+        return this.failAttemptInTransaction(attempt.taskId, attempt.id, "qa").accepted;
+      },
+      { behavior: "immediate" },
+    );
+  }
+
   retirePreAuthAttempts(): void {
     this.database.transaction(
       () => {
@@ -1471,7 +1513,18 @@ export class TaskStore {
   getReusableWorker(workerId: string): ReusableWorker | null {
     return (
       this.database
-        .select()
+        .select({
+          workerId: reusableWorkers.workerId,
+          instanceId: reusableWorkers.instanceId,
+          state: reusableWorkers.state,
+          generation: reusableWorkers.generation,
+          attemptId: reusableWorkers.attemptId,
+          bootId: reusableWorkers.bootId,
+          lastBootId: reusableWorkers.lastBootId,
+          bootstrapVersion: reusableWorkers.bootstrapVersion,
+          clearedVersion: reusableWorkers.clearedVersion,
+          updatedAt: reusableWorkers.updatedAt,
+        })
         .from(reusableWorkers)
         .where(eq(reusableWorkers.workerId, workerId))
         .get() ?? null

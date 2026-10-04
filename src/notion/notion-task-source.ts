@@ -85,8 +85,26 @@ const BLOCK_PAGE_SCHEMA = v.object({
 
 const COMMENT_SCHEMA = v.object({
   id: v.pipe(v.string(), v.nonEmpty()),
-  rich_text: v.array(RICH_TEXT_SCHEMA),
+  rich_text: v.array(
+    v.object({
+      plain_text: v.string(),
+      text: v.optional(
+        v.object({
+          link: v.optional(v.nullable(v.object({ url: v.pipe(v.string(), v.url()) }))),
+        }),
+      ),
+    }),
+  ),
 });
+
+export type NotionQaEvidenceComment = readonly {
+  readonly type: "text";
+  readonly text: {
+    readonly content: string;
+    readonly link?: { readonly url: string };
+  };
+  readonly annotations?: { readonly bold: boolean };
+}[];
 
 const COMMENT_PAGE_SCHEMA = v.object({
   results: v.array(COMMENT_SCHEMA),
@@ -252,7 +270,10 @@ export class NotionApiTaskSource implements NotionTaskSource {
     });
   }
 
-  async hasExactQaEvidenceComment(pageId: string, expectedText: string): Promise<boolean> {
+  async hasExactQaEvidenceComment(
+    pageId: string,
+    expected: string | NotionQaEvidenceComment,
+  ): Promise<boolean> {
     let cursor: string | null = null;
     const seen = new Set<string>();
 
@@ -269,7 +290,7 @@ export class NotionApiTaskSource implements NotionTaskSource {
         await this.request(`/v1/comments?${query}`),
       );
 
-      if (page.results.some((comment) => text(comment.rich_text) === expectedText)) {
+      if (page.results.some((comment) => matchesQaEvidenceComment(comment, expected))) {
         return true;
       }
 
@@ -288,7 +309,10 @@ export class NotionApiTaskSource implements NotionTaskSource {
     throw new Error("Notion QA evidence corroboration exceeded 10 comment pages");
   }
 
-  async postQaEvidenceComment(pageId: string, expectedText: string): Promise<void> {
+  async postQaEvidenceComment(
+    pageId: string,
+    expected: string | NotionQaEvidenceComment,
+  ): Promise<void> {
     const comment = v.parse(
       v.pipe(v.string(), v.parseJson(), COMMENT_SCHEMA),
       await this.request("/v1/comments", {
@@ -296,12 +320,16 @@ export class NotionApiTaskSource implements NotionTaskSource {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           parent: { page_id: pageId },
-          rich_text: [{ type: "text", text: { content: expectedText } }],
+          rich_text:
+            // eslint-disable-next-line anti-slop/no-runtime-typeof -- typed compatibility union, not an unvalidated I/O payload
+            typeof expected === "string"
+              ? [{ type: "text", text: { content: expected } }]
+              : expected,
         }),
       }),
     );
 
-    if (text(comment.rich_text) !== expectedText) {
+    if (!matchesQaEvidenceComment(comment, expected)) {
       throw new Error("Notion did not acknowledge the exact QA evidence comment");
     }
   }
@@ -534,6 +562,52 @@ export class NotionApiTaskSource implements NotionTaskSource {
 
     return response.text();
   }
+}
+
+function matchesQaEvidenceComment(
+  comment: v.InferOutput<typeof COMMENT_SCHEMA>,
+  expected: string | NotionQaEvidenceComment,
+): boolean {
+  // eslint-disable-next-line anti-slop/no-runtime-typeof -- typed compatibility union, response was parsed at the I/O boundary
+  if (typeof expected === "string") {
+    // Frozen Markdown outbox rows retain their original plaintext contract.
+    return text(comment.rich_text) === expected;
+  }
+
+  const actualRuns = comment.rich_text.map((part) => ({
+    content: part.plain_text,
+    url: part.text?.link?.url ?? null,
+  }));
+
+  const expectedRuns = expected.map((part) => ({
+    content: part.text.content,
+    url: part.text.link?.url ?? null,
+  }));
+
+  return JSON.stringify(mergeTextRuns(actualRuns)) === JSON.stringify(mergeTextRuns(expectedRuns));
+}
+
+/** Notion can split spans without changing visible text or link boundaries. */
+function mergeTextRuns(
+  runs: readonly { readonly content: string; readonly url: string | null }[],
+): { content: string; url: string | null }[] {
+  const merged: { content: string; url: string | null }[] = [];
+
+  for (const run of runs) {
+    if (!run.content) {
+      continue;
+    }
+
+    const previous = merged.at(-1);
+
+    if (previous && previous.url === run.url) {
+      previous.content += run.content;
+    } else {
+      merged.push({ ...run });
+    }
+  }
+
+  return merged;
 }
 
 function triggerStatus(page: v.InferOutput<typeof QUERY_PAGE_SCHEMA>): NotionTriggerStatus {

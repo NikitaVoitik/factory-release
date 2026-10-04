@@ -25,21 +25,21 @@ import { NotionQaEvidenceDelivery } from "../notion/qa-evidence-delivery.ts";
 import { createQaEvidenceDownloadConfig } from "../worker/qa-evidence-link.ts";
 import { openFactoryDatabase } from "../persistence/database.ts";
 import { ConversationStore } from "../persistence/conversation-store.ts";
+import { CloudConversationStore } from "../persistence/cloud-conversation-store.ts";
 import { TaskStore } from "../persistence/task-store.ts";
 import { parseRuntimeSelection } from "../runtime-selection.ts";
 import { CoordinatorRunner } from "../coordinator/coordinator-runner.ts";
+import { WarmQaCoordinator } from "../coordinator/warm-qa-coordinator.ts";
 import { createDeploymentControlServer, DeploymentDrain } from "../coordinator/deployment-drain.ts";
-import { createNotionPollingConfig } from "../config-values.ts";
+import { createNotionPollingConfig, createQaWorkerConfig } from "../config-values.ts";
 import { S3SessionStore } from "../conversation/s3-session-store.ts";
 import { S3QaEvidenceVerifier } from "../worker/qa-evidence-verifier.ts";
 import { CodexCloudDispatcher } from "../dispatcher/codex-cloud-dispatcher.ts";
 import { Ec2WorkerControlPlane } from "../dispatcher/ec2-worker-control-plane.ts";
-import { QaReusableWorkerDispatcher } from "../dispatcher/qa-reusable-worker-dispatcher.ts";
-import { ReusableWorkerStartCoordinator } from "../dispatcher/reusable-worker-start-coordinator.ts";
-import { ReusableWorkerStopCoordinator } from "../dispatcher/reusable-worker-stop-coordinator.ts";
 import { WorkerBootstrapMailbox } from "../worker/ssm-bootstrap.ts";
 import { requireReusableWorkerId } from "../reusable-worker-id.ts";
 import { LocalConversationRunner } from "../worker/local-conversation-runner.ts";
+import { CloudConversationRunner } from "../worker/cloud-conversation-runner.ts";
 import { createSlackConfig } from "../slack/config.ts";
 import { SlackClient } from "../slack/slack-client.ts";
 import { SlackSocketMode } from "../slack/socket-mode.ts";
@@ -76,6 +76,8 @@ function requiredRemoteSetting(name: string): string {
 }
 
 const cloudBackend = process.env.FACTORY_CODEX_CLOUD_BACKEND ?? "legacy";
+
+const qaWorkerConfig = createQaWorkerConfig();
 
 if (executionMode !== "local" && cloudBackend !== "legacy" && cloudBackend !== "codex-new-cloud") {
   throw new Error("FACTORY_CODEX_CLOUD_BACKEND must be legacy or codex-new-cloud");
@@ -399,31 +401,52 @@ const bootstrapMailbox = remoteConfig
   ? new WorkerBootstrapMailbox({ region: remoteConfig.region })
   : undefined;
 
-const stopCoordinator =
-  remoteConfig && controlPlane && bootstrapMailbox
-    ? new ReusableWorkerStopCoordinator(store, {
-        stopInstance: (instanceId) => controlPlane.stopInstance(instanceId),
-        describeInstance: (instanceId) => controlPlane.describeInstance(instanceId),
-        mailbox: bootstrapMailbox,
-        keyArn: remoteConfig.keyArn,
-      })
-    : undefined;
+const bucket = process.env.FACTORY_AGENT_SESSION_BUCKET;
+
+const region = process.env.FACTORY_AGENT_SESSION_REGION;
+
+if (slackConfig && (!bucket || !region)) {
+  throw new Error("Slack requires FACTORY_AGENT_SESSION_BUCKET and FACTORY_AGENT_SESSION_REGION");
+}
+
+const sessionClient = bucket && region ? new S3Client({ region }) : undefined;
+
+const conversationStore = new ConversationStore(database);
+
+const sessionObjects =
+  bucket && region && sessionClient ? new S3SessionStore(bucket, region, sessionClient) : undefined;
+
+if (remoteConfig && (!controlPlane || !bootstrapMailbox || !sessionObjects || !workOrderUrl)) {
+  throw new Error("Remote QA requires the pinned EC2 worker, HTTPS origin and session bucket");
+}
 
 const remoteQa =
-  remoteConfig && controlPlane && bootstrapMailbox && stopCoordinator
-    ? new QaReusableWorkerDispatcher(
+  remoteConfig &&
+  controlPlane &&
+  bootstrapMailbox &&
+  sessionObjects &&
+  bucket &&
+  region &&
+  workOrderUrl
+    ? new WarmQaCoordinator({
+        database,
         store,
-        remoteConfig.workerId,
-        remoteConfig.instanceId,
-        new ReusableWorkerStartCoordinator(
-          store,
-          bootstrapMailbox,
-          controlPlane,
-          remoteConfig.keyArn,
-        ),
-        stopCoordinator,
-        controlPlane,
-      )
+        objects: sessionObjects,
+        bucket,
+        region,
+        workerId: remoteConfig.workerId,
+        instanceId: remoteConfig.instanceId,
+        keyArn: remoteConfig.keyArn,
+        origin: workOrderUrl,
+        control: controlPlane,
+        mailbox: bootstrapMailbox,
+        agentConfigRoot: process.env.FACTORY_AGENT_CONFIG_ROOT,
+        idleTimeoutMs: qaWorkerConfig.idleTimeoutMs,
+        stateChanged: () => {
+          agentTurns?.notifyProgress();
+          runner?.wake();
+        },
+      })
     : undefined;
 
 const cloudDispatcher = cloudConfig
@@ -440,21 +463,6 @@ const cloudDispatcher = cloudConfig
   : undefined;
 
 const dispatcher = cloudDispatcher ?? localDispatcher;
-
-const bucket = process.env.FACTORY_AGENT_SESSION_BUCKET;
-
-const region = process.env.FACTORY_AGENT_SESSION_REGION;
-
-if (slackConfig && (!bucket || !region)) {
-  throw new Error("Slack requires FACTORY_AGENT_SESSION_BUCKET and FACTORY_AGENT_SESSION_REGION");
-}
-
-const sessionClient = bucket && region ? new S3Client({ region }) : undefined;
-
-const conversationStore = new ConversationStore(database);
-
-const sessionObjects =
-  bucket && region && sessionClient ? new S3SessionStore(bucket, region, sessionClient) : undefined;
 
 const turns = sessionObjects
   ? new ConversationTurnCoordinator(conversationStore, sessionObjects)
@@ -513,6 +521,14 @@ const stateChanged = () => {
 };
 
 if (slackConfig && slackThreads && sessionObjects) {
+  if (cloudConfig && cloudConfig.backend !== "codex-new-cloud") {
+    throw new Error("Remote Slack software conversations require the codex-new-cloud backend");
+  }
+
+  if (cloudConfig && !remoteQa) {
+    throw new Error("Remote Slack QA conversations require the EC2 QA session worker");
+  }
+
   const slack = new SlackClient({ botToken: slackConfig.botToken });
   const identity = await slack.getIdentity();
   const qaAvailable = Boolean(remoteQa || qaWorkspaceRoot || qaAgentExecutable);
@@ -531,6 +547,15 @@ if (slackConfig && slackThreads && sessionObjects) {
 
   const agents = new AgentTurnRunner({
     conversations: new LocalConversationRunner(conversationStore, sessionObjects),
+    softwareConversations: cloudConfig
+      ? new CloudConversationRunner(new CloudConversationStore(database), {
+          environmentId: cloudConfig.environmentId,
+          baseBranch: cloudConfig.baseBranch,
+          executable: process.env.FACTORY_CODEX_NEW_CLOUD_EXECUTABLE,
+          agentConfigRoot: process.env.FACTORY_AGENT_CONFIG_ROOT,
+        })
+      : undefined,
+    qaConversations: remoteQa,
     qa: qaAvailable ? new QaTurnWorkflow(store, qaEvidenceDownload) : undefined,
     wake: () => runner?.wake(),
   });
@@ -618,13 +643,11 @@ const workerHttpsServer =
           key: readFileSync(workerTlsKeyPath),
         },
         stateChanged,
-        remoteQa
-          ? async (lease) => {
-              await remoteQa.onCleanupAcknowledged(lease);
-              stateChanged();
-            }
-          : undefined,
+        undefined,
         qaEvidenceVerifier,
+        remoteQa
+          ? (request, response, pathname) => remoteQa.handle(request, response, pathname)
+          : undefined,
       )
     : undefined;
 

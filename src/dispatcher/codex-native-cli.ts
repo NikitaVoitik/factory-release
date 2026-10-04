@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { text } from "node:stream/consumers";
 import * as v from "valibot";
-import { CLOUD_COMMAND_BYTES } from "../payload-limits.ts";
+import { CLOUD_COMMAND_BYTES, CONVERSATION_TEXT_BYTES } from "../payload-limits.ts";
+import { CODEX_REASONING_EFFORTS } from "../worker/codex-mcp.ts";
 
 // Factory-owned native bridge. No browser, cookies, Keychain lookup, credential
 // copying, or refresh-token implementation. Codex owns login/cache renewal.
@@ -64,6 +65,43 @@ const RPC_RESULT = v.object({
   nextCursor: v.optional(v.nullable(STRING)),
 });
 
+const CONVERSATION_THREAD = v.object({
+  thread: v.object({
+    id: ID,
+    environments: v.optional(
+      v.nullable(v.array(v.object({ environmentConfigId: v.optional(ID) }))),
+    ),
+  }),
+});
+
+const CONVERSATION_STATUS = v.picklist(["inProgress", "completed", "failed", "interrupted"]);
+
+const CONVERSATION_TURN = v.object({
+  id: ID,
+  status: CONVERSATION_STATUS,
+  items: v.array(
+    v.union([
+      v.object({
+        type: v.literal("agentMessage"),
+        phase: v.optional(v.nullable(v.string())),
+        text: v.optional(v.string()),
+        delivery: v.optional(v.nullable(v.literal("async"))),
+      }),
+      v.object({
+        type: v.pipe(
+          STRING,
+          v.check((type) => type !== "agentMessage"),
+        ),
+      }),
+    ]),
+  ),
+});
+
+const CONVERSATION_TURNS = v.object({
+  data: v.array(CONVERSATION_TURN),
+  nextCursor: v.optional(v.nullable(STRING)),
+});
+
 type StartParameters = {
   environments: { environmentConfigId: string }[];
   deferredEnvironment: boolean;
@@ -88,6 +126,54 @@ function emit(value: JsonValue) {
 
 function fail(code: string): never {
   throw new SafeFailure(code);
+}
+
+async function conversationPrompt() {
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+
+  for await (const chunk of process.stdin) {
+    const value: unknown = chunk;
+
+    if (!(value instanceof Uint8Array)) {
+      fail("stdin-prompt-invalid");
+    }
+
+    const buffer = Buffer.from(value);
+    bytes += buffer.length;
+
+    if (bytes > CONVERSATION_TEXT_BYTES) {
+      fail("stdin-prompt-invalid");
+    }
+
+    chunks.push(buffer);
+  }
+
+  const prompt = Buffer.concat(chunks).toString("utf8");
+
+  if (!prompt.trim() || Buffer.byteLength(prompt) > CONVERSATION_TEXT_BYTES) {
+    fail("stdin-prompt-invalid");
+  }
+
+  return prompt;
+}
+
+function conversationReceipt(
+  thread: v.InferOutput<typeof CONVERSATION_THREAD>["thread"],
+  actor: string,
+) {
+  // A parent may pin an environment only when the complete metadata names one.
+  const environments = thread.environments;
+
+  const environmentId =
+    environments?.length === 1 ? (environments[0].environmentConfigId ?? null) : null;
+
+  return {
+    id: thread.id,
+    url: `https://chatgpt.com/c/${thread.id}`,
+    auth_actor: actor,
+    environment_id: environmentId,
+  };
 }
 
 async function credentials() {
@@ -226,16 +312,21 @@ class NativeCloud {
       socket.addEventListener("error", failed);
       socket.addEventListener("close", failed);
     });
-    await this.rpc("initialize", {
-      clientInfo: { name: "codex-browser", title: "Codex Browser", version: "browser" },
-      capabilities: { experimentalApi: true, requestAttestation: false },
-    });
+    await this.rpc(
+      "initialize",
+      {
+        clientInfo: { name: "codex-browser", title: "Codex Browser", version: "browser" },
+        capabilities: { experimentalApi: true, requestAttestation: false },
+      },
+      RPC_RESULT,
+    );
   }
 
-  rpc(
+  rpc<T extends v.GenericSchema>(
     method: string,
     params: { readonly [key: string]: JsonValue },
-  ): Promise<v.InferOutput<typeof RPC_RESULT>> {
+    schema: T,
+  ): Promise<v.InferOutput<T>> {
     const socket = this.socket;
 
     if (!socket || socket.readyState !== WebSocket.OPEN) {
@@ -285,7 +376,7 @@ class NativeCloud {
           if (value.error) {
             reject(new SafeFailure("native-rpc-denied"));
           } else {
-            resolve(v.parse(RPC_RESULT, value.result));
+            resolve(v.parse(schema, value.result));
           }
         } catch {
           cleanup();
@@ -314,12 +405,25 @@ async function main() {
     options: {
       env: { type: "string" },
       model: { type: "string" },
+      "reasoning-effort": { type: "string" },
       limit: { type: "string" },
       "auth-actor": { type: "string" },
     },
   });
 
+  const effort =
+    values["reasoning-effort"] === undefined
+      ? undefined
+      : v.parse(v.picklist(CODEX_REASONING_EFFORTS), values["reasoning-effort"]);
+
   const auth = await credentials();
+
+  if (
+    ["conversation-create", "conversation-continue", "conversation-turn"].includes(command ?? "") &&
+    !values["auth-actor"]
+  ) {
+    fail("cli-auth-actor-required");
+  }
 
   if (values["auth-actor"] && values["auth-actor"] !== auth.actor) {
     fail("cli-auth-actor-changed");
@@ -377,7 +481,7 @@ async function main() {
 
       const started = v.parse(
         v.object({ thread: v.object({ id: ID }), model: v.optional(v.string()) }),
-        await cloud.rpc("thread/start", startParameters),
+        await cloud.rpc("thread/start", startParameters, RPC_RESULT),
       );
 
       const receipt = {
@@ -390,13 +494,183 @@ async function main() {
 
       const turn = v.parse(
         v.object({ turn: v.object({ id: ID, status: STRING }) }),
-        await cloud.rpc("turn/start", {
-          threadId: receipt.id,
-          input: [{ type: "text", text: prompt }],
-        }),
+        await cloud.rpc(
+          "turn/start",
+          {
+            threadId: receipt.id,
+            input: [{ type: "text", text: prompt }],
+            effort,
+          },
+          RPC_RESULT,
+        ),
       );
 
       emit({ ...receipt, turn_id: turn.turn.id, status: turn.turn.status });
+
+      return;
+    }
+
+    if (command === "conversation-create") {
+      const environmentId = v.parse(ID, values.env);
+
+      if (positionals.length !== 0) {
+        fail("conversation-arguments-invalid");
+      }
+
+      const config = v.parse(
+        v.object({
+          ...ENVIRONMENT.entries,
+          status: v.optional(v.string()),
+          latest_ready_version_id: v.optional(v.nullable(STRING)),
+        }),
+        await cloud.get(`/v1/environment-configs/${encodeURIComponent(environmentId)}`),
+      );
+
+      if (
+        config.id !== environmentId ||
+        (!config.latest_ready_version_id && config.status !== "ready")
+      ) {
+        fail("environment-not-ready");
+      }
+
+      await cloud.connect();
+
+      const parameters: StartParameters = {
+        environments: [{ environmentConfigId: environmentId }],
+        deferredEnvironment: true,
+        pluginsMcp: { productSku: "codex" },
+      };
+
+      if (values.model) {
+        parameters.model = values.model;
+      }
+
+      const started = await cloud.rpc("thread/start", parameters, CONVERSATION_THREAD);
+
+      emit(conversationReceipt(started.thread, auth.actor));
+
+      return;
+    }
+
+    if (command === "conversation-continue" || command === "conversation-turn") {
+      if (
+        positionals.length !== 2 ||
+        (command === "conversation-continue" && positionals[1] !== "-")
+      ) {
+        fail("conversation-arguments-invalid");
+      }
+
+      const threadId = v.parse(ID, positionals[0]);
+      const environmentId = v.parse(ID, values.env);
+      const turnId = command === "conversation-turn" ? v.parse(ID, positionals[1]) : undefined;
+      const prompt = command === "conversation-continue" ? await conversationPrompt() : undefined;
+      await cloud.connect();
+
+      const read = await cloud.rpc(
+        "thread/read",
+        { threadId, includeTurns: false },
+        CONVERSATION_THREAD,
+      );
+
+      if (read.thread.id !== threadId) {
+        fail("native-conversation-thread-mismatch");
+      }
+
+      const receipt = conversationReceipt(read.thread, auth.actor);
+
+      if (receipt.environment_id !== environmentId) {
+        fail("native-conversation-environment-mismatch");
+      }
+
+      if (command === "conversation-continue") {
+        const accepted = await cloud.rpc(
+          "turn/start",
+          {
+            threadId,
+            input: [{ type: "text", text: prompt }],
+            model: values.model,
+            effort,
+          },
+          v.object({
+            turn: v.object({ id: ID, status: v.picklist(["inProgress", "completed"]) }),
+          }),
+        );
+
+        emit({ ...receipt, turn_id: accepted.turn.id, status: accepted.turn.status });
+
+        return;
+      }
+
+      // Search the requested identity, not the newest turn. Exhaust bounded pages
+      // before emitting so duplicate identities or incomplete paging fail closed.
+      const ids = new Set<string>();
+      const cursors = new Set<string>();
+      let cursor: string | undefined;
+      let target: v.InferOutput<typeof CONVERSATION_TURN> | undefined;
+
+      for (let page = 0; page < 20; page++) {
+        // eslint-disable-next-line no-await-in-loop -- native cursor pages are sequential
+        const result = await cloud.rpc(
+          "thread/turns/list",
+          { threadId, limit: 100, cursor, itemsView: "full", sortDirection: "desc" },
+          CONVERSATION_TURNS,
+        );
+
+        for (const turn of result.data) {
+          if (ids.has(turn.id)) {
+            fail("native-conversation-turn-pagination-ambiguous");
+          }
+
+          ids.add(turn.id);
+
+          if (turn.id === turnId) {
+            target = turn;
+          }
+        }
+
+        cursor = result.nextCursor ?? undefined;
+
+        if (!cursor) {
+          break;
+        }
+
+        if (cursors.has(cursor) || page === 19) {
+          fail("native-conversation-turn-pagination-ambiguous");
+        }
+
+        cursors.add(cursor);
+      }
+
+      let reply: string | null = null;
+
+      if (target?.status === "completed") {
+        const answers = target.items.filter(
+          (item): item is Extract<typeof item, { text?: string }> =>
+            item.type === "agentMessage" &&
+            "phase" in item &&
+            item.phase === "final_answer" &&
+            item.delivery !== "async",
+        );
+
+        const answer = answers[0]?.text;
+
+        if (
+          answers.length !== 1 ||
+          !answer?.trim() ||
+          Buffer.byteLength(answer) > CONVERSATION_TEXT_BYTES
+        ) {
+          fail("native-conversation-final-answer-invalid");
+        }
+
+        reply = answer;
+      }
+
+      emit({
+        ...receipt,
+        turn_id: turnId,
+        status: target?.status ?? "notVisible",
+        reply,
+      });
 
       return;
     }
@@ -430,7 +704,7 @@ async function main() {
         const result = v.parse(
           pageSchema,
           // eslint-disable-next-line no-await-in-loop -- each native page depends on its cursor
-          await cloud.rpc("thread/list", { limit, cursor, useStateDbOnly: true }),
+          await cloud.rpc("thread/list", { limit, cursor, useStateDbOnly: true }, RPC_RESULT),
         );
 
         rows.push(...result.data);
@@ -454,16 +728,20 @@ async function main() {
     if (command === "status") {
       const id = v.parse(ID, positionals[0]);
       await cloud.connect();
-      await cloud.rpc("thread/read", { threadId: id, includeTurns: false });
+      await cloud.rpc("thread/read", { threadId: id, includeTurns: false }, RPC_RESULT);
 
       const turns = v.parse(
         v.object({ data: v.array(v.object({ id: ID, status: STRING })) }),
-        await cloud.rpc("thread/turns/list", {
-          threadId: id,
-          limit: 1,
-          itemsView: "notLoaded",
-          sortDirection: "desc",
-        }),
+        await cloud.rpc(
+          "thread/turns/list",
+          {
+            threadId: id,
+            limit: 1,
+            itemsView: "notLoaded",
+            sortDirection: "desc",
+          },
+          RPC_RESULT,
+        ),
       );
 
       const turn = turns.data[0];

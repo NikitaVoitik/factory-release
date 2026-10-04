@@ -8,6 +8,7 @@ import {
 export interface ExecuteTurnInput {
   agentName: string;
   sessionRef: string | null;
+  sourceRef: string;
   messages: SlackUserMessage[];
 }
 
@@ -135,6 +136,7 @@ export class SlackThreadRouter {
       const result = await this.options.executeTurn({
         agentName,
         sessionRef: claim.binding.sessionRef,
+        sourceRef: claim.binding.id,
         messages: claim.messages,
       });
 

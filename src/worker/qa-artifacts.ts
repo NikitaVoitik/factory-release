@@ -4,10 +4,12 @@ import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/p
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { fileURLToPath } from "node:url";
 import * as v from "valibot";
 import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launcher.ts";
 import type { Task } from "../task.ts";
 import { qaModeForTask } from "./qa-mode.ts";
+import { renderQaReportHtml } from "./qa-report-page.ts";
 import {
   createBlockedQaReport,
   type QaAgentReport,
@@ -22,6 +24,8 @@ export const QA_REPORT_JSON_FILENAME = "report.json";
 
 export const QA_REPORT_MARKDOWN_FILENAME = "report.md";
 
+export const QA_REPORT_HTML_FILENAME = "report.html";
+
 const PLAYWRIGHT_OUTPUT_DIRECTORY = "internal/playwright-output";
 
 const PLAYWRIGHT_CONFIG_FILENAME = "internal/playwright-mcp.json";
@@ -34,6 +38,7 @@ const REPORT_FILES = new Set([
   QA_MANIFEST_FILENAME,
   QA_REPORT_JSON_FILENAME,
   QA_REPORT_MARKDOWN_FILENAME,
+  QA_REPORT_HTML_FILENAME,
 ]);
 
 const SANITIZABLE_TEXT_EXTENSIONS = new Set([
@@ -119,6 +124,7 @@ export interface QaArtifactManifest {
   readonly reportFiles: {
     readonly "report.json": { readonly bytes: number; readonly sha256: string };
     readonly "report.md": { readonly bytes: number; readonly sha256: string };
+    readonly "report.html"?: { readonly bytes: number; readonly sha256: string };
   };
 }
 
@@ -144,7 +150,7 @@ const ARTIFACT_PATH_SCHEMA = v.pipe(
       !path.includes("%") &&
       !path.split("/").some((part) => part === "" || part === "." || part === "..") &&
       !path.startsWith("/") &&
-      !REPORT_FILES.has(path) &&
+      (!REPORT_FILES.has(path) || path === QA_REPORT_HTML_FILENAME) &&
       path !== PLAYWRIGHT_CONFIG_FILENAME,
     "Artifact paths must be canonical relative paths",
   ),
@@ -203,17 +209,31 @@ export const QA_ARTIFACT_MANIFEST_SCHEMA = v.pipe(
         ),
         sha256: SHA256_SCHEMA,
       }),
+      // Legacy accepted manifests remain readable and immutable.
+      "report.html": v.optional(
+        v.strictObject({
+          bytes: v.pipe(
+            v.number(),
+            v.integer(),
+            v.minValue(0),
+            v.maxValue(QA_EVIDENCE_MAX_METADATA_BYTES),
+          ),
+          sha256: SHA256_SCHEMA,
+        }),
+      ),
     }),
   }),
   v.check(
     (manifest) =>
+      (!manifest.reportFiles["report.html"] ||
+        !manifest.artifacts.some((artifact) => artifact.path === QA_REPORT_HTML_FILENAME)) &&
       new Set(manifest.artifacts.map((artifact) => artifact.path)).size ===
         manifest.artifacts.length &&
       new Set(manifest.artifacts.map((artifact) => artifact.id)).size ===
         manifest.artifacts.length &&
       manifest.artifacts.reduce((sum, artifact) => sum + artifact.bytes, 0) <=
         QA_EVIDENCE_MAX_TOTAL_BYTES,
-    "Manifest paths, IDs and total size must be bounded and unique",
+    "Manifest paths, IDs and total size must be bounded and unique, without report-file collisions",
   ),
 );
 
@@ -281,7 +301,16 @@ export async function prepareQaArtifactDirectory(
     ...baseConfig,
     outputDir: join(artifactDirectory, PLAYWRIGHT_OUTPUT_DIRECTORY),
     browser: {
+      // Cloud browsers have no microphone. A fixed spoken fixture exercises
+      // real capture/transcription without ever opening a host audio device.
+      launchOptions: {
+        args: [
+          "--use-fake-device-for-media-stream",
+          `--use-file-for-fake-audio-capture=${fileURLToPath(new URL("../../tools/qa-microphone.wav", import.meta.url))}`,
+        ],
+      },
       contextOptions: {
+        permissions: ["microphone"],
         recordVideo: {
           dir: join(artifactDirectory, "video"),
           size: { width: 1440, height: 1000 },
@@ -359,6 +388,7 @@ export async function finalizeQaArtifacts(
 
   const reportJson = Buffer.from(`${JSON.stringify(report, null, 2)}\n`);
   const reportMarkdown = Buffer.from(renderQaReportMarkdown(report, baseManifest));
+  const reportHtml = Buffer.from(renderQaReportHtml(report, baseManifest));
 
   const manifest = v.parse(QA_ARTIFACT_MANIFEST_SCHEMA, {
     ...baseManifest,
@@ -371,11 +401,16 @@ export async function finalizeQaArtifacts(
         bytes: reportMarkdown.length,
         sha256: createHash("sha256").update(reportMarkdown).digest("hex"),
       },
+      "report.html": {
+        bytes: reportHtml.length,
+        sha256: createHash("sha256").update(reportHtml).digest("hex"),
+      },
     },
   });
 
   await writeFile(join(input.artifactDirectory, QA_REPORT_JSON_FILENAME), reportJson);
   await writeFile(join(input.artifactDirectory, QA_REPORT_MARKDOWN_FILENAME), reportMarkdown);
+  await writeFile(join(input.artifactDirectory, QA_REPORT_HTML_FILENAME), reportHtml);
   await writeFile(
     join(input.artifactDirectory, QA_MANIFEST_FILENAME),
     `${JSON.stringify(manifest, null, 2)}\n`,

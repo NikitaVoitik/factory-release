@@ -39,8 +39,24 @@ export function createWorkerHttpsServer(
   stateChanged: () => void = () => undefined,
   onCleanupAcknowledged?: (lease: WorkerStopLease) => Promise<void>,
   qaEvidenceVerifier?: QaEvidenceVerifier,
+  privateHandler?: (
+    request: IncomingMessage,
+    response: ServerResponse,
+    pathname: string,
+  ) => Promise<boolean>,
 ): Server {
   return createServer(credentials, (request, response) => {
+    void routeWorkerRequest(request, response).catch(() => {
+      if (!response.headersSent) {
+        sendJson(response, 500, { error: "internal_error" });
+      }
+    });
+  });
+
+  async function routeWorkerRequest(
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
     let pathname: string;
 
     try {
@@ -48,6 +64,10 @@ export function createWorkerHttpsServer(
     } catch {
       sendJson(response, 404, { error: "route_not_found" });
 
+      return;
+    }
+
+    if (privateHandler && (await privateHandler(request, response, pathname))) {
       return;
     }
 
@@ -130,7 +150,7 @@ export function createWorkerHttpsServer(
       stateChanged,
       qaEvidenceVerifier,
     );
-  });
+  }
 }
 
 async function handleLifecycleRequest(

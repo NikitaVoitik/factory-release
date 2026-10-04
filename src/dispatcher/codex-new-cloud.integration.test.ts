@@ -159,6 +159,10 @@ test("native receipt survives restart and bounded list disappearance; PR remains
       environmentId,
       "--auth-actor",
       "a".repeat(64),
+      "--model",
+      "gpt-6.1-sol",
+      "--reasoning-effort",
+      "high",
       "-",
     ]);
     expect(input.prompt).toContain("You are the software implementation assistant");

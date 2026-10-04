@@ -9,6 +9,7 @@ interface TurnMessage {
 interface TurnExecution {
   readonly agentName: string;
   readonly sessionRef: string | null;
+  readonly sourceRef?: string;
   readonly messages: readonly TurnMessage[];
 }
 
@@ -30,6 +31,7 @@ export class SlackTurnExecutor {
     return this.options.agents.executeTurn({
       agentName: turn.agentName,
       sessionRef: turn.sessionRef,
+      sourceRef: turn.sourceRef,
       message: turn.messages
         .map((message) => `[${message.userId} @ ${message.ts}]\n${message.text}`)
         .join("\n\n"),

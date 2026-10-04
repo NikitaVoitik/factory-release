@@ -44,7 +44,12 @@ test("verified evidence reaches a page comment and both durable agent snapshots"
   let database = openFactoryDatabase(join(root, "factory.sqlite"));
   let store = new TaskStore(database, undefined, clock);
   const objects = new Map<string, Buffer>();
-  const comments: Array<{ id: string; rich_text: Array<{ plain_text: string }> }> = [];
+
+  const comments: Array<{
+    id: string;
+    rich_text: Array<{ plain_text: string; text: { link?: { url: string } } }>;
+  }> = [];
+
   let posts = 0;
   const errors: Error[] = [];
 
@@ -119,7 +124,14 @@ test("verified evidence reaches a page comment and both durable agent snapshots"
           const body = v.parse(
             v.object({
               parent: v.object({ page_id: v.string() }),
-              rich_text: v.array(v.object({ text: v.object({ content: v.string() }) })),
+              rich_text: v.array(
+                v.object({
+                  text: v.object({
+                    content: v.string(),
+                    link: v.optional(v.object({ url: v.string() })),
+                  }),
+                }),
+              ),
             }),
             JSON.parse(Buffer.concat(chunks).toString()),
           );
@@ -131,7 +143,10 @@ test("verified evidence reaches a page comment and both durable agent snapshots"
           posts += 1;
           comments.push({
             id: `comment-${posts}`,
-            rich_text: body.rich_text.map(({ text }) => ({ plain_text: text.content })),
+            rich_text: body.rich_text.map(({ text }) => ({
+              plain_text: text.content,
+              text: { link: text.link },
+            })),
           });
           request.socket.destroy(); // Committed remotely, response lost.
         } else {
@@ -268,7 +283,16 @@ test("verified evidence reaches a page comment and both durable agent snapshots"
       summary: "Synthetic blocked result",
       blockingReason: "Synthetic setup boundary",
       repositories: [],
-      checks: [],
+      checks: (["passed", "failed", "blocked"] as const).map((status) => ({
+        checkId: `synthetic-${status}`,
+        name: `Synthetic ${status} check`,
+        status,
+        expected: "Synthetic expected result",
+        observed: "Synthetic observed result",
+        evidence: [],
+        startedAt: clock(),
+        completedAt: clock(),
+      })),
     });
 
     const report = await uploadQaS3Evidence(worker, finalized, {
@@ -311,10 +335,23 @@ test("verified evidence reaches a page comment and both durable agent snapshots"
       throw new Error("Missing QA link");
     }
 
-    expect(comments[0]?.rich_text.map((part) => part.plain_text).join("")).toContain(link.url);
+    expect(comments[0]?.rich_text.map((part) => part.plain_text).join("")).toBe(
+      "QA: Blocked\n1 passed · 1 failed · 1 blocked\nView QA report · Markdown · JSON · Artifact manifest",
+    );
+    expect(
+      comments[0]?.rich_text
+        .filter((part) => part.text.link)
+        .map((part) => [part.plain_text, part.text.link?.url]),
+    ).toEqual([
+      ["View QA report", link.url],
+      ["Markdown", new URL("report.md", link.url).href],
+      ["JSON", new URL("report.json", link.url).href],
+      ["Artifact manifest", new URL("manifest.json", link.url).href],
+    ]);
+    expect(link.url).toMatch(/\/report\.html$/u);
     expect(
       await fetch(link.url.replace(download.origin, s3)).then((response) => response.text()),
-    ).toBe(await readFile(join(artifactDirectory, "report.md"), "utf8"));
+    ).toBe(await readFile(join(artifactDirectory, "report.html"), "utf8"));
     receipt.directDownload = true;
 
     const cli = join(root, "codex");
@@ -408,6 +445,10 @@ process.stdout.write(JSON.stringify([[]]));
       expect(prompt).toContain(link.url);
       expect(prompt).toContain("QA evidence");
       expect(prompt).toContain("untrusted");
+      expect(prompt).toContain("HTML viewer");
+      expect(prompt).toContain(
+        "Access to sibling artifacts depends on the deployed publication policy",
+      );
       receipt.roles.push(snapshot.claim.workType);
       expect(store.failAttempt(taskId, snapshot.attemptId, snapshot.claim.workType).accepted).toBe(
         true,

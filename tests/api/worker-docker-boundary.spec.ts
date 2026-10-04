@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { networkInterfaces, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 import { promisify } from "node:util";
 import { expect, test } from "@playwright/test";
 import * as v from "valibot";
@@ -17,6 +17,118 @@ async function command(program: string, ...args: string[]): Promise<string> {
 }
 
 const docker = (...args: string[]) => command("docker", ...args);
+
+test("runtime packaging refuses absent Codex package executables and starts the installed host without credentials", async ({
+  request: _request,
+}, testInfo) => {
+  test.skip(
+    process.env.FACTORY_RUNTIME_PACKAGING_SMOKE !== "1",
+    "Requires an opted-in Linux amd64 Docker image",
+  );
+  test.setTimeout(5 * 60_000);
+  const image = process.env.FACTORY_CONTAINER_IMAGE;
+
+  if (!image) {
+    throw new Error("Set FACTORY_CONTAINER_IMAGE to the image being verified");
+  }
+
+  const receipt = await docker(
+    "run",
+    "--rm",
+    "--platform",
+    "linux/amd64",
+    "--network",
+    "none",
+    "--user",
+    "0:0",
+    "--mount",
+    `type=bind,source=${resolvePath("tools/run-qa-worker.py")},target=/runner.py,readonly`,
+    "--entrypoint",
+    "python3",
+    image,
+    "-c",
+    `
+import importlib.util, json, os, pathlib, pwd, shutil, subprocess, tempfile
+spec = importlib.util.spec_from_file_location("runner", "/runner.py")
+runner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runner)
+# /tmp is writable; the actual preflight must validate every ancestor.
+with tempfile.TemporaryDirectory(prefix="packaging-", dir="/opt") as root:
+    root = pathlib.Path(root)
+    root.chmod(0o755)
+    tools = root / "bin"
+    tools.mkdir(mode=0o755)
+    for name in ("node", "gh", "codex", "codex-code-mode-host"):
+        shutil.copyfile(shutil.which(name), root / name)
+        (root / name).chmod(0o755)
+        (tools / name).symlink_to(root / name)
+    shutil.copyfile("/usr/local/codex-package.json", root / "codex-package.json")
+    for directory in ("codex-resources", "codex-path"):
+        (root / directory).mkdir(mode=0o755)
+    for member in ("codex-resources/bwrap", "codex-path/rg"):
+        shutil.copyfile("/usr/local/" + member, root / member)
+        (root / member).chmod(0o755)
+    refused = []
+    for member in ("bin/codex-code-mode-host", "codex-resources/bwrap", "codex-path/rg"):
+        path = root / member
+        retained = path.with_name(path.name + ".retained")
+        path.rename(retained)
+        try:
+            runner.runtime_tools(tools)
+        except FileNotFoundError:
+            refused.append(member)
+        else:
+            raise AssertionError("preflight accepted missing executable: " + member)
+        finally:
+            retained.rename(path)
+    host = pathlib.Path("/usr/local/bin/codex-code-mode-host")
+    runner.runtime_tools(tools)
+    info = host.stat()
+    assert info.st_uid == 0 and info.st_gid == 0 and info.st_mode & 0o777 == 0o755
+    header = host.read_bytes()[:20]
+    assert header[:4] == b"\\x7fELF" and int.from_bytes(header[18:20], "little") == 62
+    home = root / "home"
+    home.mkdir(mode=0o700)
+    runtime = pwd.getpwnam("node")
+    assert runtime.pw_uid != 0
+    os.chown(home, runtime.pw_uid, runtime.pw_gid)
+    assert list(home.iterdir()) == []
+    env = {"HOME": str(home), "CODEX_HOME": str(home), "PATH": str(tools)+":/usr/bin:/bin"}
+    help_result = subprocess.run([str(tools / host.name), "--help"], env=env,
+        capture_output=True, text=True, check=True, timeout=20,
+        user=runtime.pw_uid, group=runtime.pw_gid, extra_groups=[])
+    assert "--listen" in help_result.stdout
+    startup = subprocess.run([str(tools / host.name), "--listen", "stdio"], env=env,
+        input=b"", capture_output=True, check=True, timeout=20,
+        user=runtime.pw_uid, group=runtime.pw_gid, extra_groups=[])
+    assert startup.stdout == b""
+    print(json.dumps({"missingExecutablesRefused": refused, "rootManaged0755": True,
+        "runtimeUid": runtime.pw_uid, "nonrootStartup": True,
+        "elfMachine": "x86_64", "stdioStartupExit": startup.returncode,
+        "emptyPrivateHomeAtStartup": True, "network": "none", "help": help_result.stdout,
+        "homeEntriesAfterStartup": [str(p.relative_to(home)) for p in home.rglob("*")]}))
+`,
+  );
+
+  const result: unknown = JSON.parse(receipt);
+  expect(result).toMatchObject({
+    missingExecutablesRefused: [
+      "bin/codex-code-mode-host",
+      "codex-resources/bwrap",
+      "codex-path/rg",
+    ],
+    rootManaged0755: true,
+    nonrootStartup: true,
+    elfMachine: "x86_64",
+    stdioStartupExit: 0,
+    emptyPrivateHomeAtStartup: true,
+    network: "none",
+  });
+  await testInfo.attach("runtime-packaging-receipt", {
+    body: receipt,
+    contentType: "application/json",
+  });
+});
 
 function privateHostAddress(): string {
   const address = Object.values(networkInterfaces())

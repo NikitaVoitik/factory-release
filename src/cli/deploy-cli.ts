@@ -22,6 +22,7 @@ export async function runDeployCli(
       image: { type: "string" },
       "first-install": { type: "boolean" },
       replace: { type: "boolean" },
+      "qa-idle-stop-migration": { type: "boolean" },
       plan: { type: "boolean" },
       "command-id": { type: "string" },
       "wait-seconds": { type: "string" },
@@ -47,7 +48,11 @@ export async function runDeployCli(
     throw new Error("Invalid --wait-seconds (1..1800)");
   }
 
-  const mode = values["first-install"] ? "first-install" : "replace";
+  const mode = values["first-install"]
+    ? "first-install"
+    : values["qa-idle-stop-migration"]
+      ? "qa-idle-stop-migration"
+      : "replace";
 
   if (action === "coordinator") {
     if (!values.image || !immutable.test(values.image)) {
@@ -57,12 +62,17 @@ export async function runDeployCli(
     if (Boolean(values["first-install"]) === Boolean(values.replace) || values["command-id"]) {
       throw new Error("Choose exactly one of --first-install or --replace");
     }
+
+    if (values["qa-idle-stop-migration"] && !values.replace) {
+      throw new Error("--qa-idle-stop-migration requires --replace");
+    }
   } else if (
     action !== "status" ||
     !values["command-id"] ||
     !commandIdentifier.test(values["command-id"]) ||
     values.image ||
     values.replace ||
+    values["qa-idle-stop-migration"] ||
     values["first-install"] ||
     values.plan
   ) {
@@ -85,7 +95,9 @@ export async function runDeployCli(
         mounts: "/etc/factory/mounts.conf",
         service: "factory-coordinator.service",
         data: "/var/lib/factory",
-        rollback: "same-migrations, before admission only",
+        rollback: values["qa-idle-stop-migration"]
+          ? "private offline backup, v29 to reviewed QA idle-stop v30 only, before resume attempt"
+          : "same-migrations, before admission only",
       }),
     );
 

@@ -168,10 +168,11 @@ network-none image-user helper reads the mounted database read-only, requiring t
 exact migration inventory and SQLite `quick_check=ok`. No app startup or migration
 is used for this compatibility inspection.
 
-Different migration sets refuse before drain or stop. There is no flag to bypass
-this guard, backup restoration, down-migration, or promise that arbitrary database
-migrations can be undone. A fresh first install can create a fresh schema; later
-schema changes require a separate migration/backup/restore procedure.
+Different migration sets refuse before drain or stop on ordinary `--replace`.
+There is no general override or down-migration facility. A fresh first install
+can create a fresh schema. The sole explicit exception is the reviewed QA
+idle-stop transition described below; all other schema changes require a
+separately approved migration/backup/restore procedure.
 
 Factory sends `POST /drain`, waits up to 300 seconds for the existing structured
 `ready` contract, and never stops a coordinator whose work has not drained.
@@ -212,6 +213,94 @@ Failed stopped containers retain host-local logs until the next restart replaces
 that stopped owner; private Docker logs are never copied into command receipts.
 Systemd bounds automatic restart attempts; it never substitutes an older image
 after production admission.
+
+### Reviewed QA idle-stop migration: v29 to v30 only
+
+This opt-in is **not a general migration override**:
+
+```sh
+AWS_PROFILE=product pnpm factory deploy coordinator \
+  --instance-id "$INSTANCE_ID" --region "$REGION" --image "$IMAGE_DIGEST" \
+  --replace --qa-idle-stop-migration --plan
+```
+
+Review the plan before separately authorizing the same command without `--plan`.
+This procedure supports exactly old registered migrations 1–29 and a candidate
+that adds only version 30, `030_qa_idle_stop.sql`. The only approved schema
+change relaxes `reusable_workers`' CHECK so a clean idle slot can persist
+`stopping` without an invocation: attempt, QA lease, boot and bootstrap fields
+remain NULL, and `last_boot_id` and `cleared_version` remain present. Columns,
+stored rows and configuration snapshots are preserved. Ordinary `--replace`
+continues to require its unchanged full-fingerprint equality guard.
+
+Before drain, the candidate helper validates its exact migration inventory and
+the reviewed v30 SQL SHA256
+`a10c9808515d4e4192f6807dfa7638fb2acefdb1ea347bb2f06d5e218e579c57`,
+then compares its 1–29 fingerprint against the old image's full fingerprint:
+registered versions, filenames **and SQL bytes** must match. The live DB must
+have the exact old history; legacy receipts are not automatically reconciled
+by this deployment. The existing exclusive lock, preflight and TLS checks
+still apply. After successful structured drain, a separate read-only check
+requires no running attempts/local conversations, no creating/running cloud
+conversations or submitting/accepted cloud turns, no reserved/running QA leases,
+and only clean stopped/idle worker slots with no held QA lease. Historical
+blocked QA receipts without slot ownership remain intact. Active, quarantined
+or uncertain slots refuse **before stop**, leaving the old coordinator running
+but drained.
+
+The deployer snapshots private selection/configuration and persists
+`migration-held` **before stopping** the coordinator. This stage refuses all
+supervisor startup. It proves both service and container are stopped before
+backing up. The backup uses SQLite's backup API, which includes committed WAL
+contents; it is not a copy of the main DB that might omit its WAL. The backup is
+converted to standalone DELETE-journal format and validated with exact history,
+full `integrity_check` and `foreign_key_check`.
+
+Backups remain host-private under
+`/etc/factory/deployment/qa-idle-stop-backup-XXXXXXXX/` (root-owned directory
+mode 700, files mode 600). `qa-idle-stop-backup` records the chosen directory;
+`qa-idle-stop-backup-ready` records a successfully validated and flushed backup.
+The directory contains `factory.sqlite`, old `selected`/`stage`, the installed
+helper, systemd unit, `runtime.env` and `mounts.conf`. These snapshots contain
+private data: **never attach, print or upload them to shared receipts**. Retain
+them until the owner separately authorizes host-private retention/cleanup.
+The deployment does not change runtime config, mount configuration or the unit.
+
+Only after this backup does a root, network-none container with no runtime env,
+credentials or worker mounts call the candidate's `openFactoryDatabase`.
+There is no coordinator startup, worker action or model turn in this container.
+The helper validates the exact v30 history, integrity and foreign keys, and
+compares all stored values against the backup (including old history timestamps
+and configuration snapshots), excluding only the appended v30 receipt.
+Any unrelated startup retirement rewrite also fails this preservation gate.
+The candidate then starts paused and passes the existing health/database gates.
+
+**Restore boundary: before the first resume attempt only.** A detected failure
+before that boundary stops the candidate, proves it stopped, verifies unchanged
+runtime config/unit against the snapshots, restores the standalone backup with
+candidate WAL/SHM/journal sidecars removed, validates restored rows/history, and
+restores the old helper and immutable selection. It starts the old image paused,
+checks health, and attempts resume exactly once. Successful restoration still
+fails the deployment command with
+`qa-migration-restored-previous-pre-resume`; it is not a successful rollout.
+After any candidate or restoration resume attempt, lost acknowledgement may
+mean work started: **never automatically restore DB bytes or change images**.
+
+Fixed diagnostic codes deliberately omit env, DB values and private response
+bodies. `qa-migration-active-or-invalid-held-running` leaves the old process
+drained; `qa-migration-backup-unverified-held`,
+`qa-migration-restore-precondition-held` and
+`qa-migration-restore-unverified-held` require manual inspection while admission
+remains closed. `qa-migration-stop-uncertain`, `qa-migration-hold-uncertain`,
+`qa-migration-helper-uncertain`,
+`qa-migration-resume-uncertain` and
+`qa-migration-rollback-resume-uncertain` mean the named boundary was not proven.
+An interrupted/killed command does not automatically restore anything. Observe
+the same SSM command, establish no remaining lock owner or running migration
+container, and obtain owner approval for private manual recovery. Do not edit
+`stage` to force startup, replay the opt-in on v30, or restore a backup after
+possible admission. This slice was implemented with static checks only by
+explicit owner request; it does not claim live rollout or failure-injection proof.
 
 ## Uncertain commands and recovery
 

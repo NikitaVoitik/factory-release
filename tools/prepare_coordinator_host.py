@@ -83,6 +83,21 @@ def resources(path):
             ),
             "resource-kms-key",
         )
+        download_origin = item.get("evidence_download_origin")
+        if download_origin is not None:
+            require(isinstance(download_origin, str), "resource-evidence-download-origin")
+            download = urlsplit(download_origin)
+            require(
+                re.fullmatch(r"https://[a-z0-9.-]+(?::[0-9]+)?", download_origin)
+                and download.hostname
+                and (download.port is None or 0 < download.port <= 65535)
+                and not download.path and not download.query and not download.fragment
+                and download.username is None and download.password is None
+                # Match the runtime's canonical URL origin, including default-port removal.
+                and download_origin == "https://" + download.hostname
+                + ("" if download.port in (None, 443) else ":" + str(download.port)),
+                "resource-evidence-download-origin",
+            )
         origin = urlsplit(item["worker_origin"])
         require(
             origin.scheme == "https"
@@ -443,6 +458,16 @@ def main():
             "AWS_REGION": configuration["region"],
             "AWS_EC2_METADATA_V1_DISABLED": "true",
         })
+        # Delivery is opt-in metadata, never inherited from credential runtime.env.
+        # Remove both keys on a disabled rerun to avoid a stale public origin.
+        if configuration.get("evidence_download_origin") is not None:
+            settings.update({
+                "FACTORY_QA_EVIDENCE_DOWNLOAD_BUCKET": configuration["evidence_bucket"],
+                "FACTORY_QA_EVIDENCE_DOWNLOAD_ORIGIN": configuration["evidence_download_origin"],
+            })
+        else:
+            settings.pop("FACTORY_QA_EVIDENCE_DOWNLOAD_BUCKET", None)
+            settings.pop("FACTORY_QA_EVIDENCE_DOWNLOAD_ORIGIN", None)
         require(
             settings.get("FACTORY_CODEX_CLOUD_ENVIRONMENT_ID")
             and settings.get("FACTORY_CODEX_CLOUD_BASE_BRANCH"),

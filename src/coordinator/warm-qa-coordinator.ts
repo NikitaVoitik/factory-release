@@ -1,0 +1,880 @@
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as v from "valibot";
+import { createAttemptCredential, digestAttemptCredential } from "../attempt-credential.ts";
+import { DEFAULT_QA_WORKER_IDLE_TIMEOUT_MS } from "../config-values.ts";
+import type { S3SessionStore } from "../conversation/s3-session-store.ts";
+import type { Ec2WorkerControlPlane } from "../dispatcher/ec2-worker-control-plane.ts";
+import type { Dispatcher, DispatchResult, LaunchRequest } from "../dispatcher/local-dispatcher.ts";
+import { qaRuntimeSelection } from "../dispatcher/local-qa-process-launcher.ts";
+import { CONVERSATION_TEXT_BYTES } from "../payload-limits.ts";
+import type { FactoryDatabase } from "../persistence/database.ts";
+import {
+  QaSessionStore,
+  type QaSessionLease,
+  type WarmQaSlot,
+} from "../persistence/qa-session-store.ts";
+import type { TaskStore } from "../persistence/task-store.ts";
+import {
+  loadAgentConfig,
+  parseAgentConfigSnapshot,
+  requireAgentInvocation,
+} from "../worker/agent-config.ts";
+import {
+  QA_SESSION_RESULT_SCHEMA,
+  QA_SESSION_SNAPSHOT_SCHEMA,
+  QA_SESSION_WORK_SCHEMA,
+  type QaSessionResult,
+  type QaSessionWork,
+} from "../worker/qa-session-work.ts";
+import type { WorkerBootstrapMailbox } from "../worker/ssm-bootstrap.ts";
+
+export type { QaSessionWork, QaSessionResult } from "../worker/qa-session-work.ts";
+
+export { QA_SESSION_WORK_SCHEMA, QA_SESSION_RESULT_SCHEMA } from "../worker/qa-session-work.ts";
+
+export interface WarmQaCoordinatorOptions {
+  readonly database: FactoryDatabase;
+  readonly store: TaskStore;
+  readonly objects: S3SessionStore;
+  readonly bucket: string;
+  readonly region: string;
+  readonly workerId: string;
+  readonly instanceId: string;
+  readonly keyArn: string;
+  readonly origin: string;
+  readonly control: Ec2WorkerControlPlane;
+  readonly mailbox: WorkerBootstrapMailbox;
+  readonly stateChanged?: () => void;
+  readonly agentConfigRoot?: string;
+  readonly idleTimeoutMs?: number;
+}
+
+interface LiveInvocation {
+  readonly work: QaSessionWork;
+  readonly settled: Promise<void>;
+  readonly settle: () => void;
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+
+const ID = v.pipe(v.string(), v.nonEmpty(), v.maxLength(128));
+
+// Covers EC2 boot, the service's 180-second credential sync and its boot callback.
+const BOOT_ACK_TIMEOUT_MS = 300_000;
+
+const CLEANUP = v.strictObject({ workerId: ID, bootId: ID });
+
+const BOOT = v.strictObject({
+  workerId: ID,
+  bootId: ID,
+  bootstrapVersion: v.pipe(v.number(), v.safeInteger(), v.minValue(1)),
+});
+
+/** One pinned host, one durable invocation at a time, one native thread across modes. */
+export class WarmQaCoordinator implements Dispatcher {
+  private readonly options: WarmQaCoordinatorOptions;
+  private readonly sessions: QaSessionStore;
+  private readonly live = new Map<string, LiveInvocation>();
+  private readonly idleStopWaiters = new Set<() => void>();
+  private readonly origin: string;
+  private readonly idleTimeoutMs: number;
+
+  constructor(options: WarmQaCoordinatorOptions) {
+    this.options = options;
+    const origin = new URL(options.origin);
+    this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_QA_WORKER_IDLE_TIMEOUT_MS;
+
+    if (!Number.isSafeInteger(this.idleTimeoutMs) || this.idleTimeoutMs < 0) {
+      throw new Error("QA worker idle timeout must be a nonnegative safe integer");
+    }
+
+    if (
+      origin.protocol !== "https:" ||
+      origin.username ||
+      origin.password ||
+      origin.pathname !== "/" ||
+      origin.search ||
+      origin.hash ||
+      !options.bucket ||
+      !options.region
+    ) {
+      throw new Error("Warm QA requires a private HTTPS origin, bucket and region");
+    }
+
+    this.origin = origin.origin;
+    this.sessions = new QaSessionStore(options.database);
+    options.store.registerReusableWorker(options.workerId, options.instanceId);
+    const slot = this.sessions.slot(options.workerId);
+
+    if (!slot || slot.instanceId !== options.instanceId) {
+      throw new Error("Warm QA instance does not match the durable worker slot");
+    }
+
+    // Plaintext credentials and side-effect ownership never survive restart.
+    // Even a completed checkpoint may have an uncertain mailbox clear in flight.
+    if (slot.qaSessionLeaseId) {
+      this.quarantine(slot, false);
+    } else if (slot.attemptId && ["starting", "running", "stopping"].includes(slot.state)) {
+      options.store.quarantineReusableWorker(slot.workerId, slot.attemptId, slot.generation);
+    }
+  }
+
+  activeWorkerCount(): number {
+    const state = this.sessions.slot(this.options.workerId)?.state;
+
+    return state === "stopped" || state === "idle" ? 0 : 1;
+  }
+
+  async reconcile(): Promise<void> {
+    const slot = this.sessions.slot(this.options.workerId);
+    const lease = slot?.qaSessionLeaseId ? this.sessions.get(slot.qaSessionLeaseId) : null;
+
+    if (
+      slot?.qaSessionLeaseId &&
+      (!this.live.has(slot.qaSessionLeaseId) ||
+        (slot.state === "starting" &&
+          lease &&
+          Date.now() - Date.parse(lease.createdAt) >= BOOT_ACK_TIMEOUT_MS))
+    ) {
+      // EC2 running is not supervisor liveness. A missing boot ACK must not
+      // leave a caller hanging forever or cause an uncertain invocation replay.
+      this.quarantine(slot);
+    } else if (slot?.state === "stopping" && !slot.qaSessionLeaseId && !slot.attemptId) {
+      // Recovery observes the persisted shutdown claim; never replays StopInstances.
+      await this.observeIdleStop(slot);
+    } else if (
+      slot?.state === "idle" &&
+      Date.now() - Date.parse(slot.updatedAt) >= this.idleTimeoutMs
+    ) {
+      await this.stopIdleWorker(slot);
+    }
+  }
+
+  private isCurrentSlot(slot: WarmQaSlot): boolean {
+    const current = this.sessions.slot(slot.workerId);
+
+    return (
+      current?.instanceId === slot.instanceId &&
+      current.state === slot.state &&
+      current.generation === slot.generation &&
+      current.updatedAt === slot.updatedAt &&
+      current.clearedVersion === slot.clearedVersion
+    );
+  }
+
+  private async stopIdleWorker(slot: WarmQaSlot): Promise<void> {
+    let stopping: WarmQaSlot | null = null;
+
+    try {
+      const mailbox = await this.options.mailbox.observeWarm(slot.workerId);
+
+      if (!this.isCurrentSlot(slot)) {
+        return;
+      }
+
+      if (!("inactive" in mailbox) || mailbox.version !== slot.clearedVersion) {
+        throw new Error("QA idle shutdown requires the acknowledged inactive mailbox");
+      }
+
+      stopping = this.sessions.reserveIdleStop(slot, this.idleTimeoutMs);
+
+      if (!stopping) {
+        return;
+      }
+
+      this.changed();
+      const accepted = await this.options.control.stopInstance(stopping.instanceId);
+
+      if (
+        accepted?.instanceId !== stopping.instanceId ||
+        (accepted.state !== "stopping" && accepted.state !== "stopped")
+      ) {
+        throw new Error("QA idle Stop did not identify the pinned host");
+      }
+
+      await this.observeIdleStop(stopping);
+    } catch {
+      const owned = stopping ?? slot;
+
+      if (this.isCurrentSlot(owned)) {
+        this.quarantine(owned);
+      }
+    }
+  }
+
+  private async observeIdleStop(slot: WarmQaSlot): Promise<void> {
+    try {
+      const observed = await this.options.control.describeInstance(slot.instanceId);
+
+      if (!this.isCurrentSlot(slot)) {
+        return;
+      }
+
+      if (observed && observed.instanceId !== slot.instanceId) {
+        this.quarantine(slot);
+
+        return;
+      }
+
+      if (observed?.state !== "stopped") {
+        return;
+      }
+
+      const mailbox = await this.options.mailbox.observeWarm(slot.workerId);
+
+      if (!this.isCurrentSlot(slot)) {
+        return;
+      }
+
+      if (!("inactive" in mailbox) || mailbox.version !== slot.clearedVersion) {
+        this.quarantine(slot);
+
+        return;
+      }
+
+      if (this.sessions.confirmIdleStopped(slot)) {
+        this.changed();
+      }
+    } catch {
+      // Failed reads are not proof of stopped. Keep admission fenced for another observation.
+    }
+  }
+
+  async start(
+    name: string,
+    message: string,
+    sourceRef?: string,
+  ): Promise<{ conversationId: string; reply: string }> {
+    this.requireConversation(name, message, sourceRef);
+
+    if (sourceRef && !this.sessions.sourceMatches(sourceRef, null)) {
+      throw new Error("QA source actor or existing conversation does not match");
+    }
+
+    const configSnapshot = JSON.stringify(
+      await loadAgentConfig("qa", this.options.agentConfigRoot),
+    );
+
+    this.requireConfig(configSnapshot, "conversation");
+    const conversationId = randomUUID();
+    const source = sourceRef ?? `conversation:${conversationId}`;
+
+    if (this.sessions.bindingForSource(source)) {
+      throw new Error("QA source already owns a conversation; continue its raw UUID");
+    }
+
+    return this.conversation(conversationId, message, source, configSnapshot);
+  }
+
+  async continue(
+    id: string,
+    message: string,
+    expectedAgentName = "qa",
+    sourceRef?: string,
+  ): Promise<{ conversationId: string; reply: string }> {
+    this.requireConversation(expectedAgentName, message, sourceRef);
+
+    if (!UUID.test(id)) {
+      throw new Error("Warm QA requires the raw conversation UUID");
+    }
+
+    const binding = this.sessions.binding(id);
+    const saved = this.sessions.conversations.get(id);
+
+    if (
+      (!binding && !saved) ||
+      (saved && saved.agentName !== "qa") ||
+      (binding && sourceRef !== undefined && binding.sourceRef !== sourceRef) ||
+      (sourceRef !== undefined && !this.sessions.sourceMatches(sourceRef, id)) ||
+      (!binding && (!sourceRef || !this.sessions.ownedSource(sourceRef, id)))
+    ) {
+      throw new Error("QA conversation actor or source does not match");
+    }
+
+    const configSnapshot = binding?.configSnapshot ?? saved?.configSnapshot;
+    const source = binding?.sourceRef ?? sourceRef;
+
+    if (!configSnapshot || !source) {
+      throw new Error("QA conversation requires a saved config and owned source");
+    }
+
+    this.requireConfig(configSnapshot, "conversation");
+    // A structured report is accepted before its worker publishes a checkpoint.
+    // Wait for that exact saved lease; never take an earlier S3 snapshot here.
+    await this.waitHeld(id);
+
+    return this.conversation(id, message, source, configSnapshot);
+  }
+
+  async dispatchNext(canAdmit: () => boolean = () => true): Promise<DispatchResult> {
+    if (!canAdmit()) {
+      return { type: "paused" };
+    }
+
+    const configured = JSON.stringify(await loadAgentConfig("qa", this.options.agentConfigRoot));
+    this.requireConfig(configured, "structured-qa");
+    const observed = await this.preflight();
+
+    if (!observed || !canAdmit()) {
+      return { type: "paused" };
+    }
+
+    const id = randomUUID();
+    const bearerToken = createAttemptCredential();
+    const attemptId = randomUUID();
+    const attemptToken = createAttemptCredential();
+
+    const reserved = this.sessions.transaction(() => {
+      // Recheck the shared slot BEFORE touching a task queue. This transaction
+      // includes the task attempt, conversation claim and physical slot lease.
+      const slot = this.sessions.slot(observed.workerId);
+
+      if (slot?.state !== observed.state || slot.generation !== observed.generation) {
+        return null;
+      }
+
+      const request = this.options.store.reserveNextWorkOrder(
+        attemptId,
+        digestAttemptCredential(attemptToken),
+        "qa",
+      );
+
+      if (!request) {
+        return null;
+      }
+
+      const identity = this.taskConversation(request, configured);
+
+      const lease = this.sessions.reserve(observed, {
+        id,
+        ...identity,
+        credentialDigest: digestAttemptCredential(bearerToken),
+        kind: "structured-qa",
+        message: null,
+        taskAttemptId: attemptId,
+      });
+
+      return { lease, request };
+    });
+
+    if (!reserved) {
+      return this.activeWorkerCount() ? { type: "paused" } : { type: "queue_empty" };
+    }
+
+    const { lease, request } = reserved;
+    const resultBase = `${this.origin}/tasks/${encodeURIComponent(request.task.id)}/qa-attempts/${attemptId}`;
+
+    const work = v.parse(QA_SESSION_WORK_SCHEMA, {
+      ...this.common(lease),
+      kind: "structured-qa",
+      input: {
+        request,
+        authorization: { bearerToken: attemptToken },
+        runtimeSelection: qaRuntimeSelection(request, { client: "staging", backend: "staging" }),
+        resultUrls: {
+          passed: `${resultBase}/passed`,
+          failed: `${resultBase}/failed`,
+          blocked: `${resultBase}/blocked`,
+        },
+      },
+    });
+
+    await this.launch(lease, work, bearerToken);
+    const task = this.options.store.getTask(request.task.id);
+
+    if (!task) {
+      throw new Error("Reserved QA task disappeared");
+    }
+
+    return { type: "started", attemptId, claim: request.claim, task };
+  }
+
+  private taskConversation(request: LaunchRequest, configured: string) {
+    const { task } = request;
+
+    if (
+      (task.source === "agent" || task.source === "slack") &&
+      task.sourceId &&
+      UUID.test(task.sourceId)
+    ) {
+      const binding = this.sessions.binding(task.sourceId);
+      const saved = this.sessions.conversations.get(task.sourceId);
+
+      if (binding || saved) {
+        if (saved && saved.agentName !== "qa") {
+          throw new Error("Structured QA source belongs to another agent");
+        }
+
+        const configSnapshot = binding?.configSnapshot ?? saved?.configSnapshot;
+
+        if (!configSnapshot) {
+          throw new Error("Structured QA conversation has no saved config");
+        }
+
+        this.requireConfig(configSnapshot, "structured-qa");
+
+        return {
+          conversationId: task.sourceId,
+          sourceRef:
+            binding?.sourceRef ??
+            this.sessions.localSource(task.sourceId) ??
+            `conversation:${task.sourceId}`,
+          configSnapshot,
+        };
+      }
+    }
+
+    const sourceRef = `task:${task.id}`;
+    const binding = this.sessions.bindingForSource(sourceRef);
+
+    return {
+      conversationId: binding?.conversationId ?? randomUUID(),
+      sourceRef,
+      configSnapshot: binding?.configSnapshot ?? configured,
+    };
+  }
+
+  private async conversation(
+    conversationId: string,
+    message: string,
+    sourceRef: string,
+    configSnapshot: string,
+  ): Promise<{ conversationId: string; reply: string }> {
+    const observed = await this.preflight(true);
+
+    if (!observed) {
+      throw new Error("Warm QA slot is held or its physical state is unverified");
+    }
+
+    const id = randomUUID();
+    const bearerToken = createAttemptCredential();
+
+    let lease: QaSessionLease;
+
+    try {
+      lease = this.sessions.reserve(observed, {
+        id,
+        conversationId,
+        sourceRef,
+        configSnapshot,
+        credentialDigest: digestAttemptCredential(bearerToken),
+        kind: "conversation",
+        message,
+        taskAttemptId: null,
+      });
+    } catch (error) {
+      const current = this.sessions.slot(observed.workerId);
+
+      if (
+        observed.state === "idle" &&
+        current?.generation === observed.generation &&
+        (current.state === "stopping" || current.state === "stopped")
+      ) {
+        // Shutdown won the atomic reservation after preflight. No invocation
+        // was created, so wait for its handoff rather than block this message.
+        return this.conversation(conversationId, message, sourceRef, configSnapshot);
+      }
+
+      throw error;
+    }
+
+    const work = v.parse(QA_SESSION_WORK_SCHEMA, {
+      ...this.common(lease),
+      kind: "conversation",
+      message,
+    });
+
+    const live = await this.launch(lease, work, bearerToken);
+    await live.settled;
+    const completed = this.sessions.get(lease.id);
+
+    if (
+      this.sessions.slot(lease.workerId)?.qaSessionLeaseId === lease.id ||
+      completed?.status !== "completed" ||
+      completed.reply === null
+    ) {
+      throw new Error("QA invocation is blocked and needs operator recovery");
+    }
+
+    return { conversationId, reply: completed.reply };
+  }
+
+  private common(lease: QaSessionLease) {
+    return {
+      leaseId: lease.id,
+      conversationId: lease.conversationId,
+      configSnapshot: lease.configSnapshot,
+      threadId: lease.expectedThreadId,
+      version: lease.expectedVersion,
+      snapshot: lease.expectedSnapshotJson
+        ? v.parse(QA_SESSION_SNAPSHOT_SCHEMA, JSON.parse(lease.expectedSnapshotJson))
+        : null,
+      bucket: this.options.bucket,
+      region: this.options.region,
+    };
+  }
+
+  private async waitHeld(conversationId: string): Promise<void> {
+    const held = this.sessions.heldConversation(conversationId);
+
+    if (!held) {
+      return;
+    }
+
+    const live = this.live.get(held.id);
+
+    if (
+      !live ||
+      held.status === "blocked" ||
+      this.sessions.slot(held.workerId)?.state === "quarantined"
+    ) {
+      throw new Error("QA conversation is held for operator recovery");
+    }
+
+    await live.settled;
+
+    if (this.sessions.heldConversation(conversationId)) {
+      throw new Error("QA conversation did not finish its exact pending invocation");
+    }
+  }
+
+  private async preflight(waitForIdleStop = false): Promise<WarmQaSlot | null> {
+    const slot = this.sessions.slot(this.options.workerId);
+
+    if (
+      waitForIdleStop &&
+      slot?.state === "stopping" &&
+      slot.qaSessionLeaseId === null &&
+      slot.attemptId === null
+    ) {
+      // A message arriving after the shutdown claim waits for provider-confirmed stopped.
+      // Reconciliation, not a sleep or a repeated Stop, completes this handoff.
+      await new Promise<void>((resolve) => this.idleStopWaiters.add(resolve));
+
+      return this.preflight(true);
+    }
+
+    if (!slot || (slot.state !== "stopped" && slot.state !== "idle")) {
+      return null;
+    }
+
+    const changedDuringPreflight = () => {
+      const current = this.sessions.slot(slot.workerId);
+
+      return waitForIdleStop &&
+        current?.generation === slot.generation &&
+        (current.state === "stopping" || current.state === "stopped")
+        ? this.preflight(true)
+        : null;
+    };
+
+    try {
+      const observed = await this.options.control.describeInstance(this.options.instanceId);
+
+      if (!this.isCurrentSlot(slot)) {
+        return changedDuringPreflight();
+      }
+
+      if (
+        !observed ||
+        observed.instanceId !== slot.instanceId ||
+        observed.state !== (slot.state === "idle" ? "running" : "stopped")
+      ) {
+        throw new Error("QA physical host state does not match its slot");
+      }
+
+      if (slot.state === "idle") {
+        const mailbox = await this.options.mailbox.observeWarm(slot.workerId);
+
+        if (!this.isCurrentSlot(slot)) {
+          return changedDuringPreflight();
+        }
+
+        if (!("inactive" in mailbox) || mailbox.version !== slot.clearedVersion) {
+          throw new Error("QA idle mailbox is not the acknowledged inactive version");
+        }
+      }
+
+      return slot;
+    } catch {
+      if (this.isCurrentSlot(slot)) {
+        this.quarantine(slot);
+      }
+
+      return null;
+    }
+  }
+
+  private async launch(
+    lease: QaSessionLease,
+    work: QaSessionWork,
+    bearerToken: string,
+  ): Promise<LiveInvocation> {
+    let settle!: () => void;
+
+    const settled = new Promise<void>((resolve) => {
+      settle = resolve;
+    });
+
+    const live = { work, settled, settle };
+    this.live.set(lease.id, live);
+
+    try {
+      const version = await this.options.mailbox.publishWarm(
+        lease.workerId,
+        { leaseId: lease.id, bearerToken },
+        this.options.keyArn,
+      );
+
+      this.sessions.published(lease, version);
+
+      if (!lease.warmBoot) {
+        const started = await this.options.control.startInstance(this.options.instanceId);
+
+        if (started.instanceId !== this.options.instanceId) {
+          throw new Error("QA Start did not identify the pinned host");
+        }
+      }
+
+      this.changed();
+    } catch {
+      const slot = this.sessions.slot(lease.workerId);
+
+      if (slot?.qaSessionLeaseId === lease.id && slot.generation === lease.generation) {
+        this.quarantine(slot);
+      }
+    }
+
+    return live;
+  }
+
+  private quarantine(slot: WarmQaSlot, notify = true): void {
+    this.sessions.quarantine(slot.workerId, slot.generation);
+    const lease = slot.qaSessionLeaseId ? this.sessions.get(slot.qaSessionLeaseId) : null;
+
+    if (lease?.taskAttemptId) {
+      this.options.store.quarantineWorkOrder(lease.taskAttemptId, true);
+      this.options.store.blockUnacknowledgedQaAttempt(slot.workerId, slot.generation, lease.id);
+    }
+
+    if (slot.qaSessionLeaseId) {
+      this.live.get(slot.qaSessionLeaseId)?.settle();
+      this.live.delete(slot.qaSessionLeaseId);
+    }
+
+    if (notify && slot.state !== "quarantined") {
+      this.changed();
+    }
+  }
+
+  private changed(): void {
+    for (const resolve of this.idleStopWaiters) {
+      resolve();
+    }
+
+    this.idleStopWaiters.clear();
+    this.options.stateChanged?.();
+  }
+
+  private requireConfig(snapshot: string, mode: "conversation" | "structured-qa"): void {
+    const config = parseAgentConfigSnapshot("qa", snapshot);
+
+    if (config.workspace !== "product-qa") {
+      throw new Error("Warm QA requires the QA workspace");
+    }
+
+    requireAgentInvocation(config, mode);
+  }
+
+  private requireConversation(name: string, message: string, sourceRef?: string): void {
+    if (
+      name !== "qa" ||
+      !message.trim() ||
+      Buffer.byteLength(message) > CONVERSATION_TEXT_BYTES ||
+      (sourceRef !== undefined && (!sourceRef.trim() || sourceRef.length > 512))
+    ) {
+      throw new Error("Invalid QA agent, message or source binding");
+    }
+  }
+
+  /** Private worker HTTPS hook only; never install on the public coordinator server. */
+  async handle(
+    request: IncomingMessage,
+    response: ServerResponse,
+    pathname: string,
+  ): Promise<boolean> {
+    const route = /^\/qa-sessions\/([^/]+)\/(work|boot|complete|cleanup|blocked)$/u.exec(pathname);
+
+    if (!route) {
+      return false;
+    }
+
+    const [, id, action] = route;
+    const bearer = /^Bearer ([^\s]+)$/iu.exec(request.headers.authorization ?? "");
+    const lease = UUID.test(id) && bearer ? this.sessions.authenticate(id, bearer[1]) : null;
+
+    if (!lease || lease.workerId !== this.options.workerId) {
+      this.respond(response, 401);
+
+      return true;
+    }
+
+    try {
+      if (action === "work" && request.method === "GET") {
+        const live = this.live.get(id);
+
+        if (!live) {
+          throw new Error("QA credential/work delivery ownership was lost");
+        }
+
+        this.sessions.fetchOnce(lease);
+        response.once("close", () => {
+          if (!response.writableFinished) {
+            const slot = this.sessions.slot(lease.workerId);
+
+            if (slot?.qaSessionLeaseId === id) {
+              this.quarantine(slot);
+            }
+          }
+        });
+        response.writeHead(200, {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+        });
+        response.end(JSON.stringify(live.work));
+
+        return true;
+      }
+
+      if (action === "work" || request.method !== "POST") {
+        this.respond(response, 405);
+
+        return true;
+      }
+
+      const body: unknown = JSON.parse(await readBody(request));
+
+      if (action === "boot") {
+        const boot = v.parse(BOOT, body);
+        this.sessions.boot(lease, boot.workerId, boot.bootId, boot.bootstrapVersion);
+      } else if (action === "complete") {
+        const result = v.parse(QA_SESSION_RESULT_SCHEMA, body);
+        await this.verifyResult(lease, result);
+        this.sessions.complete(lease, result);
+      } else if (action === "cleanup") {
+        const cleanup = v.parse(CLEANUP, body);
+        this.sessions.cleanup(lease, cleanup.workerId, cleanup.bootId);
+        // Persist releasing before acknowledging, flush before the single clear.
+        response.once("finish", () => {
+          void this.clearAndRelease(lease);
+        });
+      } else {
+        v.parse(v.strictObject({}), body);
+        const slot = this.sessions.slot(lease.workerId);
+
+        if (slot) {
+          this.quarantine(slot, false);
+        }
+      }
+
+      this.changed();
+      this.respond(response, 204);
+    } catch {
+      const slot = this.sessions.slot(lease.workerId);
+
+      if (slot?.qaSessionLeaseId === id) {
+        this.quarantine(slot);
+      }
+
+      if (!response.headersSent) {
+        this.respond(response, 409);
+      }
+    }
+
+    return true;
+  }
+
+  private async verifyResult(lease: QaSessionLease, result: QaSessionResult): Promise<void> {
+    const prefix = `sessions/${lease.conversationId}/v${lease.expectedVersion + 1}/${result.threadId}-`;
+    const suffix = result.snapshot.key.slice(prefix.length);
+
+    if (
+      !result.snapshot.key.startsWith(prefix) ||
+      !suffix.endsWith(".jsonl") ||
+      !UUID.test(suffix.slice(0, -6)) ||
+      (lease.expectedThreadId !== null && lease.expectedThreadId !== result.threadId)
+    ) {
+      throw new Error("QA result snapshot identity or version does not match");
+    }
+
+    const home = await mkdtemp(join(tmpdir(), "factory-qa-checkpoint-"));
+
+    try {
+      await this.options.objects.restore(result.snapshot, result.threadId, home);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  }
+
+  private async clearAndRelease(lease: QaSessionLease): Promise<void> {
+    try {
+      const slot = this.sessions.slot(lease.workerId);
+      const mailbox = await this.options.mailbox.observeWarm(lease.workerId);
+
+      if (
+        slot?.qaSessionLeaseId !== lease.id ||
+        slot.generation !== lease.generation ||
+        slot.state !== "releasing" ||
+        "inactive" in mailbox ||
+        mailbox.leaseId !== lease.id ||
+        mailbox.version !== slot.bootstrapVersion ||
+        !this.sessions.authenticate(lease.id, mailbox.bearerToken)
+      ) {
+        throw new Error("QA cleanup mailbox no longer belongs to this exact invocation");
+      }
+
+      const clearedVersion = await this.options.mailbox.clear(lease.workerId, this.options.keyArn);
+      this.sessions.release(lease, clearedVersion);
+      this.live.get(lease.id)?.settle();
+      this.live.delete(lease.id);
+      this.changed();
+    } catch {
+      const slot = this.sessions.slot(lease.workerId);
+
+      if (slot?.qaSessionLeaseId === lease.id) {
+        this.quarantine(slot);
+      }
+    }
+  }
+
+  private respond(response: ServerResponse, status: number): void {
+    response.writeHead(status, { "cache-control": "no-store" });
+    response.end();
+  }
+}
+
+async function readBody(request: IncomingMessage): Promise<string> {
+  if (!request.headers["content-type"]?.startsWith("application/json")) {
+    throw new Error("QA lifecycle requires JSON");
+  }
+
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+
+  // SAFETY: IncomingMessage emits Buffer chunks and this handler never calls setEncoding.
+  for await (const chunk of request as AsyncIterable<Uint8Array>) {
+    size += chunk.byteLength;
+
+    if (size > CONVERSATION_TEXT_BYTES + 16_384) {
+      throw new Error("QA lifecycle body exceeds its limit");
+    }
+
+    chunks.push(chunk);
+  }
+
+  return Buffer.concat(chunks).toString("utf8");
+}

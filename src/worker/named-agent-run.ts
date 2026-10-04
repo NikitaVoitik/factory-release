@@ -7,7 +7,7 @@ import { loadAgentConfig, requireAgentInvocation } from "./agent-config.ts";
 import { createProductWorkspaceResolver } from "./product-workspace-resolver.ts";
 import { codexPluginOverrides } from "./codex-plugin.ts";
 import { CodexRuntime } from "./codex-runtime.ts";
-import { localAgentEnvironment, LocalAgentCommand } from "./local-agent-command.ts";
+import { withLocalAgentEnvironment, LocalAgentCommand } from "./local-agent-command.ts";
 
 const DEFAULT_RUN_ROOT = fileURLToPath(new URL("../../.factory-runs/", import.meta.url));
 
@@ -45,7 +45,6 @@ export async function runNamedAgent(
   try {
     const workspace = join(runDirectory, "workspace");
     await mkdir(workspace, { mode: 0o700 });
-    await mkdir(join(runDirectory, "tmp"), { mode: 0o700 });
 
     if (config.workspace === "product-software") {
       await createProductWorkspaceResolver(workspace).prepare();
@@ -55,29 +54,29 @@ export async function runNamedAgent(
     // only the structured QA worker uses the real deployment checkout.
     const artifactPath = join(runDirectory, "reply.txt");
 
-    const codex = new CodexRuntime(
-      config.codex,
-      new LocalAgentCommand(localAgentEnvironment(environment, runDirectory)),
+    const completed = await withLocalAgentEnvironment(
+      environment,
+      runDirectory,
+      (agentEnvironment) =>
+        new CodexRuntime(config.codex, new LocalAgentCommand(agentEnvironment)).run({
+          workspace,
+          prompt: [
+            config.instructions,
+            "",
+            "Respond to this local message using the prepared workspace:",
+            "<message>",
+            message.trim(),
+            "</message>",
+            "",
+            "Factory-specific boundaries:",
+            "- Do not commit, push, merge, open pull requests, or update Notion.",
+            "- Leave any changes in this run's private workspace and describe the outcome in the reply.",
+          ].join("\n"),
+          outputLastMessage: artifactPath,
+          ephemeral: true,
+          overrides: codexPluginOverrides(config.codex.plugins),
+        }),
     );
-
-    const completed = await codex.run({
-      workspace,
-      prompt: [
-        config.instructions,
-        "",
-        "Respond to this local message using the prepared workspace:",
-        "<message>",
-        message.trim(),
-        "</message>",
-        "",
-        "Factory-specific boundaries:",
-        "- Do not commit, push, merge, open pull requests, or update Notion.",
-        "- Leave any changes in this run's private workspace and describe the outcome in the reply.",
-      ].join("\n"),
-      outputLastMessage: artifactPath,
-      ephemeral: true,
-      overrides: codexPluginOverrides(config.codex.plugins),
-    });
 
     if (!completed) {
       throw new Error(`Agent ${name} failed before producing a reply`);

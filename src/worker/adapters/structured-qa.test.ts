@@ -60,6 +60,8 @@ describe("CodexStructuredQaAdapter", () => {
           "mcp_servers.node_repl.enabled=true",
           "--config",
           "mcp_servers.context7.enabled=false",
+          "--config",
+          'approval_policy="never"',
           "-",
         ],
       }),
@@ -72,6 +74,7 @@ describe("CodexStructuredQaAdapter", () => {
     "launches the official Playwright MCP with attempt-scoped output and secrets file %s",
     async (secretsFile) => {
       vi.stubEnv("PLAYWRIGHT_MCP_SECRETS_FILE", secretsFile);
+      vi.stubEnv("PLAYWRIGHT_BROWSERS_PATH", "/managed/playwright-cache");
       const commandRunner = new RecordingOutputCommandRunner(passedVerdict());
 
       const agent = new CodexStructuredQaAdapter(
@@ -85,7 +88,12 @@ describe("CodexStructuredQaAdapter", () => {
         commandRunner,
         async () => PASSED_JOURNAL,
         async () => "/artifacts/task-task-1/attempt-qa-attempt-1/internal/playwright-mcp.json",
-        ["plugins.example.enabled=true", 'mcp_servers.playwright.command="profile-command"'],
+        [
+          "plugins.example.enabled=true",
+          'mcp_servers.playwright.command="profile-command"',
+          'approval_policy="on-request"',
+          'mcp_servers.playwright.default_tools_approval_mode="prompt"',
+        ],
       );
 
       await agent.run(qaInput());
@@ -102,7 +110,19 @@ describe("CodexStructuredQaAdapter", () => {
       expect(call?.args).toContain(
         `mcp_servers.playwright.env.PWTEST_SOCKETS_DIR=${JSON.stringify("/tmp")}`,
       );
+      expect(call?.args).toContain(
+        'mcp_servers.playwright.env.PLAYWRIGHT_BROWSERS_PATH="/managed/playwright-cache"',
+      );
       expect(call?.args).toContain("plugins.example.enabled=true");
+      expect(call?.args?.indexOf('approval_policy="on-request"')).toBeLessThan(
+        call?.args?.lastIndexOf('approval_policy="never"') ?? -1,
+      );
+      expect(
+        call?.args?.indexOf('mcp_servers.playwright.default_tools_approval_mode="prompt"'),
+      ).toBeLessThan(
+        call?.args?.lastIndexOf('mcp_servers.playwright.default_tools_approval_mode="approve"') ??
+          -1,
+      );
 
       const secretsOverride = call?.args.find((argument) =>
         argument.startsWith("mcp_servers.playwright.env.PLAYWRIGHT_MCP_SECRETS_FILE="),
@@ -113,6 +133,22 @@ describe("CodexStructuredQaAdapter", () => {
           ? `mcp_servers.playwright.env.PLAYWRIGHT_MCP_SECRETS_FILE=${JSON.stringify(secretsFile)}`
           : undefined,
       );
+      expect(call?.input).toContain(
+        `Playwright named-secret login bridge: ${secretsFile ? "configured" : "not configured"}.`,
+      );
+
+      expect(
+        call?.input.includes(
+          "browser_fill_form with literal values PRODUCT_STAGING_QA_EMAIL and PRODUCT_STAGING_QA_PASSWORD",
+        ),
+      ).toBe(Boolean(secretsFile));
+      expect(call?.input.includes("not evidence that the MCP login bridge is missing")).toBe(
+        Boolean(secretsFile),
+      );
+      expect(call?.input).not.toContain("/private/qa-secrets.env");
+      expect(call?.input).toContain("Microphone input is synthetic, not a physical microphone");
+      expect(call?.input).toContain("The factory microphone recording works.");
+
       expect(call?.args.indexOf("mcp_servers.playwright.enabled=true")).toBeLessThan(
         call?.args.indexOf('mcp_servers.playwright.command="profile-command"') ?? -1,
       );

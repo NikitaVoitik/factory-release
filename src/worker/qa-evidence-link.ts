@@ -50,8 +50,8 @@ export function validateQaEvidenceDownload(config: QaEvidenceDownload): QaEviden
 }
 
 /** Call only with an accepted report from the regular coordinator gate.
- * No publication or evidence verification is performed here: only report.md
- * under the exact accepted S3 manifest prefix is anonymously downloadable. */
+ * No publication or verification is performed here. HTML is selected only when
+ * the accepted reference declares that verified file; legacy refs retain MD. */
 export function resolveQaEvidenceLink(
   candidate: Pick<QaReportRecord, "taskId" | "attemptId" | "report">,
   download?: QaEvidenceDownload,
@@ -75,7 +75,7 @@ export function resolveQaEvidenceLink(
   }
 
   // Preserve literal encoded identifiers in S3 when constructing the HTTP URL.
-  const key = ref.key.slice(0, -"manifest.json".length) + "report.md";
+  const key = ref.key.slice(0, -"manifest.json".length) + (ref.reportFile ?? "report.md");
 
   return {
     taskId: candidate.taskId,

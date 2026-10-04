@@ -1,8 +1,8 @@
 import { createServer, type Server } from "node:http";
-import { eq, sql } from "drizzle-orm";
+import { eq, ne, sql } from "drizzle-orm";
 import type { Dispatcher, DispatchResult } from "../dispatcher/local-dispatcher.ts";
 import type { FactoryDatabase } from "../persistence/database.ts";
-import { attempts, conversationSessions } from "../persistence/schema.ts";
+import { attempts, cloudConversations, conversationSessions } from "../persistence/schema.ts";
 
 /** The coordinator owns admission; the deployer only observes its durable work. */
 export class DeploymentDrain implements Dispatcher {
@@ -76,13 +76,23 @@ export class DeploymentDrain implements Dispatcher {
         .where(eq(attempts.status, "running"))
         .get()?.count ?? 0;
 
-    const activeConversations =
+    const localConversations =
       this.database
         .select({ count: sql<number>`count(*)` })
         .from(conversationSessions)
         .where(eq(conversationSessions.status, "running"))
         .get()?.count ?? 0;
 
+    // Cloud may still be executing after a lost receipt/read. Blocked intent
+    // requires reconciliation, not permission to forget the remote execution.
+    const cloudPending =
+      this.database
+        .select({ count: sql<number>`count(*)` })
+        .from(cloudConversations)
+        .where(ne(cloudConversations.status, "idle"))
+        .get()?.count ?? 0;
+
+    const activeConversations = localConversations + cloudPending;
     const activeWorkers = this.activeWorkers();
 
     return {

@@ -1,0 +1,156 @@
+"""Offline regression: python3 -m unittest discover -s tools -p 'test_prepare_coordinator_host.py'.
+
+Failure inventory: metadata fails to enable both download keys, stale credential
+keys survive disabled metadata, unsafe origins reach preparation, or refusal
+prints credential-bearing input. Host identity and external commands are mocked;
+metadata parsing, env parsing, merging, and configuration publication are real.
+"""
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import prepare_coordinator_host as prepare
+
+
+IMAGE = "example.test/factory@sha256:" + "a" * 64
+ORIGIN = "https://synthetic-evidence.s3.eu-west-1.amazonaws.com"
+BUCKET_KEY = "FACTORY_QA_EVIDENCE_DOWNLOAD_BUCKET"
+ORIGIN_KEY = "FACTORY_QA_EVIDENCE_DOWNLOAD_ORIGIN"
+SYNTHETIC_SECRET = "synthetic-secret-not-a-credential"
+
+
+def metadata():
+    return {
+        "account_id": "123456789012",
+        "region": "eu-west-1",
+        "coordinator_instance": "i-" + "a" * 17,
+        "worker_instance": "i-" + "b" * 17,
+        "worker_id": "slot-1",
+        "evidence_bucket": "synthetic-evidence",
+        "bootstrap_kms_key_arn": "arn:aws:kms:eu-west-1:123456789012:key/synthetic",
+        "worker_origin": "https://worker.internal:3212",
+        "coordinator_private_ip": "10.0.0.10",
+    }
+
+
+class CoordinatorPreparationContracts(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name).resolve()
+        self.resources = self.root / "resources.json"
+
+    def write_metadata(self, item):
+        self.resources.write_text(json.dumps({"factory_runtime_resources": {"value": item}}))
+
+    def prepare_runtime(self, item):
+        self.write_metadata(item)
+        base = self.root / "factory"
+        base.mkdir(mode=0o700, exist_ok=True)
+        (base / "host.env").write_text("")
+        (base / "host.env").chmod(0o600)
+        tls = base / "tls" / "synthetic"
+        tls.mkdir(parents=True, exist_ok=True)
+        release = self.root / "os-release"
+        release.write_text("ID=amzn\nVERSION_ID=2023\n")
+        lock = self.root / "deployment.lock"
+        original_lstat, original_fstat = Path.lstat, os.fstat
+
+        def root_owned(info):
+            fields = list(info)
+            fields[4] = 0
+            return os.stat_result(fields)
+
+        def host_path(value):
+            return {
+                "/etc/factory": base,
+                "/etc/os-release": release,
+                "/run/lock/factory-deployment.lock": lock,
+            }.get(str(value), Path(value))
+
+        def host_command(arguments, environment=None, timeout=30):
+            if arguments[0] == "systemctl":
+                return "inactive\n" if arguments[1] == "show" else ""
+            if arguments[0] == "docker":
+                return ""
+            if arguments[0] == "/usr/sbin/ip":
+                return '[{"addr_info":[{"local":"10.0.0.10"}]}]'
+            if arguments[0] == sys.executable and arguments[2] == "download":
+                staged = Path(arguments[arguments.index("--runtime-env") + 1])
+                staged.write_text(
+                    "FACTORY_CODEX_CLOUD_ENVIRONMENT_ID=synthetic\n"
+                    "FACTORY_CODEX_CLOUD_BASE_BRANCH=main\n"
+                    f"SYNTHETIC_TOKEN={SYNTHETIC_SECRET}\n"
+                    f"{BUCKET_KEY}=stale-bucket\n{ORIGIN_KEY}=https://stale.invalid\n"
+                )
+                staged.chmod(0o600)
+                return json.dumps({"tls_directory": str(tls)})
+            raise AssertionError("Unexpected host command")
+
+        output = io.StringIO()
+        with (
+            patch.object(prepare, "Path", side_effect=host_path),
+            patch.object(Path, "lstat", lambda path: root_owned(original_lstat(path))),
+            patch.object(os, "fstat", lambda fd: root_owned(original_fstat(fd))),
+            patch.object(os, "geteuid", return_value=0),
+            patch.object(prepare.platform, "system", return_value="Linux"),
+            patch.object(prepare.platform, "machine", return_value="x86_64"),
+            patch.object(prepare, "root_managed_tool"),
+            patch.object(prepare, "run", side_effect=host_command),
+            patch.object(sys, "argv", ["prepare", "--resources-json", str(self.resources), "--image", IMAGE]),
+            contextlib.redirect_stdout(output),
+            contextlib.redirect_stderr(output),
+        ):
+            prepare.main()
+        self.assertNotIn(SYNTHETIC_SECRET, output.getvalue())
+        self.assertEqual(json.loads(output.getvalue())["status"], "prepared-not-deployed")
+        return dict(line.split("=", 1) for line in (base / "runtime.env").read_text().splitlines())
+
+    def test_preparation_enables_metadata_pair_and_reruns_remove_stale_delivery(self):
+        enabled = self.prepare_runtime({**metadata(), "evidence_download_origin": ORIGIN})
+        self.assertEqual(enabled[BUCKET_KEY], "synthetic-evidence")
+        self.assertEqual(enabled[ORIGIN_KEY], ORIGIN)
+        self.assertEqual(enabled["FACTORY_QA_EVIDENCE_BUCKET"], "synthetic-evidence")
+        self.assertEqual(enabled["SYNTHETIC_TOKEN"], SYNTHETIC_SECRET)
+        for disabled in (metadata(), {**metadata(), "evidence_download_origin": None}):
+            with self.subTest(metadata=disabled):
+                settings = self.prepare_runtime(disabled)
+                self.assertNotIn(BUCKET_KEY, settings)
+                self.assertNotIn(ORIGIN_KEY, settings)
+                self.assertEqual(settings["FACTORY_QA_EVIDENCE_BUCKET"], "synthetic-evidence")
+
+    def test_plan_refuses_unsafe_origin_without_echo_or_provider_access(self):
+        for origin in (
+            "", 123, "http://example.test", "https://",
+            f"https://{SYNTHETIC_SECRET}:password@example.test",
+            "https://@example.test", "https://example.test/report.md",
+            "https://example.test/", "https://example.test?token=" + SYNTHETIC_SECRET,
+            "https://example.test#", "https://example.test?",
+            "https://example.test:invalid", "https://example.test:99999",
+            "https://example.test\n", " https://example.test",
+            "https://example.test:443", "https://example.test:08443",
+        ):
+            with self.subTest(origin=origin):
+                self.write_metadata({**metadata(), "evidence_download_origin": origin})
+                result = subprocess.run(
+                    [sys.executable, str(Path(prepare.__file__)), "--plan",
+                     "--resources-json", str(self.resources), "--image", IMAGE],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(json.loads(result.stderr)["status"], "refused")
+                self.assertNotIn(SYNTHETIC_SECRET, result.stderr)
+                self.assertFalse((self.root / "factory").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

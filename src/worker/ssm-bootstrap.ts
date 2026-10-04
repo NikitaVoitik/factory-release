@@ -14,6 +14,19 @@ const ACTIVE_BOOTSTRAP = v.strictObject({
   bearerToken: v.pipe(v.string(), v.regex(/^[a-zA-Z0-9_-]{1,256}$/u)),
 });
 
+const WARM_BOOTSTRAP = v.strictObject({
+  kind: v.literal("qa-session"),
+  leaseId: v.pipe(
+    v.string(),
+    v.regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu),
+  ),
+  bearerToken: v.pipe(v.string(), v.regex(/^[a-zA-Z0-9_-]{1,256}$/u)),
+});
+
+export type WarmBootstrapObservation =
+  | { readonly leaseId: string; readonly bearerToken: string; readonly version: number }
+  | { readonly inactive: true; readonly version: number };
+
 function requireVersion(version: number | undefined, operation: string): number {
   if (!Number.isSafeInteger(version) || version === undefined || version <= 0) {
     throw new Error(`Worker bootstrap ${operation} returned no usable parameter version`);
@@ -118,6 +131,49 @@ export class WorkerBootstrapMailbox {
     // Keep the fixed name while replacing the current value with an inactive
     // marker. Old SSM versions are not erased; IAM must deny GetParameterHistory.
     return putBootstrap(this.#client, workerId, keyArn, '{"inactive":true}');
+  }
+
+  async publishWarm(
+    workerId: string,
+    invocation: { readonly leaseId: string; readonly bearerToken: string },
+    keyArn: string,
+  ): Promise<number> {
+    const payload = v.safeParse(WARM_BOOTSTRAP, { ...invocation, kind: "qa-session" });
+
+    if (!payload.success) {
+      throw new Error("Invalid warm worker bootstrap identifiers");
+    }
+
+    return putBootstrap(this.#client, workerId, keyArn, JSON.stringify(payload.output));
+  }
+
+  async observeWarm(workerId: string): Promise<WarmBootstrapObservation> {
+    const name = workerBootstrapParameterName(workerId);
+
+    try {
+      const output = await this.#client.send(
+        new GetParameterCommand({ Name: name, WithDecryption: true }),
+        { abortSignal: AbortSignal.timeout(30_000) },
+      );
+
+      const parameter = output.Parameter;
+      const version = requireVersion(parameter?.Version, "read");
+
+      if (parameter?.Name !== name || parameter.Type !== "SecureString" || !parameter.Value) {
+        throw new Error("Invalid warm bootstrap");
+      }
+
+      // Only the exact marker produced by clear() denotes an idle mailbox.
+      if (parameter.Value === '{"inactive":true}') {
+        return { inactive: true, version };
+      }
+
+      const { leaseId, bearerToken } = v.parse(WARM_BOOTSTRAP, JSON.parse(parameter.Value));
+
+      return { leaseId, bearerToken, version };
+    } catch {
+      throw new Error("Warm worker bootstrap observation failed");
+    }
   }
 
   read(workerId: string): Promise<{

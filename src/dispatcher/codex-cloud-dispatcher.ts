@@ -140,6 +140,7 @@ export class CodexCloudDispatcher implements Dispatcher {
             ),
             config.codex.model,
             authActor,
+            config.codex.reasoningEffort,
           );
 
           if (

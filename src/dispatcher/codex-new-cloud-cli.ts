@@ -1,5 +1,6 @@
 import * as v from "valibot";
 import { fileURLToPath } from "node:url";
+import type { CodexReasoningEffort } from "../worker/codex-mcp.ts";
 import { readCommand } from "./codex-cloud-cli.ts";
 
 // Opaque URL-unreserved tokens, not a UUID/provider naming assertion. Bound
@@ -71,6 +72,7 @@ export async function submitNewCloud(
   prompt: string,
   model: string | null,
   authActor: string,
+  reasoningEffort: CodexReasoningEffort | null = null,
 ) {
   const output = await command(
     executable,
@@ -81,6 +83,7 @@ export async function submitNewCloud(
       "--auth-actor",
       authActor,
       ...(model ? ["--model", model] : []),
+      ...(reasoningEffort ? ["--reasoning-effort", reasoningEffort] : []),
       "-",
     ],
     prompt,

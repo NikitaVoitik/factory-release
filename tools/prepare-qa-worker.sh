@@ -35,7 +35,7 @@ Operator-managed runtime inputs still required:
   Codex authentication/configuration in USER's home (or CODEX_HOME)
   Codex MCP configuration: playwright must use the installed @playwright/mcp
     CLI from this checkout; agentmail auth as required. Structured QA already
-    selects that CLI and forwards the four browser settings from qa-browser.env,
+    selects that CLI and forwards the browser settings from qa-browser.env,
     retaining its existing evidence configuration. The later job must load it.
   GitHub repository read authentication via USER's Git credential helper
     (never a credential-bearing remote URL); configure gh separately if needed
@@ -90,7 +90,8 @@ prefix=/opt/product-factory-qa
 [[ -z "$(find /opt -maxdepth 0 -perm /022 -print)" ]] ||
   die "/opt must not be group/world-writable."
 for destination in "$prefix" "$prefix/bin" "$prefix/pnpm" \
-  "$prefix/node-v22.21.1-linux-x64" "$prefix/bin/codex" "$prefix/bin/gh" "$prefix/qa-browser.env"; do
+  "$prefix/node-v22.21.1-linux-x64" "$prefix/bin/codex" "$prefix/bin/codex-code-mode-host" \
+  "$prefix/codex-package.json" "$prefix/codex-resources" "$prefix/codex-path" "$prefix/bin/gh" "$prefix/qa-browser.env"; do
   [[ ! -L "$destination" ]] || die "Refusing a symlinked runtime destination."
 done
 if [[ -e "$prefix" ]]; then
@@ -101,6 +102,7 @@ fi
 as_worker() {
   /usr/sbin/runuser -u "$worker_user" -- env -i \
     HOME="$worker_home" USER="$worker_user" LOGNAME="$worker_user" \
+    PLAYWRIGHT_BROWSERS_PATH="$worker_home/.cache/ms-playwright" \
     PATH="$prefix/bin:/usr/bin:/bin" LANG=C.UTF-8 CI=1 "$@"
 }
 as_worker test -w "$factory_root" || die "Worker cannot write the factory checkout."
@@ -110,7 +112,7 @@ as_worker test -w "$worker_home" || die "Worker cannot write its home."
 node_version=22.21.1
 node_sha=680d3f30b24a7ff24b98db5e96f294c0070f8f9078df658da1bce1b9c9873c88
 codex_version=0.159.2
-codex_sha=26586b0d246d41a799b0ef8ee1add370f0fb0721b3709340f28db612381616ea
+codex_sha=9e2d29a713b94478b240dec2f10e11324cd05fad76dc43e7c639bdf8a1337a6b
 gh_version=2.91.0
 gh_sha=304a0d2460f4a8847d2f192bad4e2a32cd9420d28716e7ae32198181b65b5f9c
 grep -Fq "FROM node:$node_version-bookworm-slim" "$factory_root/Dockerfile" ||
@@ -136,19 +138,22 @@ download() {
 }
 download "https://nodejs.org/dist/v$node_version/node-v$node_version-linux-x64.tar.xz" \
   "$tmp/node.tar.xz" "$node_sha"
-download "https://github.com/openai/codex/releases/download/rust-v$codex_version/codex-x86_64-unknown-linux-musl.tar.gz" \
+download "https://github.com/openai/codex/releases/download/rust-v$codex_version/codex-package-x86_64-unknown-linux-musl.tar.gz" \
   "$tmp/codex.tar.gz" "$codex_sha"
 download "https://github.com/cli/cli/releases/download/v$gh_version/gh_${gh_version}_linux_amd64.tar.gz" \
   "$tmp/gh.tar.gz" "$gh_sha"
 tar --no-same-owner --no-same-permissions -xf "$tmp/node.tar.xz" -C "$tmp"
-tar --no-same-owner --no-same-permissions -xzf "$tmp/codex.tar.gz" -C "$tmp"
+mkdir "$tmp/codex"
+tar --no-same-owner --no-same-permissions -xzf "$tmp/codex.tar.gz" -C "$tmp/codex"
 tar --no-same-owner --no-same-permissions -xzf "$tmp/gh.tar.gz" -C "$tmp"
 install -d -m 755 "$prefix" "$prefix/bin"
 cp -a "$tmp/node-v$node_version-linux-x64" "$prefix/"
 for tool in node npm npx corepack; do
   ln -sfn "$prefix/node-v$node_version-linux-x64/bin/$tool" "$prefix/bin/$tool"
 done
-install -m 755 "$tmp/codex-x86_64-unknown-linux-musl" "$prefix/bin/codex"
+cp -a "$tmp/codex/." "$prefix/"
+chmod 755 "$prefix/bin/codex" "$prefix/bin/codex-code-mode-host" \
+  "$prefix/codex-resources/bwrap" "$prefix/codex-path/rg"
 install -m 755 "$tmp/gh_${gh_version}_linux_amd64/bin/gh" "$prefix/bin/gh"
 export PATH="$prefix/bin:/usr/bin:/bin"
 node -e 'if (JSON.parse(require("fs").readFileSync(process.argv[1])).packageManager !== "pnpm@11.0.0") process.exit(1)' \
@@ -164,11 +169,29 @@ touch "$tmp/user.npmrc" "$tmp/global.npmrc"
 ln -sfn "$prefix/pnpm/node_modules/pnpm/bin/pnpm.mjs" "$prefix/bin/pnpm"
 as_worker mkdir -p -m 700 "$workspace_root"
 as_worker test -w "$workspace_root" || die "Worker cannot write workspace root."
+# Exercise the real shell sandbox without authentication or a model turn.
+# Executable presence alone does not prove the package can create its namespace.
+as_worker bash -c '
+  set -euo pipefail
+  probe=$(mktemp -d "$1/.codex-sandbox-XXXXXX")
+  trap '\''rm -rf -- "$probe"'\'' EXIT
+  mkdir -m 700 "$probe/home" "$probe/workspace"
+  printf "unchanged\n" > "$probe/outside"
+  export HOME="$probe/home" CODEX_HOME="$probe/home"
+  cd "$probe/workspace"
+  codex --config '\''sandbox_mode="workspace-write"'\'' sandbox -- /bin/sh -c '\''
+    set -eu
+    printf "sandbox-ready\n" > journal
+    if (printf "escaped\n" > "$1") 2>/dev/null; then exit 42; fi
+  '\'' sh "$probe/outside"
+  [[ "$(cat journal)" = sandbox-ready && "$(cat "$probe/outside")" = unchanged ]]
+' bash "$workspace_root"
 as_worker bash -c 'cd "$1" && pnpm install --frozen-lockfile --ignore-scripts && pnpm rebuild better-sqlite3 && node -e '\''require("better-sqlite3")(":memory:").close()'\''' \
   bash "$factory_root"
 as_worker bash -c 'cd "$1" && node --input-type=module' bash "$factory_root" <<'JS'
 import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 const require = createRequire(`${process.cwd()}/package.json`);
 // MCP and the E2E runner use different lockfile-pinned Playwright versions.
@@ -184,6 +207,7 @@ for (const owner of ["@playwright/mcp", "@playwright/test"]) {
     join(dirname(fromOwner.resolve("playwright/package.json")), "cli.js"), "install", "chromium",
   ], { stdio: "inherit" });
   if (install.status !== 0) throw new Error("Pinned Chromium installation failed");
+  const videoDirectory = await mkdtemp("/tmp/fa-browser-");
   let browser;
   try {
     browser = await playwright.chromium.launch({
@@ -191,26 +215,32 @@ for (const owner of ["@playwright/mcp", "@playwright/test"]) {
       headless: true,
       chromiumSandbox: true,
     });
-    const page = await browser.newPage();
+    const page = await browser.newPage({ recordVideo: { dir: videoDirectory } });
     await page.setContent("<title>Factory QA readiness</title>");
     if (await page.title() !== "Factory QA readiness") throw new Error("Browser page failed");
+    const videoPath = await page.video().path();
+    await page.close();
+    if ((await stat(videoPath)).size === 0) throw new Error("Browser video failed");
   } catch {
-    throw new Error("Sandboxed Chromium cannot run on this AL2023 host; preparation incomplete");
+    throw new Error("Sandboxed Chromium/video cannot run on this AL2023 host; preparation incomplete");
   } finally {
     await browser?.close();
+    await rm(videoDirectory, { recursive: true, force: true });
   }
 }
 JS
 browser_executable=$(as_worker bash -c 'cd "$1" && node -e '\''const r = require("node:module").createRequire(require.resolve("@playwright/mcp")); process.stdout.write(r("playwright").chromium.executablePath())'\''' \
   bash "$factory_root")
 # The pinned MCP merges --config, then environment, then explicit CLI options.
-# Structured QA forwards these four explicitly set variables to its MCP child.
+# Structured QA forwards these explicitly set variables to its MCP child.
+# Keep Chromium and FFmpeg lookup independent of private per-session HOME.
 # Once the job loads this file, these options retain its evidence configuration
 # without changing local QA. Preparation does not modify the Codex profile.
 {
   printf '%s\n' 'export PLAYWRIGHT_MCP_BROWSER=chromium' \
     'export PLAYWRIGHT_MCP_HEADLESS=true' 'export PLAYWRIGHT_MCP_SANDBOX=true'
   printf 'export PLAYWRIGHT_MCP_EXECUTABLE_PATH=%q\n' "$browser_executable"
+  printf 'export PLAYWRIGHT_BROWSERS_PATH=%q\n' "$worker_home/.cache/ms-playwright"
 } > "$tmp/qa-browser.env"
 install -m 644 "$tmp/qa-browser.env" "$prefix/qa-browser.env"
 as_worker codex --version

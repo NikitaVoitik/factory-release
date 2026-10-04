@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { qaWorkerEnvironment, QA_PROCESS_GROUP_LEADER_ENV } from "./local-qa-process-launcher.ts";
 import { softwareWorkerEnvironment } from "./local-software-process-launcher.ts";
-import { localAgentEnvironment } from "../worker/local-agent-command.ts";
+import { withLocalAgentEnvironment } from "../worker/local-agent-command.ts";
 
 describe("worker process environments", () => {
   it.each([
@@ -37,37 +37,41 @@ describe("worker process environments", () => {
 
   it.each(["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "NOTION_ACCESS_TOKEN", "FACTORY_NOTION_SECRET"])(
     "rejects explicitly allowlisting coordinator-only %s for a named agent",
-    (name) => {
-      expect(() =>
-        localAgentEnvironment(
+    async (name) => {
+      await expect(
+        withLocalAgentEnvironment(
           {
             HOME: "/operator",
             FACTORY_AGENT_ALLOW_ENV: name,
             [name]: "synthetic-coordinator-secret",
           },
           "/run",
+          async (environment) => environment,
         ),
-      ).toThrow(`Invalid FACTORY_AGENT_ALLOW_ENV entry: ${name}`);
+      ).rejects.toThrow(`Invalid FACTORY_AGENT_ALLOW_ENV entry: ${name}`);
     },
   );
 
-  it("preserves named-agent runtime settings and explicitly allowed product credentials", () => {
-    expect(
-      localAgentEnvironment(
-        {
-          HOME: "/operator",
-          PATH: "/bin",
-          FACTORY_AGENT_ALLOW_ENV: "PRODUCT_API_TOKEN",
-          PRODUCT_API_TOKEN: "synthetic-product-token",
-          SLACK_BOT_TOKEN: "synthetic-bot-token",
-          SLACK_APP_TOKEN: "synthetic-app-token",
-        },
-        "/run",
-      ),
-    ).toEqual({
+  it("preserves named-agent runtime settings and explicitly allowed product credentials", async () => {
+    const environment = await withLocalAgentEnvironment(
+      {
+        HOME: "/operator",
+        PATH: "/bin",
+        FACTORY_AGENT_ALLOW_ENV: "PRODUCT_API_TOKEN",
+        PRODUCT_API_TOKEN: "synthetic-product-token",
+        SLACK_BOT_TOKEN: "synthetic-bot-token",
+        SLACK_APP_TOKEN: "synthetic-app-token",
+      },
+      "/run",
+      async (childEnvironment) => childEnvironment,
+    );
+
+    const { TMPDIR, ...settings } = environment;
+
+    expect(TMPDIR).toMatch(/^\/tmp\/fa-/u);
+    expect(settings).toEqual({
       PATH: "/bin",
       HOME: "/run",
-      TMPDIR: "/run/tmp",
       CODEX_HOME: "/operator/.codex",
       PRODUCT_API_TOKEN: "synthetic-product-token",
     });

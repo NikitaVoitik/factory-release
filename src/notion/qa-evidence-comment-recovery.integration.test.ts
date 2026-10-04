@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "vitest";
@@ -12,6 +13,117 @@ const COMMENT_POST = v.object({
   parent: v.object({ page_id: v.string() }),
   rich_text: v.array(v.object({ text: v.object({ content: v.string() }) })),
 });
+
+test.each(["delivered", "ambiguous"] as const)(
+  "frozen legacy %s comments still corroborate original plaintext without reposting",
+  async (state) => {
+    const database = openFactoryDatabase(":memory:");
+    const store = new TaskStore(database);
+    let posts = 0;
+    let reads = 0;
+    let original = "";
+
+    const source = new NotionApiTaskSource("synthetic-token", async (_url, init) => {
+      if (init?.method === "POST") {
+        posts += 1;
+        throw new Error("Historical evidence must not be posted again");
+      }
+
+      reads += 1;
+
+      return Response.json({
+        results: [{ id: "historical-comment", rich_text: [{ plain_text: original }] }],
+        has_more: false,
+        next_cursor: null,
+      });
+    });
+
+    try {
+      const accepted = store.acceptNotionTrigger(
+        {
+          source: "notion",
+          sourceId: "legacy-page",
+          externalId: "ECM-18",
+          title: "Historical comment",
+          description: "Synthetic",
+          complexity: "S",
+          taskTypes: [],
+        },
+        "In QA",
+        "2026-10-01T10:00:00Z",
+      );
+
+      if (accepted.outcome !== "accepted") {
+        throw new Error("Expected accepted task");
+      }
+
+      const snapshot = store.reserveNextWorkOrder(
+        "legacy-attempt",
+        digestAttemptCredential("synthetic-worker"),
+      );
+
+      if (!snapshot) {
+        throw new Error("Expected QA work order");
+      }
+
+      const prefix = `qa/${snapshot.task.id}/${snapshot.attemptId}/${"a".repeat(64)}-11111111-1111-4111-8111-111111111111/`;
+      expect(
+        store.finishQaAttempt(snapshot.task.id, snapshot.attemptId, {
+          outcome: "blocked",
+          summary: "Synthetic",
+          blockingReason: "Synthetic",
+          repositories: [],
+          checks: [],
+          evidencePackage: {
+            status: "complete",
+            warnings: [],
+            manifestRef: {
+              bucket: "synthetic-evidence",
+              key: `${prefix}manifest.json`,
+              sha256: "a".repeat(64),
+              reportFile: "report.html",
+            },
+          },
+        }).accepted,
+      ).toBe(true);
+      const frozenUrl = `https://evidence.example/${prefix}report.md`;
+      store.ensureQaEvidenceComment(snapshot.task.id, snapshot.attemptId, "legacy-page", frozenUrl);
+      expect(store.claimQaEvidenceCommentPost(snapshot.attemptId)).not.toBeNull();
+
+      if (state === "delivered") {
+        store.markQaEvidenceCommentDelivered(snapshot.attemptId);
+      }
+
+      const marker = createHash("sha256")
+        .update(JSON.stringify([snapshot.task.id, snapshot.attemptId]))
+        .digest("hex");
+
+      original = `QA evidence (human-readable report)\n${frozenUrl}\nFactory task: ${snapshot.task.id}\nQA attempt: ${snapshot.attemptId}\n[factory-qa-evidence:${marker}]`;
+      const errors: Error[] = [];
+
+      const delivery = new NotionQaEvidenceDelivery(
+        store,
+        source,
+        { bucket: "synthetic-evidence", origin: "https://evidence.example" },
+        (error) => errors.push(error),
+      );
+
+      await delivery.sync();
+      await delivery.sync();
+      expect(posts).toBe(0);
+      expect(reads).toBe(state === "delivered" ? 0 : 1);
+      expect(errors).toEqual([]);
+      expect(store.getQaEvidenceComment(snapshot.task.id, snapshot.attemptId)).toMatchObject({
+        url: frozenUrl,
+      });
+      expect(
+        store.getQaEvidenceComment(snapshot.task.id, snapshot.attemptId)?.deliveredAt,
+      ).not.toBeNull();
+    } finally {
+      database.$client.close();
+    }
+  },
+);
 
 // Separate regression owner for transport liveness: the existing primary proof
 // covers lost-response corroboration, but cannot catch definitely rejected writes

@@ -1,0 +1,399 @@
+import { spawn } from "node:child_process";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { text } from "node:stream/consumers";
+import { pathToFileURL } from "node:url";
+import { expect, test } from "vitest";
+import * as v from "valibot";
+import { openFactoryDatabase } from "../persistence/database.ts";
+import { TaskStore } from "../persistence/task-store.ts";
+import { digestAttemptCredential } from "../attempt-credential.ts";
+import { WORKER_LAUNCH_REQUEST_SCHEMA } from "../dispatcher/local-software-process-launcher.ts";
+import { parseQaArtifactManifest } from "./qa-artifacts.ts";
+import { QA_SESSION_RESULT_SCHEMA, type QaSessionWork } from "./qa-session-work.ts";
+
+const CONVERSATION = "22222222-2222-4222-8222-222222222222";
+
+const THREAD = "11111111-1111-4111-8111-111111111111";
+
+const PRIVATE = "SYNTHETIC_PRIVATE_REGISTRY_TOKEN";
+
+type RegistryFixture =
+  | string
+  | Record<string, never>
+  | { name: string; enabled?: boolean; transport?: { url: string } }[];
+
+const INVOCATION_OUTPUT = v.object({
+  error: v.optional(v.string()),
+  result: v.optional(QA_SESSION_RESULT_SCHEMA),
+});
+
+const INVOCATION_TRACE = v.object({
+  args: v.array(v.string()),
+  home: v.string(),
+  privateHome: v.string(),
+  cwd: v.string(),
+});
+
+async function fixture(registry: RegistryFixture, failure = false) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "qa-session-startup-")));
+  const sourceHome = join(root, "installed-codex");
+  const bin = join(root, "bin");
+  await mkdir(sourceHome);
+  await mkdir(bin);
+  await writeFile(join(sourceHome, "config.toml"), JSON.stringify({ registry, failure }));
+  await writeFile(join(sourceHome, "auth.json"), JSON.stringify({ synthetic: true }));
+  const executable = join(bin, "codex");
+  await writeFile(
+    executable,
+    `#!${process.execPath}
+const fs = require("node:fs");
+const path = require("node:path");
+const cp = require("node:child_process");
+const args = process.argv.slice(2);
+const home = process.env.CODEX_HOME;
+const config = JSON.parse(fs.readFileSync(path.join(home, "config.toml"), "utf8"));
+const directory = path.dirname(path.dirname(home));
+fs.appendFileSync(path.join(directory, "trace.jsonl"), JSON.stringify({args, home, privateHome: process.env.HOME, cwd: process.cwd()}) + "\\n");
+if (args[0] === "mcp" && args[1] === "list" && args[2] === "--json") {
+  const child = cp.spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {stdio: "ignore"});
+  fs.writeFileSync(path.join(directory, "descendant.pid"), String(child.pid));
+  child.unref();
+  process.stderr.write("${PRIVATE}");
+  if (config.failure) process.exit(4);
+  process.stdout.write(typeof config.registry === "string" ? config.registry : JSON.stringify(config.registry));
+  process.exit(0);
+}
+if (args[0] !== "exec") process.exit(5);
+// Structured QA reaches the real CLI transport, then fails without a model turn.
+if (args.includes("mcp_servers.playwright.enabled=true")) process.exit(8);
+const names = config.registry.map(entry => entry.name);
+const disabled = args.filter(arg => /^mcp_servers\\..+\\.enabled=false$/.test(arg));
+if (disabled.length !== names.length || disabled.some(arg => !names.some(name => arg === "mcp_servers." + name + ".enabled=false"))) process.exit(6);
+if (fs.existsSync(path.join(home, "sessions"))) process.exit(7);
+const session = path.join(home, "sessions", "2026", "09", "27", "rollout-2026-09-27T12-00-00-${THREAD}.jsonl");
+fs.mkdirSync(path.dirname(session), {recursive: true});
+fs.writeFileSync(session, JSON.stringify({type: "session_meta", payload: {id: "${THREAD}"}}) + "\\n");
+fs.writeFileSync(args[args.indexOf("--output-last-message") + 1], "CONVERSATION_OK");
+process.stdin.resume();
+`,
+  );
+  await chmod(executable, 0o700);
+  // Prepare synthetic repository directories without contacting any remote.
+  await writeFile(
+    join(bin, "git"),
+    `#!${process.execPath}
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+if (args[0] === "clone") {
+  fs.mkdirSync(path.join(args[args.length - 1], ".git"), {recursive: true});
+} else if (args[2] === "config") {
+  process.stdout.write("https://github.com/example-org/" + path.basename(args[1]) + ".git\\n");
+} else if (!["reset", "clean", "fetch", "checkout"].includes(args[2])) {
+  process.exit(1);
+}
+`,
+  );
+  await chmod(join(bin, "git"), 0o700);
+  const objects = new Map<string, Buffer>();
+  const callbacks: unknown[] = [];
+
+  const server = createServer((request, response) => {
+    void (async () => {
+      if (request.url?.startsWith("/result/")) {
+        callbacks.push(JSON.parse(await text(request)));
+        response.writeHead(200).end();
+      } else if (request.method === "PUT") {
+        objects.set(request.url ?? "", Buffer.from(await text(request)));
+        response.writeHead(200, { etag: '"synthetic"' }).end();
+      } else {
+        response.writeHead(404).end();
+      }
+    })().catch(() => response.destroy());
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+
+  if (!address || !(address instanceof Object)) {
+    throw new Error("Expected local provider");
+  }
+
+  const endpoint = `http://127.0.0.1:${address.port}`;
+
+  const config = {
+    instructions: "Synthetic startup boundary only.",
+    workspace: "product-qa",
+    codex: {
+      executable,
+      model: null,
+      reasoningEffort: null,
+      mcps: { enabled: ["playwright", "agentmail"], disabled: [] },
+      plugins: { enabled: [], disabled: [] },
+    },
+    invocations: {
+      conversation: { input: "message", completion: "reply" },
+      "structured-qa": { input: "qa-task-snapshot", completion: "qa-evidence-report" },
+    },
+  };
+
+  const work: Extract<QaSessionWork, { kind: "conversation" }> = {
+    leaseId: "33333333-3333-4333-8333-333333333333",
+    conversationId: CONVERSATION,
+    configSnapshot: JSON.stringify(config),
+    threadId: null,
+    version: 0,
+    snapshot: null,
+    bucket: "synthetic-bucket",
+    region: "us-east-1",
+    kind: "conversation",
+    message: "Clarify scope only.",
+  };
+
+  const sessionDirectory = join(root, "runs", "qa-sessions", CONVERSATION);
+  const invocation = join(root, "invoke.mjs");
+  await writeFile(
+    invocation,
+    `import {text} from "node:stream/consumers";
+import {executeQaSessionWork} from ${JSON.stringify(pathToFileURL(join(process.cwd(), "src/worker/qa-session-executor.ts")).href)};
+try {
+  console.log(JSON.stringify({result: await executeQaSessionWork(JSON.parse(await text(process.stdin)))}));
+} catch (error) {
+  console.log(JSON.stringify({error: error.message}));
+  process.exitCode = 1;
+}`,
+  );
+
+  return {
+    root,
+    endpoint,
+    work,
+    objects,
+    callbacks,
+    sessionDirectory,
+    async run(payload: QaSessionWork = work, extra: NodeJS.ProcessEnv = {}) {
+      const child = spawn(process.execPath, [invocation], {
+        detached: true,
+        cwd: root,
+        env: {
+          PATH: `${bin}:${process.env.PATH}`,
+          HOME: root,
+          CODEX_HOME: sourceHome,
+          FACTORY_AGENT_RUN_ROOT: join(root, "runs"),
+          FACTORY_QA_PROCESS_GROUP_LEADER: "1",
+          FACTORY_QA_WORKSPACE_ROOT: join(root, "workspaces"),
+          FACTORY_QA_ARTIFACT_ROOT: join(root, "worker-artifacts"),
+          FACTORY_QA_EVIDENCE_MODE: "s3",
+          FACTORY_QA_STAGING_WEB_URL: endpoint,
+          FACTORY_QA_STAGING_API_URL: endpoint,
+          AWS_ACCESS_KEY_ID: "synthetic",
+          AWS_SECRET_ACCESS_KEY: "synthetic",
+          AWS_REGION: "us-east-1",
+          AWS_ENDPOINT_URL_S3: endpoint,
+          AWS_EC2_METADATA_DISABLED: "true",
+          ...extra,
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+
+      const completed = new Promise<number | null>((resolve, reject) => {
+        child.once("error", reject);
+        child.once("close", resolve);
+      });
+
+      const output = text(child.stdout);
+      const diagnostics = text(child.stderr);
+      child.stdin.end(JSON.stringify(payload));
+
+      return {
+        code: await completed,
+        output: v.parse(INVOCATION_OUTPUT, JSON.parse(await output)),
+        diagnostics: await diagnostics,
+      };
+    },
+    async trace() {
+      return (await readFile(join(sessionDirectory, "trace.jsonl"), "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => v.parse(INVOCATION_TRACE, JSON.parse(line)));
+    },
+    async cleanup() {
+      // Also clean up a descendant left by the pre-fix negative control.
+      try {
+        process.kill(
+          Number(await readFile(join(sessionDirectory, "descendant.pid"), "utf8")),
+          "SIGKILL",
+        );
+      } catch (error) {
+        if (!(
+          error instanceof Error &&
+          "code" in error &&
+          ["ENOENT", "ESRCH"].includes(String(error.code))
+        )) {
+          throw error;
+        }
+      }
+
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
+      await rm(root, { recursive: true, force: true });
+    },
+  };
+}
+
+test.each([
+  { registry: [] },
+  { registry: [{ name: "agentmail", enabled: true, transport: { url: PRIVATE } }] },
+  {
+    registry: [
+      { name: "custom_server-2", enabled: false },
+      { name: "another", enabled: true },
+    ],
+  },
+])("conversation disables only the actual loaded servers: %j", async ({ registry }) => {
+  const f = await fixture(registry);
+
+  try {
+    const completed = await f.run();
+    expect(completed).toMatchObject({ code: 0, output: { result: { reply: "CONVERSATION_OK" } } });
+    const trace = await f.trace();
+    expect(trace).toHaveLength(2);
+    expect(trace[0].args).toEqual(["mcp", "list", "--json"]);
+    expect(trace[1].args[0]).toBe("exec");
+    expect(trace[1].args).toContain("sandbox_workspace_write.network_access=false");
+    expect(trace[0].cwd).toBe(trace[1].cwd);
+    expect(trace[0].privateHome).toBe(trace[1].privateHome);
+    expect(trace[0].home).toBe(join(f.sessionDirectory, "home", ".codex"));
+    expect(f.objects.size).toBe(1);
+    const pid = Number(await readFile(join(f.sessionDirectory, "descendant.pid"), "utf8"));
+    expect(() => process.kill(pid, 0)).toThrow(/ESRCH/u);
+    expect(JSON.stringify(completed)).not.toContain(PRIVATE);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test.each([
+  { registry: PRIVATE, failure: false },
+  { registry: [{ name: `bad.${PRIVATE}` }], failure: false },
+  { registry: {}, failure: false },
+  { registry: [{ name: "agentmail" }], failure: true },
+])(
+  "registry read fails closed without a turn, rollout or private diagnostic: %j",
+  async ({ registry, failure }) => {
+    const f = await fixture(registry, failure);
+
+    try {
+      const completed = await f.run();
+      expect(completed.code).toBe(1);
+      expect(completed.output.error).toMatch(/registry|command read/iu);
+      expect(JSON.stringify(completed)).not.toContain(PRIVATE);
+      expect((await f.trace()).map((entry) => entry.args)).toEqual([["mcp", "list", "--json"]]);
+      expect(f.objects.size).toBe(0);
+      await expect(
+        readFile(join(f.sessionDirectory, "home", ".codex", "sessions")),
+      ).rejects.toMatchObject({ code: "ENOENT" });
+      const pid = Number(await readFile(join(f.sessionDirectory, "descendant.pid"), "utf8"));
+      expect(() => process.kill(pid, 0)).toThrow(/ESRCH/u);
+    } finally {
+      await f.cleanup();
+    }
+  },
+);
+
+test("structured QA delivers network capability with bounded writes and derives worker-owned artifacts", async () => {
+  const f = await fixture([]);
+  const database = openFactoryDatabase(":memory:");
+  const store = new TaskStore(database);
+
+  try {
+    const { task: admitted } = store.createTask("task/startup", {
+      source: "agent",
+      sourceId: "synthetic",
+      title: "Synthetic startup",
+      description: "No model or remote repository calls.",
+      complexity: "S",
+      taskTypes: [],
+    });
+
+    const request = store.reserveNextWorkOrder(
+      "attempt/startup",
+      digestAttemptCredential("synthetic"),
+    );
+
+    if (!request) {
+      throw new Error("Expected QA request");
+    }
+
+    const { message: _message, ...common } = f.work;
+
+    const completed = await f.run({
+      ...common,
+      kind: "structured-qa",
+      input: {
+        request: v.parse(WORKER_LAUNCH_REQUEST_SCHEMA, request),
+        authorization: { bearerToken: "synthetic" },
+        runtimeSelection: { client: "staging", backend: "staging" },
+        resultUrls: {
+          passed: `${f.endpoint}/result/passed`,
+          failed: `${f.endpoint}/result/failed`,
+          blocked: `${f.endpoint}/result/blocked`,
+        },
+      },
+    });
+
+    // The synthetic CLI refuses a model turn and no evidence bucket is configured:
+    // execution must finalize locally and deliver an unavailable-evidence block,
+    // not execute a model, contact GitHub, or pretend publication succeeded.
+    expect(completed.output.error).toBe("QA evidence upload could not be verified");
+    expect(f.callbacks).toHaveLength(1);
+    expect(f.callbacks[0]).toMatchObject({
+      outcome: "blocked",
+      evidencePackage: { status: "unavailable" },
+    });
+
+    const manifest = parseQaArtifactManifest(
+      await readFile(
+        join(
+          f.root,
+          "worker-artifacts",
+          `task-${encodeURIComponent(admitted.id)}`,
+          "attempt-attempt%2Fstartup",
+          "manifest.json",
+        ),
+        "utf8",
+      ),
+    );
+
+    expect(manifest).toMatchObject({ taskId: admitted.id, attemptId: "attempt/startup" });
+    expect(f.objects.size).toBe(0);
+    const trace = await f.trace();
+    expect(trace).toHaveLength(1);
+    const invocation = trace[0];
+    expect(invocation.args[0]).toBe("exec");
+    expect(invocation.args).toContain("sandbox_workspace_write.network_access=true");
+    expect(invocation.args).toContain('sandbox_mode="workspace-write"');
+    expect(invocation.args).toContain('approval_policy="never"');
+    const workspace = join(f.root, "workspaces", CONVERSATION);
+
+    const artifacts = join(
+      f.root,
+      "worker-artifacts",
+      `task-${encodeURIComponent(admitted.id)}`,
+      "attempt-attempt%2Fstartup",
+    );
+
+    expect(invocation.cwd).toBe(workspace);
+    expect(invocation.args).toContain(
+      `sandbox_workspace_write.writable_roots=${JSON.stringify([workspace, artifacts])}`,
+    );
+    expect(invocation.args).not.toContain("--dangerously-bypass-approvals-and-sandbox");
+  } finally {
+    database.$client.close();
+    await f.cleanup();
+  }
+});

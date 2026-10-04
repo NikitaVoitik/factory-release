@@ -28,6 +28,7 @@ afterEach(async () => {
 it.each([
   "success",
   "corrupt",
+  "corrupt-html",
   "lost-response",
   "callback-unavailable",
   "finalization-failure",
@@ -44,6 +45,7 @@ it.each([
 
   await writeFile(join(directory, "video", "browser.webm"), video);
   const objects = new Map<string, Buffer>();
+  const contentTypes = new Map<string, string | undefined>();
   const operations: string[] = [];
 
   const server = createServer((request, response) => {
@@ -72,8 +74,12 @@ it.each([
 
         objects.set(
           key,
-          scenario === "corrupt" && key.endsWith("/evidence.txt") ? Buffer.from("bad") : data,
+          (scenario === "corrupt" && key.endsWith("/evidence.txt")) ||
+            (scenario === "corrupt-html" && key.endsWith("/report.html"))
+            ? Buffer.from("bad")
+            : data,
         );
+        contentTypes.set(key, request.headers["content-type"]);
 
         if (scenario === "lost-response" && key.endsWith("/evidence.txt")) {
           request.socket.destroy();
@@ -196,7 +202,7 @@ it.each([
         .digest("hex"),
     ).toBe(createHash("sha256").update(video).digest("hex"));
 
-    for (const name of ["report.json", "report.md"] as const) {
+    for (const name of ["report.json", "report.md", "report.html"] as const) {
       const file = objects.get(`/private-evidence/${key.replace("manifest.json", name)}`);
 
       if (!file) {
@@ -208,6 +214,19 @@ it.each([
         sha256: createHash("sha256").update(file).digest("hex"),
       });
     }
+
+    expect(report.evidencePackage.manifestRef.reportFile).toBe("report.html");
+    expect(
+      contentTypes.get(`/private-evidence/${key.replace("manifest.json", "report.html")}`),
+    ).toBe("text/html; charset=utf-8");
+    expect(
+      contentTypes.get(
+        `/private-evidence/${key.replace("manifest.json", "screenshots/browser.png")}`,
+      ),
+    ).toBe("image/png");
+    expect(
+      contentTypes.get(`/private-evidence/${key.replace("manifest.json", "video/browser.webm")}`),
+    ).toBe("video/webm");
 
     expect(operations.at(-1)).toBe("callback");
     expect(operations.indexOf(`PUT /private-evidence/${key}`)).toBeGreaterThan(
@@ -256,7 +275,7 @@ it("retains local evidence delivery by default", async () => {
   expect(parseQaReport(JSON.stringify(callback)).evidencePackage).toMatchObject({ directory });
 });
 
-it("rejects foreign manifest references, duplicate paths and traversal before reading evidence", () => {
+it("validates manifest identities, unique canonical paths and legacy HTML compatibility", () => {
   const valid = {
     bucket: "private-evidence",
     key:
@@ -303,6 +322,28 @@ it("rejects foreign manifest references, duplicate paths and traversal before re
       JSON.stringify({ ...manifest, artifacts: [{ ...artifact, path: "../secret" }] }),
     ),
   ).toThrow("Artifact paths must be canonical");
+
+  // HTML was a legal ordinary artifact before the viewer existed. Adding the
+  // report format must not invalidate those immutable accepted manifests.
+  const legacyHtmlArtifact = {
+    ...manifest,
+    artifacts: [{ ...artifact, path: "report.html" }],
+  };
+
+  expect(parseQaArtifactManifest(JSON.stringify(legacyHtmlArtifact)).artifacts[0]?.path).toBe(
+    "report.html",
+  );
+  expect(() =>
+    parseQaArtifactManifest(
+      JSON.stringify({
+        ...legacyHtmlArtifact,
+        reportFiles: {
+          ...legacyHtmlArtifact.reportFiles,
+          "report.html": { bytes: 2, sha256: "a".repeat(64) },
+        },
+      }),
+    ),
+  ).toThrow("Manifest paths, IDs and total size");
 });
 
 function workerInput(artifactDirectory: string): QaWorkerProcessInput {

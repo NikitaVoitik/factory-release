@@ -138,6 +138,15 @@ export class S3QaEvidenceVerifier implements QaEvidenceVerifier {
       return false;
     }
 
+    const expectedHtml = manifest.reportFiles["report.html"];
+
+    if (
+      (ref.reportFile === "report.html" && !expectedHtml) ||
+      (expectedHtml && !(await this.matches(artifactPrefix + "report.html", expectedHtml)))
+    ) {
+      return false;
+    }
+
     try {
       const packaged = v.parse(PACKAGED_DECISION_SCHEMA, JSON.parse(reportBytes.toString("utf8")));
 

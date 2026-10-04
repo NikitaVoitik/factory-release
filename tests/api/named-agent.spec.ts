@@ -246,6 +246,110 @@ test("an unsupported invocation or failed Codex exit cannot return a successful 
   }
 });
 
+test("deep private runs get isolated socket-safe temporary directories cleaned after success and failure", async ({
+  request: _request,
+}, testInfo) => {
+  const root = await mkdtemp(join(tmpdir(), "product-agent-temporary-"));
+  const configs = join(root, "configs");
+  const runs = join(root, "deep-private-session-".repeat(6));
+  const executable = join(root, "codex");
+
+  try {
+    await mkdir(configs);
+    await writeFile(join(configs, "analyst.json"), conversationConfig(executable, "Be helpful."));
+    await writeFile(
+      executable,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const net = require("node:net");
+const path = require("node:path");
+const args = process.argv.slice(2);
+let prompt = "";
+process.stdin.on("data", chunk => { prompt += chunk; });
+process.stdin.on("end", () => {
+  const failedRun = prompt.includes("fail after socket");
+  const receiptPath = ${JSON.stringify(root)} + (failedRun ? "/failure.json" : "/success.json");
+  const directory = path.join(process.env.TMPDIR, "playwright_chromiumdev_profile-abcdef");
+  fs.mkdirSync(directory, { mode: 0o700 });
+  const receipt = {
+    temporaryDirectory: process.env.TMPDIR,
+    privateMode: fs.statSync(process.env.TMPDIR).mode & 0o777,
+    socketBound: false,
+  };
+  const server = net.createServer();
+  server.on("error", error => {
+    fs.writeFileSync(receiptPath, JSON.stringify({...receipt, socketError: error.code}));
+    process.exit(3);
+  });
+  server.listen(path.join(directory, "SingletonSocket"), () => {
+    // libuv can truncate an overlong address rather than reject listen().
+    // Require the endpoint at the requested path, as Chromium does.
+    try {
+      if (!fs.lstatSync(path.join(directory, "SingletonSocket")).isSocket()) throw new Error("Not a socket");
+    } catch (error) {
+      fs.writeFileSync(receiptPath, JSON.stringify({...receipt, socketError: error.code || "missing socket"}));
+      server.close(() => process.exit(3));
+      return;
+    }
+    receipt.socketBound = true;
+    fs.writeFileSync(receiptPath, JSON.stringify(receipt));
+    server.close(() => {
+      if (failedRun) process.exit(3);
+      fs.writeFileSync(args[args.indexOf("--output-last-message") + 1], "Socket ready");
+    });
+  });
+});
+`,
+      { mode: 0o700 },
+    );
+
+    const receipts = await Promise.all(
+      ["success", "failure"].map(async (scenario) => {
+        const message = join(root, `${scenario}.md`);
+        await writeFile(message, scenario === "failure" ? "fail after socket" : "complete");
+
+        const result = await runCli(["agent", "run", "analyst", "--message-file", message], {
+          ...process.env,
+          TMPDIR: runs,
+          FACTORY_AGENT_CONFIG_ROOT: configs,
+          FACTORY_AGENT_RUN_ROOT: runs,
+        });
+
+        const receipt = v.parse(
+          v.object({
+            temporaryDirectory: v.string(),
+            privateMode: v.number(),
+            socketBound: v.boolean(),
+            socketError: v.optional(v.string()),
+          }),
+          JSON.parse(await readFile(join(root, `${scenario}.json`), "utf8")),
+        );
+
+        expect(receipt.socketError, result.stderr).toBeUndefined();
+        expect(receipt.socketBound).toBe(true);
+        expect(receipt.privateMode).toBe(0o700);
+        expect(receipt.temporaryDirectory.startsWith(runs)).toBe(false);
+        expect(result.code).toBe(scenario === "success" ? 0 : 1);
+        await expect(stat(receipt.temporaryDirectory)).rejects.toThrow("ENOENT");
+
+        return receipt;
+      }),
+    );
+
+    expect(new Set(receipts.map((receipt) => receipt.temporaryDirectory)).size).toBe(2);
+    await testInfo.attach("agent-temporary-lifecycle-receipt", {
+      body: JSON.stringify({
+        socketBoundInBothRuns: true,
+        isolated: true,
+        cleanedInBothRuns: true,
+      }),
+      contentType: "application/json",
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("a completed run stops a descendant left behind by Codex", async ({
   request: _request,
 }, testInfo) => {

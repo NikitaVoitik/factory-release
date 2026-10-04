@@ -35,6 +35,9 @@ export const MIGRATIONS = [
   { version: 25, filename: "025_slack_threads.sql" },
   { version: 26, filename: "026_larger_conversation_snapshots.sql" },
   { version: 27, filename: "027_cloud_auth_actor.sql" },
+  { version: 28, filename: "028_cloud_conversations.sql" },
+  { version: 29, filename: "029_warm_qa_sessions.sql" },
+  { version: 30, filename: "030_qa_idle_stop.sql" },
 ] as const;
 
 export type FactoryDatabase = BetterSQLite3Database<typeof schema> & {

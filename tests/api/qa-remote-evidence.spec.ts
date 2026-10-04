@@ -333,10 +333,61 @@ test("worker HTTPS accepts remote QA only after independent evidence verificatio
     }
 
     objects.set(`/${bucket}/${keyPrefix}/report.json`, reportJson);
+
+    // A viewer capability is only accepted when its manifest-listed HTML is
+    // independently readable and intact. Legacy references above remain valid.
+    const htmlRef = {
+      bucket,
+      key: manifestKey,
+      sha256: manifestSha,
+      reportFile: "report.html" as const,
+    };
+
+    report.evidencePackage = { status: "complete", warnings: [], manifestRef: htmlRef };
+    const missingViewerStatus = await post();
+    expect(missingViewerStatus).not.toBe(200);
+    expect(store.getTask(taskId)?.state).toBe("in_qa");
+    const reportHtml = Buffer.from("<!doctype html><title>Synthetic report</title>");
+
+    const htmlManifest = Buffer.from(
+      JSON.stringify({
+        ...manifestData,
+        reportFiles: {
+          ...manifestData.reportFiles,
+          "report.html": { bytes: reportHtml.length, sha256: sha256(reportHtml) },
+        },
+      }),
+    );
+
+    const htmlSha = sha256(htmlManifest);
+    const htmlPrefix = `qa/${taskId}/${attemptId}/${htmlSha}-11111111-1111-4111-8111-111111111111`;
+    objects.set(`/${bucket}/${htmlPrefix}/manifest.json`, htmlManifest);
+    objects.set(`/${bucket}/${htmlPrefix}/report.json`, reportJson);
+    objects.set(`/${bucket}/${htmlPrefix}/report.md`, reportMarkdown);
+
+    for (const artifact of media) {
+      objects.set(`/${bucket}/${htmlPrefix}/${artifact.path}`, artifact.content);
+    }
+
+    report.evidencePackage = {
+      status: "complete",
+      warnings: [],
+      manifestRef: { ...htmlRef, key: `${htmlPrefix}/manifest.json`, sha256: htmlSha },
+    };
+    objects.set(`/${bucket}/${htmlPrefix}/report.html`, Buffer.from("corrupt viewer"));
+    const corruptViewerStatus = await post();
+    expect(corruptViewerStatus).not.toBe(200);
+    expect(store.getTask(taskId)?.state).toBe("in_qa");
+    objects.set(`/${bucket}/${htmlPrefix}/report.html`, reportHtml);
     receipt.statuses.push(await post());
     expect(receipt.statuses.at(-1)).toBe(200);
     expect(store.getLatestQaReport(taskId)?.report.evidencePackage).toMatchObject({
-      manifestRef: { bucket, key: manifestKey, sha256: manifestSha },
+      manifestRef: {
+        bucket,
+        key: `${htmlPrefix}/manifest.json`,
+        sha256: htmlSha,
+        reportFile: "report.html",
+      },
     });
     receipt.persisted = true;
 

@@ -649,6 +649,74 @@ function block(id: string, type: string, content: string, hasChildren = false) {
   };
 }
 
+// The provider may split rich text, but visible labels and their exact targets
+// jointly identify an attempt. Plaintext alone must never acknowledge a link.
+it.each(["read", "post"] as const)(
+  "QA comment %s corroborates labelled links, not just visible text",
+  async (operation) => {
+    const expected = [
+      { type: "text" as const, text: { content: "QA: Blocked\n" } },
+      {
+        type: "text" as const,
+        text: {
+          content: "View QA report",
+          link: { url: "https://evidence.example/a/report.html" },
+        },
+      },
+    ];
+
+    let target: string | null = "https://evidence.example/b/report.html";
+    const requests: Request[] = [];
+
+    const source = new NotionApiTaskSource("synthetic-token", async (_url, init) => {
+      if (init?.body) {
+        requests.push(new Request("https://api.notion.com/v1/comments", init));
+      }
+
+      const comment = {
+        id: "comment",
+        rich_text: [
+          { plain_text: "QA: Blocked\n" },
+          { plain_text: "View QA ", text: { link: target ? { url: target } : null } },
+          { plain_text: "report", text: { link: target ? { url: target } : null } },
+        ],
+      };
+
+      return Response.json(
+        operation === "read" ? { results: [comment], has_more: false, next_cursor: null } : comment,
+      );
+    });
+
+    for (const wrongTarget of ["https://evidence.example/b/report.html", null]) {
+      target = wrongTarget;
+
+      if (operation === "read") {
+        // eslint-disable-next-line no-await-in-loop, vitest/no-conditional-expect -- table selects GET's boolean contract versus POST's rejection contract
+        expect(await source.hasExactQaEvidenceComment("page", expected)).toBe(false);
+      } else {
+        // eslint-disable-next-line no-await-in-loop, vitest/no-conditional-expect -- table selects GET's boolean contract versus POST's rejection contract
+        await expect(source.postQaEvidenceComment("page", expected)).rejects.toThrow(
+          "Notion did not acknowledge the exact QA evidence comment",
+        );
+      }
+    }
+
+    target = "https://evidence.example/a/report.html";
+
+    if (operation === "read") {
+      // eslint-disable-next-line vitest/no-conditional-expect -- this table row exercises GET's acknowledgement contract
+      expect(await source.hasExactQaEvidenceComment("page", expected)).toBe(true);
+    } else {
+      await source.postQaEvidenceComment("page", expected);
+      // eslint-disable-next-line vitest/no-conditional-expect -- only POST has an outbound body to validate
+      expect(await requests.at(-1)?.json()).toEqual({
+        parent: { page_id: "page" },
+        rich_text: expected,
+      });
+    }
+  },
+);
+
 type JsonFixture =
   | null
   | boolean
