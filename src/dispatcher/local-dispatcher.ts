@@ -18,6 +18,7 @@ export interface LaunchRequest {
     readonly branch: string;
     readonly url: string;
     readonly headSha: string;
+    readonly closed?: boolean;
   }[];
   /** Legacy reserved repair snapshots are quarantined, never retargeted. */
   readonly qaRepairHeads?: LaunchRequest["softwareBranchHeads"];

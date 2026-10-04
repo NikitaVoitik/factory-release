@@ -8,9 +8,12 @@ import type { SoftwareAttemptResult } from "../persistence/workflow-store.ts";
 import { readCommand } from "./codex-cloud-cli.ts";
 import type { LaunchRequest } from "./local-dispatcher.ts";
 
+import { softwareRepositoryTarget, type SoftwareTarget } from "../worker/software-target.ts";
+
 const PR = v.object({
   html_url: v.string(),
   state: v.string(),
+  body: v.optional(v.nullable(v.string())),
   head: v.object({
     ref: v.string(),
     sha: v.optional(v.pipe(v.string(), v.regex(/^[0-9a-f]{40}$/u))),
@@ -25,7 +28,7 @@ export async function verifiedCloudPublications(
   ghExecutable: string,
   branch: string,
 ): Promise<Extract<SoftwareAttemptResult, { outcome: "prepped" }>["publications"]> {
-  const current = await readCloudBranchPublications(ghExecutable, branch);
+  const current = await readCloudBranchPublications(ghExecutable, { branch, repositories: [] });
 
   return current.map(({ repository, branch: headBranch, url }) => ({
     repository,
@@ -34,15 +37,18 @@ export async function verifiedCloudPublications(
   }));
 }
 
-async function readCloudBranchPublications(ghExecutable: string, branch: string) {
+async function readCloudBranchPublications(ghExecutable: string, target: SoftwareTarget) {
   const publications: {
     repository: (typeof SOFTWARE_REPOSITORIES)[number];
     branch: string;
     url: string;
     headSha?: string;
+    ownerTaskId?: string;
   }[] = [];
 
   for (const repository of SOFTWARE_REPOSITORIES) {
+    const branch = softwareRepositoryTarget(target, repository).branch;
+
     const endpoint = `repos/example-org/${repository}/pulls?state=open&head=${encodeURIComponent(`example-org:${branch}`)}&per_page=100`;
     // eslint-disable-next-line no-await-in-loop -- validate one repository before polling the next
     const output = await readCommand(ghExecutable, ["api", "--paginate", "--slurp", endpoint]);
@@ -65,6 +71,7 @@ async function readCloudBranchPublications(ghExecutable: string, branch: string)
         branch,
         url: normalizePullRequestUrl(repository, pr.html_url),
         headSha: pr.head.sha,
+        ownerTaskId: pr.body?.match(/^Factory task: ([^\s]+)$/mu)?.[1],
       });
     }
   }
@@ -74,22 +81,94 @@ async function readCloudBranchPublications(ghExecutable: string, branch: string)
 
 export async function verifiedCloudBranchHeads(
   ghExecutable: string,
-  branch: string,
+  branch: SoftwareTarget,
 ): Promise<NonNullable<LaunchRequest["softwareBranchHeads"]>> {
   const current = await readCloudBranchPublications(ghExecutable, branch);
 
-  return current.map((publication) => {
-    if (!publication.headSha) {
-      throw new Error("Cloud stable branch PR has no independently observed head");
+  const heads: NonNullable<LaunchRequest["softwareBranchHeads"]>[number][] = current.map(
+    (publication) => {
+      if (!publication.headSha) {
+        throw new Error("Cloud PR has no independently observed head");
+      }
+
+      return {
+        repository: publication.repository,
+        branch: publication.branch,
+        url: publication.url,
+        headSha: publication.headSha,
+      };
+    },
+  );
+
+  for (const source of branch.repositories) {
+    const number = source.pullRequestUrl?.match(/\/pull\/([1-9]\d*)$/u)?.[1];
+
+    if (!number) {
+      throw new Error("Linked source PR URL is invalid");
     }
 
-    return { ...publication, headSha: publication.headSha };
-  });
+    // Pin and validate each linked source.
+    const pr = v.parse(
+      PR,
+      JSON.parse(
+        // eslint-disable-next-line no-await-in-loop -- validate each source before admitting work
+        await readCommand(ghExecutable, [
+          "api",
+          `repos/example-org/${source.repository}/pulls/${number}`,
+        ]),
+      ),
+    );
+
+    if (
+      pr.head.ref !== source.branch ||
+      pr.head.repo?.full_name !== `example-org/${source.repository}` ||
+      pr.base.repo.full_name !== `example-org/${source.repository}` ||
+      pr.html_url !== source.pullRequestUrl ||
+      !pr.head.sha ||
+      !["open", "closed"].includes(pr.state)
+    ) {
+      throw new Error("Linked source PR identity is unverifiable");
+    }
+
+    const observed = heads.find((head) => head.repository === source.repository);
+
+    if (!observed) {
+      if (pr.state === "open") {
+        throw new Error("Cloud original publication identity disappeared or changed");
+      }
+
+      heads.push({
+        repository: source.repository,
+        branch: source.branch,
+        url: pr.html_url,
+        headSha: pr.head.sha,
+        closed: true,
+      });
+    } else if (observed.url !== pr.html_url && pr.state === "open") {
+      throw new Error("Cloud original publication identity disappeared or changed");
+    }
+  }
+
+  if (branch.taskId) {
+    for (const publication of current) {
+      if (branch.repositories.some((source) => source.repository === publication.repository)) {
+        continue;
+      }
+
+      if (publication.ownerTaskId !== branch.taskId) {
+        throw new Error(
+          "Short branch already has an unrelated PR; choose a distinct task title before dispatch",
+        );
+      }
+    }
+  }
+
+  return heads;
 }
 
 export async function verifiedCloudBranchPublications(
   ghExecutable: string,
-  branch: string,
+  branch: SoftwareTarget,
   previous: NonNullable<LaunchRequest["softwareBranchHeads"]>,
 ): Promise<Extract<SoftwareAttemptResult, { outcome: "prepped" }>["publications"]> {
   return verifiedCloudProgress(
@@ -108,6 +187,7 @@ async function verifiedCloudProgress(
   if (
     previous.some(
       (head) =>
+        !head.closed &&
         !current.some(
           (observed) =>
             head.repository === observed.repository &&
@@ -122,6 +202,10 @@ async function verifiedCloudProgress(
   let progressed = false;
 
   for (const head of current) {
+    if (head.closed) {
+      continue;
+    }
+
     const original = previous.find((pr) => pr.repository === head.repository);
 
     if (!original) {
@@ -149,6 +233,8 @@ async function verifiedCloudProgress(
   }
 
   return progressed
-    ? current.map(({ repository, branch, url }) => ({ repository, branch, url }))
+    ? current
+        .filter((head) => !head.closed)
+        .map(({ repository, branch, url }) => ({ repository, branch, url }))
     : [];
 }

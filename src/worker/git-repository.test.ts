@@ -156,6 +156,44 @@ describe("DedicatedGitRepository", () => {
     }
   });
 
+  it("creates a short new-work branch from main when no remote branch exists", async () => {
+    const directory = factoryRepository();
+    const runner = new RecordingCommandRunner([5]);
+
+    try {
+      await expect(
+        new DedicatedGitRepository(directory, "origin/main", runner).prepare(
+          "task",
+          "feat/pro-ai",
+          undefined,
+          true,
+        ),
+      ).resolves.toEqual({ branch: "feat/pro-ai", path: directory });
+      expect(runner.calls).toContainEqual([
+        "git",
+        ["-C", directory, "checkout", "-B", "feat/pro-ai", "origin/main"],
+        "",
+      ]);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+  it("blocks a new task from adopting an existing short branch", async () => {
+    const directory = factoryRepository();
+
+    try {
+      await expect(
+        new DedicatedGitRepository(
+          directory,
+          "origin/main",
+          new RecordingCommandRunner([]),
+        ).prepare("task", "feat/pro-ai", undefined, true),
+      ).rejects.toThrow("Short branch already exists");
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("fetches the pull request head when its remote branch was deleted", async () => {
     const directory = factoryRepository();
     const commandRunner = new RecordingCommandRunner([5]);

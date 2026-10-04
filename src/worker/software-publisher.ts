@@ -5,7 +5,11 @@ import type { PreparedRepository } from "./git-repository.ts";
 import { normalizePullRequestUrl, type SoftwareRepositoryName } from "../tasks/repositories.ts";
 import type { SoftwareRepositoryBaseline } from "./product-software-workspace.ts";
 import type { LaunchRequest } from "../dispatcher/local-dispatcher.ts";
-import { softwareTarget, type SoftwareTarget } from "./software-target.ts";
+import {
+  softwareTarget,
+  softwareRepositoryTarget,
+  type SoftwareTarget,
+} from "./software-target.ts";
 import { verifySoftwarePullRequest } from "./software-pull-request.ts";
 
 export interface SoftwarePublication {
@@ -76,7 +80,7 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
     target: SoftwareTarget,
   ): Promise<SoftwarePublication> {
     const repository: PreparedRepository = changed.repository;
-    const branch = target.branch;
+    const branch = softwareRepositoryTarget(target, changed.name).branch;
 
     if (repository.branch !== branch) {
       throw new Error(`Software prepared branch does not match task target: ${branch}`);

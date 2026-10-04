@@ -8,7 +8,7 @@ import {
   type PreparedRepository,
   type SourceRepository,
 } from "./git-repository.ts";
-import { softwareTarget } from "./software-target.ts";
+import { softwareTarget, softwareRepositoryTarget } from "./software-target.ts";
 
 export interface SoftwareRepositoryBaseline {
   readonly head: string;
@@ -49,9 +49,13 @@ export class ProductSoftwareWorkspace implements SoftwareWorkspace {
 
     const entries = await Promise.all(
       SOFTWARE_REPOSITORIES.map(async (name) => {
+        const selected = softwareRepositoryTarget(target, name);
+
         const repository = await this.repositories[name].prepare(
-          target.branch.slice("factory/".length),
-          null,
+          target.branch.slice("feat/".length),
+          selected.branch,
+          selected.pullRequestUrl,
+          !selected.pullRequestUrl && !input.request.softwareBranch?.startsWith("factory/"),
         );
 
         const head = await this.readGit(repository.path, ["rev-parse", "HEAD"]);

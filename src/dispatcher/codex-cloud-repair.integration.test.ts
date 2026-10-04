@@ -91,10 +91,11 @@ const endpoint = process.argv.at(-1);
 if (endpoint.includes("/compare/")) { process.stdout.write(fs.readFileSync(${JSON.stringify(comparisonPath)})); process.exit(0); }
 const prs = JSON.parse(fs.readFileSync(${JSON.stringify(githubPath)}));
 const repo = endpoint.split("/")[2];
-const pr = prs.find(pr => pr.base.repo.full_name === "example-org/" + repo);
+const original = ${JSON.stringify(prs)};
+const pr = endpoint.includes("?") ? prs.find(pr => pr.base.repo.full_name === "example-org/" + repo) : [...prs, ...original].find(pr => pr.html_url.endsWith("/" + endpoint.split("/").at(-1)) && pr.base.repo.full_name === "example-org/" + repo);
 const branch = endpoint.includes("?") ? new URLSearchParams(endpoint.split("?")[1]).get("head").split(":")[1] : null;
-if (!endpoint.includes("?") && !endpoint.endsWith("/pulls/" + (repo === "client" ? "51" : "52"))) process.exit(2);
-process.stdout.write(JSON.stringify(endpoint.includes("?") ? [pr && pr.head.ref === branch ? [pr] : []] : pr));
+if (!endpoint.includes("?") && !pr) process.exit(2);
+process.stdout.write(JSON.stringify(endpoint.includes("?") ? [pr && pr.state === "open" && pr.head.ref === branch ? [pr] : []] : pr));
 `,
   );
   await chmod(cli, 0o700);
@@ -206,16 +207,26 @@ process.stdout.write(JSON.stringify(endpoint.includes("?") ? [pr && pr.head.ref 
     reconcile: () => new CodexCloudDispatcher(store, options).reconcile(),
     prompts: async () => v.parse(v.array(v.string()), JSON.parse(await readFile(log, "utf8"))),
     diverged: () => writeFile(comparisonPath, JSON.stringify({ status: "diverged" })),
-    stablePublication(headSha: string, url = "https://github.com/example-org/client/pull/99") {
+    stablePublication(headSha: string, url?: string, owner = "repair-task") {
       return writeFile(
         githubPath,
         JSON.stringify([
           {
             ...prs[0],
-            html_url: url,
+            html_url:
+              url ??
+              (repair && failure !== "closed"
+                ? refs[0].url
+                : "https://github.com/example-org/client/pull/99"),
+            body: "Factory task: " + owner,
             state: "open",
-            head: { ...prs[0].head, ref: "factory/readable-repair-task-repair-task", sha: headSha },
+            head: {
+              ...prs[0].head,
+              ref: repair ? refs[0].branch : "feat/readable-repair-task",
+              sha: headSha,
+            },
           },
+          ...(repair ? [prs[1]] : []),
         ]),
       );
     },
@@ -340,7 +351,7 @@ process.stdout.write(JSON.stringify(endpoint.includes("?") ? [pr && pr.head.ref 
   };
 }
 
-test("merged QA source reaches Cloud submission and a new task-correlated fix PR completes after restart", async () => {
+test("merged QA source keeps its original branch and a descendant follow-up PR completes after restart", async () => {
   const f = await fixture(true, "closed", true);
 
   try {
@@ -356,7 +367,7 @@ test("merged QA source reaches Cloud submission and a new task-correlated fix PR
     expect(f.store.getTask("repair-task")?.state).toBe("prepped");
     expect(f.store.getTask("repair-task")?.pullRequests).toContainEqual({
       repository: "client",
-      branch: "factory/readable-repair-task-repair-task",
+      branch: "feature/original-client",
       url: "https://github.com/example-org/client/pull/99",
       published: true,
     });
@@ -392,9 +403,9 @@ test("Cloud new tasks use a readable stable branch rather than an attempt UUID",
     }
 
     expect(f.store.getCloudSnapshot(result.attemptId)?.softwareBranch).toBe(
-      "factory/readable-repair-task-repair-task",
+      "feat/readable-repair-task",
     );
-    expect((await f.prompts())[0]).toContain("factory/readable-repair-task-repair-task");
+    expect((await f.prompts())[0]).toContain("feat/readable-repair-task");
   } finally {
     await f.cleanup();
   }
@@ -496,7 +507,7 @@ test("a same-task software retry keeps its readable branch without colliding wit
     }
 
     expect(f.store.getCloudSnapshot(second.attemptId)?.softwareBranch).toBe(
-      "factory/readable-repair-task-repair-task",
+      "feat/readable-repair-task",
     );
     expect(await f.prompts()).toHaveLength(2);
   } finally {
@@ -551,20 +562,41 @@ test("imported QA failure without historical PRs still reaches submission", asyn
   }
 }, 30_000);
 
-test("multiple historical references do not impose a mandatory original target", async () => {
+test("short branch collisions cannot adopt another task's PR", async () => {
+  const f = await fixture(false);
+
+  try {
+    await f.stablePublication("b".repeat(40), undefined, "another-task");
+    await expect(f.dispatch()).rejects.toThrow("Short branch already has an unrelated PR");
+    expect(await f.prompts()).toEqual([]);
+  } finally {
+    await f.cleanup();
+  }
+}, 30_000);
+
+test("conflicting linked branches block admission before any Cloud submission", async () => {
   const f = await fixture(true, undefined, true, true);
 
   try {
-    const result = await f.dispatch();
+    await expect(f.dispatch()).rejects.toThrow("Ambiguous linked PR branches for client");
+    expect(await f.prompts()).toEqual([]);
+    expect(f.store.getPendingCloudAttempts()).toEqual([]);
+  } finally {
+    await f.cleanup();
+  }
+}, 30_000);
 
-    if (result.type !== "started") {
-      throw new Error("Missing slash-alias repair");
-    }
+test("a follow-up from a merged PR must preserve the original head", async () => {
+  const f = await fixture(true, "closed", true);
 
-    expect(f.store.getCloudSnapshot(result.attemptId)?.softwareBranchHeads).toEqual([]);
+  try {
+    await f.dispatch();
     await f.stablePublication("b".repeat(40));
+    await f.diverged();
     await f.reconcile();
-    expect(f.store.getTask("repair-task")?.state).toBe("prepped");
+    expect(f.store.getTask("repair-task")?.state).toBe("implementing");
+    expect(f.store.getPendingCloudAttempts()).toEqual([]);
+    expect(await f.prompts()).toHaveLength(1);
   } finally {
     await f.cleanup();
   }

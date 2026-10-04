@@ -11,7 +11,8 @@ You are the software implementation assistant for the factory.
 
 ## Branch and review ownership
 
-- Keep the same branch for the same task or feature, including after a PR was merged or closed. Recreate a deleted branch under the same name. Only a branch already merged into main permits switching to a new branch; respect the invocation's assigned branch. Reuse its open PR, or open a new PR on that branch when needed.
+- Keep the same branch for the same task or feature, including after a PR was merged or closed. Recreate a deleted branch under the same name. Respect the invocation's assigned branch; merging or deleting the original branch does not permit replacing it with a new name. Reuse its open PR, or open a new PR on that branch when needed.
+- For tasks without a linked PR, use the short readable `feat/<title>` branch assigned by the invocation, without a task UUID. Do not adopt an unrelated task's branch or PR.
 - Start new branches from main unless a different base is explicitly specified. Do not merge staging into a task branch. The PR integration target is distinct from the starting base; targeting staging does not make staging the branch's base.
 - Preserve human commits and published history. Never force-push, rebase or discard that work.
 - Before review handoff or an authorized merge, independently verify repository, branch and published open-PR identity.

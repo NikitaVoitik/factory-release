@@ -2,7 +2,11 @@ import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { createHash, randomUUID } from "node:crypto";
 import { verifyAttemptCredential } from "../attempt-credential.ts";
 import type { LaunchRequest } from "../dispatcher/local-dispatcher.ts";
-import { softwareTarget, type SoftwareTarget } from "../worker/software-target.ts";
+import {
+  softwareTarget,
+  softwareRepositoryTarget,
+  type SoftwareTarget,
+} from "../worker/software-target.ts";
 import { pullRequestUrlMatchesRepository } from "../tasks/repositories.ts";
 import { WORKER_LAUNCH_REQUEST_SCHEMA } from "../dispatcher/local-software-process-launcher.ts";
 import * as v from "valibot";
@@ -1190,7 +1194,7 @@ export class TaskStore {
           !heads ||
           heads.some(
             (head, index) =>
-              head.branch !== target.branch ||
+              head.branch !== softwareRepositoryTarget(target, head.repository).branch ||
               !pullRequestUrlMatchesRepository(head.repository, head.url) ||
               !/^[0-9a-f]{40}$/u.test(head.headSha) ||
               heads.findIndex((other) => other.repository === head.repository) !== index,
@@ -1468,7 +1472,11 @@ export class TaskStore {
           this.expireCloudPublicationObservation(cloud, Date.parse(this.readClock())) ||
           publications.length === 0 ||
           publications.some(
-            (publication) => publication.branch !== (snapshot.softwareBranch ?? cloud.branch),
+            (publication) =>
+              publication.branch !==
+              (snapshot.softwareBranch
+                ? softwareRepositoryTarget(softwareTarget(snapshot), publication.repository).branch
+                : cloud.branch),
           )
         ) {
           return { accepted: false, reason: "attempt_quarantined" };
@@ -1846,6 +1854,18 @@ export class TaskStore {
     }
 
     return updated.changes === 1;
+  }
+
+  getSoftwarePublicationTarget(attemptId: string): SoftwareTarget | null {
+    const row = this.database
+      .select({ snapshotJson: workOrders.snapshotJson })
+      .from(workOrders)
+      .where(eq(workOrders.attemptId, attemptId))
+      .get();
+
+    return row
+      ? softwareTarget(v.parse(WORKER_LAUNCH_REQUEST_SCHEMA, JSON.parse(row.snapshotJson)))
+      : null;
   }
 
   getWorkOrder(attemptId: string, bearerToken: string): LaunchRequest | null {

@@ -71,7 +71,7 @@ process.stdin.on("end", () => {
 const fs = require("node:fs");
 const s = JSON.parse(fs.readFileSync(${JSON.stringify(statePath)}, "utf8"));
 const repo = process.argv.at(-1).split("/")[2];
-console.log(JSON.stringify([s.pr && repo === "client" ? [{html_url:"https://github.com/example-org/client/pull/51",state:"open",head:{ref:"factory/synthetic-native-task-native",sha:"${"a".repeat(40)}",repo:{full_name:"example-org/client"}},base:{repo:{full_name:"example-org/client"}}}] : []]));
+console.log(JSON.stringify([s.pr && repo === "client" ? [{html_url:"https://github.com/example-org/client/pull/51",state:"open",body:"Factory task: native",head:{ref:"feat/synthetic-native-task",sha:"${"a".repeat(40)}",repo:{full_name:"example-org/client"}},base:{repo:{full_name:"example-org/client"}}}] : []]));
 `,
   );
   await chmod(cli, 0o700);
@@ -167,7 +167,7 @@ test("native receipt survives restart and bounded list disappearance; PR remains
     ]);
     expect(input.prompt).toContain("You are the software implementation assistant");
     expect(input.prompt).toContain("main");
-    expect(input.prompt).toContain("factory/synthetic-native-task-native");
+    expect(input.prompt).toContain("feat/synthetic-native-task");
     expect(input.prompt).toContain(f.attemptId);
     expect(input.prompt).toContain("11111111-2222-3333-4444-555555555555");
     expect(input.prompt).not.toContain("websiteParser");

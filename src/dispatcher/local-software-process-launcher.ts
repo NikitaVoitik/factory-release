@@ -104,6 +104,7 @@ export const WORKER_LAUNCH_REQUEST_SCHEMA = v.object({
         branch: v.string(),
         url: v.string(),
         headSha: v.pipe(v.string(), v.regex(/^[0-9a-f]{40}$/u)),
+        closed: v.optional(v.boolean()),
       }),
     ),
   ),
