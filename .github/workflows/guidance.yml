@@ -1,0 +1,79 @@
+name: Agent guidance
+
+on:
+  pull_request:
+    paths:
+      - "guidance/**"
+      - "src/worker/agent-guidance.ts"
+      - "tools/publish-guidance.ts"
+      - ".github/workflows/guidance.yml"
+      - "package.json"
+      - "pnpm-lock.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "guidance/**"
+      - "src/worker/agent-guidance.ts"
+      - "tools/publish-guidance.ts"
+      - ".github/workflows/guidance.yml"
+      - "package.json"
+      - "pnpm-lock.yaml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Finish each single-object upload; do not cancel an uncertain write mid-flight.
+concurrency:
+  group: agent-guidance-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  guidance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.21.1
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Validate editable guidance
+        run: |
+          pnpm exec prettier --check guidance
+          node --input-type=module -e '
+            import {prepareAgentGuidance} from "./src/worker/agent-guidance.ts";
+            await prepareAgentGuidance("qa", "", {FACTORY_GUIDANCE_ROOT:"guidance"});
+            console.log("Shared guidance, role playbooks and Markdown skills validated.");
+          '
+      - name: Require publisher configuration
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'example-org/factory'
+        env:
+          ROLE: ${{ vars.AWS_FACTORY_GUIDANCE_PUBLISH_ROLE_ARN }}
+          BUCKET: ${{ vars.FACTORY_GUIDANCE_S3_BUCKET }}
+          REGION: ${{ vars.FACTORY_GUIDANCE_S3_REGION }}
+        run: |
+          : "${ROLE:?Set AWS_FACTORY_GUIDANCE_PUBLISH_ROLE_ARN}"
+          : "${BUCKET:?Set FACTORY_GUIDANCE_S3_BUCKET}"
+          : "${REGION:?Set FACTORY_GUIDANCE_S3_REGION}"
+      - name: Assume guidance publisher role
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'example-org/factory'
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ vars.AWS_FACTORY_GUIDANCE_PUBLISH_ROLE_ARN }}
+          role-session-name: factory-guidance-${{ github.run_id }}
+          aws-region: ${{ vars.FACTORY_GUIDANCE_S3_REGION }}
+      - name: Publish current guidance
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'example-org/factory'
+        env:
+          BUCKET: ${{ vars.FACTORY_GUIDANCE_S3_BUCKET }}
+          REGION: ${{ vars.FACTORY_GUIDANCE_S3_REGION }}
+        run: |
+          node tools/publish-guidance.ts guidance "$BUCKET" "$REGION"
+          printf 'Published current agent guidance from Git commit `%s`; no app deployment.\n' \
+            "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"

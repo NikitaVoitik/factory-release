@@ -2,8 +2,12 @@ name: Coordinator image
 
 on:
   pull_request:
+    paths-ignore:
+      - "guidance/**"
   push:
     branches: [main]
+    paths-ignore:
+      - "guidance/**"
   workflow_dispatch:
 
 permissions:

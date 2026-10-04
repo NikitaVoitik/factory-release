@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CONVERSATION_TEXT_BYTES } from "../payload-limits.ts";
 import { loadAgentConfig, requireAgentInvocation } from "./agent-config.ts";
+import { prepareAgentGuidance } from "./agent-guidance.ts";
 import { createProductWorkspaceResolver } from "./product-workspace-resolver.ts";
 import { codexPluginOverrides } from "./codex-plugin.ts";
 import { CodexRuntime } from "./codex-runtime.ts";
@@ -54,6 +55,13 @@ export async function runNamedAgent(
     // only the structured QA worker uses the real deployment checkout.
     const artifactPath = join(runDirectory, "reply.txt");
 
+    const instructions = await prepareAgentGuidance(
+      name,
+      config.instructions,
+      environment,
+      runDirectory,
+    );
+
     const completed = await withLocalAgentEnvironment(
       environment,
       runDirectory,
@@ -61,7 +69,7 @@ export async function runNamedAgent(
         new CodexRuntime(config.codex, new LocalAgentCommand(agentEnvironment)).run({
           workspace,
           prompt: [
-            config.instructions,
+            instructions,
             "",
             "Respond to this local message using the prepared workspace:",
             "<message>",

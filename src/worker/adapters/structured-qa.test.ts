@@ -1,6 +1,5 @@
 import { access, readFile } from "node:fs/promises";
 import { isAbsolute } from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as v from "valibot";
 import type { QaWorkerProcessInput } from "../../dispatcher/local-qa-process-launcher.ts";
@@ -72,24 +71,17 @@ describe("CodexStructuredQaAdapter", () => {
       }),
     ]);
     const prompt = commandRunner.calls.find((call) => call.executable !== "git")?.input;
-    const skillPath = prompt?.match(/^QA test-design skill: (.+)$/mu)?.[1] ?? "";
+    const skillPath = prompt?.match(/^Skill qa-test-design: (.+)$/mu)?.[1] ?? "";
     expect(isAbsolute(skillPath)).toBe(true);
-    expect(skillPath).toBe(
-      fileURLToPath(new URL("../../../.agents/skills/qa-test-design/SKILL.md", import.meta.url)),
-    );
     await expect(readFile(skillPath, "utf8")).resolves.toMatch(/^# QA test design/mu);
-    expect(prompt).toContain("Read and use this skill before selecting or executing checks");
-    expect(prompt).toContain("Resolve its conditional references relative to the skill directory");
     expect(prompt).toContain(
       "QA coverage plan: /artifacts/task-task-1/attempt-qa-attempt-1/diagnostics/qa-plan.md",
     );
-    expect(prompt).toContain("Save a concise coverage plan there before executing checks");
-    expect(prompt).toContain("reconcile outcomes and gaps with that plan before the final verdict");
     expect(prompt).toContain(
       "The plan is a review artifact, not a new verdict gate or report schema",
     );
     expect(prompt).toContain(
-      "This invocation still owns role, permissions, tools, and report/evidence protocol",
+      "The invocation's permissions, tools and completion contracts remain authoritative",
     );
     expect(runtimePolicy.selections).toEqual([{ client: "local", backend: "staging" }]);
     expect((await agent.run(qaInput())).repositories).toHaveLength(9);
@@ -241,33 +233,12 @@ describe("CodexStructuredQaAdapter", () => {
     expect(prompt).toContain("NEXT_PUBLIC_BACKEND_URL=http://api.test");
     expect(prompt).toContain("QA mode: full");
     expect(prompt).toContain("both browser and HTTP capabilities are available");
-    expect(prompt).toContain("An unused method is not missing evidence");
-    expect(prompt).toContain("Understand the intended behavior");
-    expect(prompt).toContain("inspect relevant PR changes, callers, and guards");
-    expect(prompt).toContain("select affected contracts and supported verification methods");
     expect(prompt).toContain("Required verification that is unavailable blocks the verdict");
     expect(prompt).toContain("Use Playwright to exercise the web application");
     expect(prompt).toContain("Do not use Playwright APIRequestContext");
     expect(prompt).toContain("UI behavior requires UI evidence; supported API setup is permitted");
     expect(prompt).not.toContain("never use them to set up or prove browser behavior");
-    expect(prompt).toContain("Do not invent fixtures");
-    expect(prompt).toContain("Checkout behavior requires checkout evidence");
-    expect(prompt).toContain("The signup verification bypass does not grant a paid plan");
-    expect(prompt).toContain("Default to the existing test@test.com QA account");
-    expect(prompt).toContain("Exercise the real email flow rather than using the bypass");
-    expect(prompt).toContain("Create as many isolated accounts as the check requires");
-    expect(prompt).toContain("Leave the shared QA account unchanged");
-    expect(prompt).toContain("test card 4242 4242 4242 4242");
-    expect(prompt).toContain("Never enter test card data into a production or live-mode checkout");
-    expect(prompt).toContain(
-      "Render CLI is available for read-only service, deploy, and log diagnostics",
-    );
-    expect(prompt).toContain("never deploy, restart, mutate environment variables");
-    expect(prompt).toContain("complete a fresh UI sign-in");
     expect(prompt).toContain("Use the configured Playwright MCP tools for all browser interaction");
-    expect(prompt).toContain("internal API ordinary login JWT");
-    expect(prompt).toContain("public API x-api-key");
-    expect(prompt).toContain("affected product MCP/OAuth contracts");
     expect(prompt).toContain("Tool path restrictions are limitations, not task exclusions");
     expect(prompt).not.toContain("outside this backend request scope");
     expect(prompt).not.toContain("Prove ordinary authenticated requests with the login JWT");
@@ -276,7 +247,6 @@ describe("CodexStructuredQaAdapter", () => {
     expect(prompt).toContain(
       "Local artifact directory: /artifacts/task-task-1/attempt-qa-attempt-1",
     );
-    expect(prompt).toContain("Install dependencies, run setup commands");
     expect(prompt).toContain("Browser video is recorded automatically");
     expect(prompt).toContain("call browser_take_screenshot without a filename");
     expect(prompt).toContain("factory organizes MCP output");
@@ -303,7 +273,6 @@ describe("CodexStructuredQaAdapter", () => {
     );
     expect(prompt).toContain("Cards must load.");
     expect(prompt).toContain("deterministic checks");
-    expect(prompt).toContain("Pull requests are context only");
     expect(prompt).toContain("reading a diff alone cannot justify QA Passed");
     expect(prompt).toContain("Every repository starts clean at origin/main");
     expect(prompt).toContain("Do not update Notion, merge, commit, push");

@@ -11,6 +11,7 @@ import { openFactoryDatabase } from "../persistence/database.ts";
 import { TaskStore } from "../persistence/task-store.ts";
 import { digestAttemptCredential } from "../attempt-credential.ts";
 import { WORKER_LAUNCH_REQUEST_SCHEMA } from "../dispatcher/local-software-process-launcher.ts";
+import { parseAgentConfigSnapshot } from "./agent-config.ts";
 import { parseQaArtifactManifest } from "./qa-artifacts.ts";
 import { QA_SESSION_RESULT_SCHEMA, type QaSessionWork } from "./qa-session-work.ts";
 
@@ -67,15 +68,17 @@ if (args[0] === "mcp" && args[1] === "list" && args[2] === "--json") {
   process.exit(0);
 }
 if (args[0] !== "exec") process.exit(5);
+fs.writeFileSync(path.join(directory, "last-prompt.txt"), fs.readFileSync(0, "utf8"));
 // Structured QA reaches the real CLI transport, then fails without a model turn.
 if (args.includes("mcp_servers.playwright.enabled=true")) process.exit(8);
 const names = config.registry.map(entry => entry.name);
 const disabled = args.filter(arg => /^mcp_servers\\..+\\.enabled=false$/.test(arg));
 if (disabled.length !== names.length || disabled.some(arg => !names.some(name => arg === "mcp_servers." + name + ".enabled=false"))) process.exit(6);
-if (fs.existsSync(path.join(home, "sessions"))) process.exit(7);
+if (fs.existsSync(path.join(home, "sessions")) && args[1] !== "resume") process.exit(7);
 const session = path.join(home, "sessions", "2026", "09", "27", "rollout-2026-09-27T12-00-00-${THREAD}.jsonl");
 fs.mkdirSync(path.dirname(session), {recursive: true});
-fs.writeFileSync(session, JSON.stringify({type: "session_meta", payload: {id: "${THREAD}"}}) + "\\n");
+if (!fs.existsSync(session)) fs.writeFileSync(session, JSON.stringify({type: "session_meta", payload: {id: "${THREAD}"}}) + "\\n");
+fs.appendFileSync(session, JSON.stringify({type: "event_msg", payload: {type: "synthetic_turn"}}) + "\\n");
 fs.writeFileSync(args[args.indexOf("--output-last-message") + 1], "CONVERSATION_OK");
 process.stdin.resume();
 `,
@@ -100,15 +103,22 @@ if (args[0] === "clone") {
   await chmod(join(bin, "git"), 0o700);
   const objects = new Map<string, Buffer>();
   const callbacks: unknown[] = [];
+  let guidance: string | undefined;
 
   const server = createServer((request, response) => {
     void (async () => {
+      const path = new URL(request.url ?? "/", "http://localhost").pathname;
+
       if (request.url?.startsWith("/result/")) {
         callbacks.push(JSON.parse(await text(request)));
         response.writeHead(200).end();
       } else if (request.method === "PUT") {
-        objects.set(request.url ?? "", Buffer.from(await text(request)));
+        objects.set(path, Buffer.from(await text(request)));
         response.writeHead(200, { etag: '"synthetic"' }).end();
+      } else if (path === "/synthetic-guidance/guidance/current.json" && guidance) {
+        response.writeHead(200).end(guidance);
+      } else if (objects.has(path)) {
+        response.writeHead(200).end(objects.get(path));
       } else {
         response.writeHead(404).end();
       }
@@ -174,6 +184,9 @@ try {
     objects,
     callbacks,
     sessionDirectory,
+    setGuidance(files: Record<string, string>) {
+      guidance = JSON.stringify({ files });
+    },
     async run(payload: QaSessionWork = work, extra: NodeJS.ProcessEnv = {}) {
       const child = spawn(process.execPath, [invocation], {
         detached: true,
@@ -244,6 +257,73 @@ try {
     },
   };
 }
+
+test("native QA start and resume refresh current S3 guidance without changing the saved config", async () => {
+  const f = await fixture([]);
+
+  const environment = {
+    FACTORY_GUIDANCE_S3_BUCKET: "synthetic-guidance",
+    FACTORY_GUIDANCE_S3_REGION: "us-east-1",
+  };
+
+  const files = {
+    "shared.md": "QA_SHARED_FIRST",
+    "qa/playbook.md": "QA_ROLE_FIRST",
+    "software/playbook.md": "SOFTWARE_UNRELATED",
+    "qa/skills/design/SKILL.md":
+      '---\nname: design\ndescription: "Investigate scope."\n---\nQA_SKILL_FIRST',
+  };
+
+  try {
+    f.setGuidance(files);
+    const first = await f.run(f.work, environment);
+    expect(first.code).toBe(0);
+    const firstPrompt = await readFile(join(f.sessionDirectory, "last-prompt.txt"), "utf8");
+    expect(firstPrompt).toContain("QA_SHARED_FIRST");
+    expect(firstPrompt).toContain("QA_ROLE_FIRST");
+    expect(firstPrompt).not.toContain("Synthetic startup boundary only.");
+    const firstPath = firstPrompt.match(/^Skill design: (.+)$/mu)?.[1] ?? "";
+    expect(await readFile(firstPath, "utf8")).toContain("QA_SKILL_FIRST");
+    const checkpoint = first.output.result;
+
+    if (!checkpoint) {
+      throw new Error("Expected first checkpoint");
+    }
+
+    files["shared.md"] = "QA_SHARED_SECOND";
+    files["qa/playbook.md"] = "QA_ROLE_SECOND";
+    files["qa/skills/design/SKILL.md"] =
+      '---\nname: design\ndescription: "Reconsider scope."\n---\nQA_SKILL_SECOND';
+    f.setGuidance(files);
+
+    const resumed = await f.run(
+      {
+        ...f.work,
+        version: 1,
+        threadId: checkpoint.threadId,
+        snapshot: checkpoint.snapshot,
+        message: "Continue with updated guidance.",
+      },
+      environment,
+    );
+
+    expect(resumed.code).toBe(0);
+    const resumedPrompt = await readFile(join(f.sessionDirectory, "last-prompt.txt"), "utf8");
+    expect(resumedPrompt).toContain("QA_SHARED_SECOND");
+    expect(resumedPrompt).toContain("QA_ROLE_SECOND");
+    expect(resumedPrompt).not.toContain("QA_ROLE_FIRST");
+    const secondPath = resumedPrompt.match(/^Skill design: (.+)$/mu)?.[1] ?? "";
+    expect(await readFile(secondPath, "utf8")).toContain("QA_SKILL_SECOND");
+    expect((await f.trace()).filter((entry) => entry.args[0] === "exec")[1]?.args[1]).toBe(
+      "resume",
+    );
+    expect(parseAgentConfigSnapshot("qa", f.work.configSnapshot).instructions).toBe(
+      "Synthetic startup boundary only.",
+    );
+  } finally {
+    await f.cleanup();
+  }
+}, 30_000);
 
 test.each([
   { registry: [] },

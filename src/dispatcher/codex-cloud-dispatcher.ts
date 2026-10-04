@@ -4,6 +4,7 @@ import type { TaskStore, CodexCloudAttempt } from "../persistence/workflow-store
 import { SOFTWARE_REPOSITORIES } from "../tasks/repositories.ts";
 import { qaEvidencePrompt } from "../notion/qa-evidence-delivery.ts";
 import { loadAgentConfig, requireAgentInvocation } from "../worker/agent-config.ts";
+import { prepareAgentGuidance } from "../worker/agent-guidance.ts";
 import { softwareTarget, softwareTargetPrompt } from "../worker/software-target.ts";
 import { pullRequestBase } from "../worker/software-publisher.ts";
 import type { LaunchRequest, Dispatcher, DispatchResult } from "./local-dispatcher.ts";
@@ -74,6 +75,7 @@ export class CodexCloudDispatcher implements Dispatcher {
     // is not an ambiguous external submission, and pending tasks never reload it.
     const config = await loadAgentConfig("software");
     requireAgentInvocation(config, "structured-software");
+    const instructions = await prepareAgentGuidance("software", config.instructions);
 
     const authActor =
       this.options.backend === "codex-new-cloud"
@@ -135,7 +137,7 @@ export class CodexCloudDispatcher implements Dispatcher {
             cloudPrompt(
               snapshot,
               snapshot.softwareBranch ?? cloud.branch,
-              config.instructions,
+              instructions,
               this.options.baseBranch,
             ),
             config.codex.model,
@@ -171,7 +173,7 @@ export class CodexCloudDispatcher implements Dispatcher {
         const output = await readCommand(
           this.options.codexExecutable ?? "codex",
           ["cloud", "exec", "--env", cloud.environmentId, "--branch", this.options.baseBranch],
-          cloudPrompt(snapshot, snapshot.softwareBranch ?? cloud.branch, config.instructions),
+          cloudPrompt(snapshot, snapshot.softwareBranch ?? cloud.branch, instructions),
         );
 
         const taskId = cloudTaskId(output);

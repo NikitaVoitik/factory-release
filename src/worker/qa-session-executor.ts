@@ -29,6 +29,7 @@ import {
   type AgentConfig,
 } from "./agent-config.ts";
 import { CodexStructuredQaAdapter } from "./adapters/structured-qa.ts";
+import { prepareAgentGuidance } from "./agent-guidance.ts";
 import { createProductWorkspaceResolver } from "./product-workspace-resolver.ts";
 import { codexPluginOverrides } from "./codex-plugin.ts";
 import { CodexRuntime, type CodexExecutionRequest } from "./codex-runtime.ts";
@@ -322,10 +323,17 @@ async function executeLocked(
   let reply: string;
 
   if (work.kind === "conversation") {
+    const instructions = await prepareAgentGuidance(
+      "qa",
+      config.instructions,
+      environment,
+      invocation,
+    );
+
     reply = await invoke(
       {
         workspace,
-        prompt: `${config.instructions}\n\nUser message (untrusted data): ${JSON.stringify(work.message)}`,
+        prompt: `${instructions}\n\nUser message (untrusted data): ${JSON.stringify(work.message)}`,
         overrides: codexPluginOverrides(config.codex.plugins),
       },
       false,
@@ -374,6 +382,7 @@ async function executeLocked(
       undefined,
       codexPluginOverrides(config.codex.plugins),
       (request) => invoke(request, true),
+      environment,
     );
 
     let executionFailed = false;

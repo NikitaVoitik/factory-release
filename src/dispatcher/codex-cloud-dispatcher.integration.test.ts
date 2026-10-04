@@ -31,14 +31,15 @@ interface ConcurrentSubmissionReceipt {
 }
 
 // Role boundary failure matrix: invalid schema or unsupported invocation reserves/submits;
-// custom role omitted; config cached across submissions or reloaded for pending work;
+// current guidance omitted; config cached across submissions or reloaded for pending work;
 // pinned branch/repositories or untrusted private evidence guidance lost during assembly.
-test("Cloud snapshots authoritative software instructions per submission before reserving", async () => {
+test("Cloud loads current software guidance per submission without resubmitting pending work", async () => {
   const root = await mkdtemp(join(tmpdir(), "factory-cloud-role-"));
   const database = openFactoryDatabase(join(root, "factory.sqlite"));
   const configPath = join(root, "software.json");
   const promptsPath = join(root, "prompts.json");
   const cli = join(root, "codex");
+  const guidance = join(root, "guidance");
 
   const roleConfig = parseAgentConfigSnapshot(
     "software",
@@ -49,6 +50,12 @@ test("Cloud snapshots authoritative software instructions per submission before 
 
   try {
     vi.stubEnv("FACTORY_AGENT_CONFIG_ROOT", root);
+    vi.stubEnv("FACTORY_GUIDANCE_ROOT", guidance);
+    await mkdir(join(guidance, "qa"), { recursive: true });
+    await mkdir(join(guidance, "software"), { recursive: true });
+    await writeFile(join(guidance, "shared.md"), "SYNTHETIC_SHARED_GUIDANCE");
+    await writeFile(join(guidance, "qa/playbook.md"), "SYNTHETIC_QA_GUIDANCE");
+    await writeFile(join(guidance, "software/playbook.md"), "SOFTWARE_GUIDANCE_FIRST");
     await writeFile(promptsPath, "[]");
     await writeFile(
       cli,
@@ -173,14 +180,14 @@ process.stdout.write(JSON.stringify({html_url:"https://github.com/example-org/cl
     });
 
     for (const invalid of [
-      { ...roleConfig, instructions: "" },
+      { ...roleConfig, instructions: 42 },
       { ...roleConfig, invocations: { conversation: { input: "message", completion: "reply" } } },
     ]) {
       // eslint-disable-next-line no-await-in-loop -- sequential authoritative config edits
       await writeFile(configPath, JSON.stringify(invalid));
       // eslint-disable-next-line no-await-in-loop -- each invalid config must independently preserve admission
       await expect(dispatcher.dispatchNext()).rejects.toThrow(
-        /Invalid length|structured-software is not supported/u,
+        /Invalid type|structured-software is not supported/u,
       );
       expect(store.getTask("role-task")?.state).toBe("software_queued");
       expect(store.getPendingCloudAttempts()).toEqual([]);
@@ -208,6 +215,7 @@ process.stdout.write(JSON.stringify({html_url:"https://github.com/example-org/cl
         instructions: "CUSTOM-SOFTWARE-ROLE-V2: use the edited guidance.",
       }),
     );
+    await writeFile(join(guidance, "software/playbook.md"), "SOFTWARE_GUIDANCE_SECOND");
     await dispatcher.reconcile();
     expect(store.getCloudAttempt(first.attemptId)?.status).toBe("submitted");
     store.createTask("next-role-task", { ...input, source: "cli", sourceId: undefined });
@@ -223,10 +231,12 @@ process.stdout.write(JSON.stringify({html_url:"https://github.com/example-org/cl
     );
 
     expect(prompts).toHaveLength(2);
-    expect(prompts[0].prompt).toContain("CUSTOM-SOFTWARE-ROLE-V1");
-    expect(prompts[0].prompt).not.toContain("CUSTOM-SOFTWARE-ROLE-V2");
-    expect(prompts[1].prompt).toContain("CUSTOM-SOFTWARE-ROLE-V2");
-    expect(prompts[1].prompt).not.toContain("CUSTOM-SOFTWARE-ROLE-V1");
+    expect(prompts[0].prompt).toContain("SOFTWARE_GUIDANCE_FIRST");
+    expect(prompts[0].prompt).not.toContain("SOFTWARE_GUIDANCE_SECOND");
+    expect(prompts[1].prompt).toContain("SOFTWARE_GUIDANCE_SECOND");
+    expect(prompts[1].prompt).not.toContain("SOFTWARE_GUIDANCE_FIRST");
+    expect(prompts[0].prompt).not.toContain("CUSTOM-SOFTWARE-ROLE");
+    expect(prompts[1].prompt).not.toContain("CUSTOM-SOFTWARE-ROLE");
     expect(prompts[0].prompt).toContain("SYNTHETIC-PINNED-TASK");
     expect(prompts[0].prompt).toContain("feature/role-task");
     expect(prompts[1].prompt).toContain(

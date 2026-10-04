@@ -1,5 +1,9 @@
 # Agent launch configurations
 
+Shared guidance, QA/software playbooks and Markdown skills are editable separately
+from these runtime configurations. See [editable agent guidance](GUIDANCE.md) for
+S3 publication, current-content refresh on start/resume, and first-time setup.
+
 ## Cloud software and EC2 QA readiness
 
 The task dispatcher has three explicit execution modes:
@@ -23,11 +27,11 @@ commands documented below remain local; they are not Cloud conversation APIs.
 Cloud software loads and validates the authoritative `software.json` from
 `FACTORY_AGENT_CONFIG_ROOT` (or this repository's `agents/` directory by default)
 for each new submission, requiring its `structured-software` invocation.
-Its `instructions` are prepended to the stdin user prompt alongside the pinned
+Current shared/software guidance is prepended to the stdin user prompt alongside the pinned
 task, approved repositories, exact PR head branch, and untrusted QA/S3 evidence
-context. Invalid config rejects before reserving a Cloud attempt or invoking
-the CLI. Editing the config affects the next submission, never reinterprets an
-already submitted task; reconciliation does not reload role instructions.
+context. Invalid config or guidance rejects before reserving a Cloud attempt or invoking
+the CLI. New submissions and conversation follow-ups load current guidance; reconciliation
+does not resubmit an already accepted task or reload its prompt.
 
 This is **instruction parity**, not local runtime parity: `codex.executable`,
 reasoning effort, MCP and plugin overrides, and local workspace setup
@@ -186,8 +190,11 @@ Existing analyst conversations retain their saved analyst config snapshot. Remov
 config does not turn them into software conversations or reselect their role on follow-ups.
 Start a new Slack thread or local conversation to use the current software/QA setup.
 
-- `instructions`: the assistant's shared role guidance, prepended to its **user prompt**, not a
-  Codex system/developer instruction. Task details and result handling belong to the invocation.
+- `instructions`: optional configured prose for custom named roles, absent from QA/software
+  JSON configs. QA/software load their current
+  shared/role Markdown instead, even when resuming a saved config. Guidance is supplied as
+  **user prompt** content, not a Codex system/developer instruction. Task details and result
+  handling belong to the invocation.
 - `codex.executable`: Codex CLI executable.
 - `codex.model`, `codex.reasoningEffort`: set to `null` to use Codex defaults.
 - `codex.mcps.enabled`, `codex.mcps.disabled`: names of servers already configured in the

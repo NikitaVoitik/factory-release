@@ -1,7 +1,7 @@
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import * as v from "valibot";
 import { openFactoryDatabase } from "../persistence/database.ts";
 import { CloudConversationStore } from "../persistence/cloud-conversation-store.ts";
@@ -9,15 +9,17 @@ import { CloudConversationRunner } from "./cloud-conversation-runner.ts";
 import { parseAgentConfigSnapshot, type AgentConfig } from "./agent-config.ts";
 
 // Primary owner: real subprocess arguments + SQLite + captured role settings.
-// Failures: high rejected/dropped; config edit retroactively changes old turns;
-// new sessions inherit old defaults; first turn or resumed turn omits the pin.
-test("new Cloud sessions receive model/effort pins while existing sessions keep their snapshot", async () => {
+// Failures: model edits change existing pins; saved role prose hides current
+// guidance on resume; Cloud sees host paths instead of skill/reference contents.
+test("Cloud keeps model pins but refreshes guidance on every conversation turn", async () => {
   const root = await mkdtemp(join(tmpdir(), "cloud-model-pins-"));
   const database = openFactoryDatabase(join(root, "factory.sqlite"));
   const store = new CloudConversationStore(database);
   const configRoot = join(root, "agents");
   const cli = join(root, "cloud");
   const log = join(root, "calls.jsonl");
+  const guidance = join(root, "guidance");
+  const promptsLog = join(root, "prompts.jsonl");
 
   const config: AgentConfig = {
     instructions: "Synthetic software role.",
@@ -34,6 +36,21 @@ test("new Cloud sessions receive model/effort pins while existing sessions keep 
 
   try {
     await mkdir(configRoot);
+    await mkdir(join(guidance, "qa"), { recursive: true });
+    await mkdir(join(guidance, "software"), { recursive: true });
+    await mkdir(join(guidance, "skills", "design", "references"), { recursive: true });
+    await writeFile(join(guidance, "shared.md"), "SHARED_CURRENT_ONE");
+    await writeFile(join(guidance, "qa", "playbook.md"), "QA_CURRENT");
+    await writeFile(join(guidance, "software", "playbook.md"), "SOFTWARE_CURRENT_ONE");
+    await writeFile(
+      join(guidance, "skills", "design", "SKILL.md"),
+      '---\nname: design\ndescription: "Design checks."\n---\nCLOUD_SKILL_CONTENT',
+    );
+    await writeFile(
+      join(guidance, "skills", "design", "references", "cases.md"),
+      "CLOUD_REFERENCE_CONTENT",
+    );
+    vi.stubEnv("FACTORY_GUIDANCE_ROOT", guidance);
     await writeFile(join(configRoot, "software.json"), JSON.stringify(config));
     await writeFile(
       cli,
@@ -49,8 +66,11 @@ else if (args[0]==="conversation-create") {
   const n = fs.readFileSync(${JSON.stringify(log)},"utf8").split("\\n").filter(l=>l && JSON.parse(l)[0]==="conversation-create").length;
   console.log(JSON.stringify(receipt("thread-"+n)));
 } else if (args[0]==="conversation-continue") {
+  let prompt = "";
+  process.stdin.on("data", chunk => {prompt += chunk;});
   process.stdin.resume();
   process.stdin.on("end",()=>{
+    fs.appendFileSync(${JSON.stringify(promptsLog)}, JSON.stringify(prompt)+"\\n");
     const n = fs.readFileSync(${JSON.stringify(log)},"utf8").split("\\n").filter(l=>l && JSON.parse(l)[0]==="conversation-continue").length;
     console.log(JSON.stringify({...receipt(args[1]),turn_id:"turn-"+n,status:"completed"}));
   });
@@ -77,6 +97,8 @@ else if (args[0]==="conversation-create") {
     config.codex.model = "gpt-6.1-sol";
     config.codex.reasoningEffort = "high";
     await writeFile(join(configRoot, "software.json"), JSON.stringify(config));
+    await writeFile(join(guidance, "shared.md"), "SHARED_CURRENT_TWO");
+    await writeFile(join(guidance, "software", "playbook.md"), "SOFTWARE_CURRENT_TWO");
 
     const pinned = await new CloudConversationRunner(store, options).start(
       "software",
@@ -105,6 +127,27 @@ else if (args[0]==="conversation-create") {
 
     const turns = calls.filter((args) => args[0] === "conversation-continue");
     expect(turns).toHaveLength(4);
+
+    const prompts = (await readFile(promptsLog, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => v.parse(v.string(), JSON.parse(line)));
+
+    expect(prompts).toHaveLength(4);
+    expect(prompts[0]).toContain("SHARED_CURRENT_ONE");
+
+    for (const prompt of prompts.slice(1)) {
+      expect(prompt).toContain("SHARED_CURRENT_TWO");
+      expect(prompt).toContain("SOFTWARE_CURRENT_TWO");
+      expect(prompt).not.toContain("SHARED_CURRENT_ONE");
+    }
+
+    for (const prompt of prompts) {
+      expect(prompt).toContain("CLOUD_SKILL_CONTENT");
+      expect(prompt).toContain("CLOUD_REFERENCE_CONTENT");
+      expect(prompt).not.toContain("Synthetic software role.");
+      expect(prompt).not.toContain(guidance);
+    }
 
     const oldTurns = turns.filter((args) => args[1] === "thread-1");
     const pinnedTurns = turns.filter((args) => args[1] === "thread-2");
@@ -142,6 +185,7 @@ else if (args[0]==="conversation-create") {
     await mkdir(artifacts, { recursive: true });
     await writeFile(join(artifacts, `${root.split("/").at(-1)}.json`), JSON.stringify({ turns }));
   } finally {
+    vi.unstubAllEnvs();
     database.$client.close();
     await rm(root, { recursive: true, force: true });
   }

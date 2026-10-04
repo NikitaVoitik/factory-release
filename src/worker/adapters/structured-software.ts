@@ -17,6 +17,7 @@ import {
   type CodexReasoningEffort,
 } from "../codex-mcp.ts";
 import { CodexRuntime } from "../codex-runtime.ts";
+import { prepareAgentGuidance } from "../agent-guidance.ts";
 import { qaEvidencePrompt } from "../../notion/qa-evidence-delivery.ts";
 import { softwareTarget, softwareTargetPrompt } from "../software-target.ts";
 
@@ -51,6 +52,13 @@ export class CodexStructuredSoftwareAdapter implements SoftwareAgent {
   async run(input: SoftwareAgentInput): Promise<PublishedSoftware | null> {
     const prepared = await this.workspace.prepare(input);
 
+    const instructions = await prepareAgentGuidance(
+      "software",
+      this.instructions,
+      process.env,
+      prepared.path,
+    );
+
     const resultPath = join(
       prepared.path,
       `.factory-software-result-${input.request.attemptId}.json`,
@@ -74,7 +82,7 @@ export class CodexStructuredSoftwareAdapter implements SoftwareAgent {
           outputSchema: schemaPath,
           outputLastMessage: resultPath,
           json: true,
-          prompt: createSoftwarePrompt(input, this.instructions),
+          prompt: createSoftwarePrompt(input, instructions),
           overrides: this.overrides,
         }))
       ) {
@@ -117,7 +125,6 @@ export function createSoftwarePrompt(input: SoftwareAgentInput, instructions: st
     instructions,
     "",
     "Implement the task using the provided product repositories.",
-    "Change only the repositories necessary to complete the task.",
     "The current task description is authoritative; use linked pull requests as context, never to override an explicit task requirement.",
     ...softwareTargetPrompt(softwareTarget(input.request)),
     "",
@@ -163,7 +170,6 @@ export function createSoftwarePrompt(input: SoftwareAgentInput, instructions: st
     "Factory-specific boundaries:",
     "- Do not commit, push, merge branches, open pull requests, or update Notion.",
     "- The factory owns publication.",
-    "- Before finishing, make the repository pre-commit hook pass, including any generated metadata the clean workspace requires.",
     "- Leave the completed and validated changes in the working tree.",
     "- In your final response, describe what you actually changed in each modified repository and list the validation commands and results; this becomes the pull request body.",
   ].join("\n");

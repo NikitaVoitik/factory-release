@@ -18,6 +18,7 @@ import {
   requireAgentInvocation,
   type AgentConfig,
 } from "./agent-config.ts";
+import { prepareAgentGuidance } from "./agent-guidance.ts";
 
 const SESSION_REF =
   /^cloud:([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/iu;
@@ -57,7 +58,11 @@ export class CloudConversationRunner {
 
     requireSoftware(name, config);
 
-    const prompt = conversationPrompt(config, message, this.options.baseBranch);
+    const prompt = conversationPrompt(
+      await prepareAgentGuidance(name, config.instructions),
+      message,
+      this.options.baseBranch,
+    );
 
     const actor = await requireNewCloudEnvironment(
       this.options.executable,
@@ -134,7 +139,10 @@ export class CloudConversationRunner {
 
     requireSoftware(conversation.agentName, config);
 
-    const prompt = conversationPrompt(config, message);
+    const prompt = conversationPrompt(
+      await prepareAgentGuidance(conversation.agentName, config.instructions),
+      message,
+    );
 
     const actor = await requireNewCloudEnvironment(
       this.options.executable,
@@ -256,13 +264,13 @@ function requireSoftware(name: string, config: AgentConfig): void {
   }
 }
 
-function conversationPrompt(config: AgentConfig, message: string, baseBranch?: string): string {
+function conversationPrompt(instructions: string, message: string, baseBranch?: string): string {
   if (!message.trim()) {
     throw new Error("Conversation message cannot be blank");
   }
 
   const prompt = [
-    config.instructions,
+    instructions,
     "",
     "This invocation is a software conversation in Codex Cloud, not a structured factory work order.",
     "Return a human-readable final reply to this conversation. Do not call coordinator APIs or use host SSH.",

@@ -86,9 +86,6 @@ it("runs Codex from the shared non-Git workspace and publishes changed repositor
     "The current task description is authoritative; use linked pull requests as context",
   );
   expect(calls[0]?.input).toContain(
-    "make the repository pre-commit hook pass, including any generated metadata",
-  );
-  expect(calls[0]?.input).toContain(
     "describe what you actually changed in each modified repository",
   );
   expect(calls[0]?.input).toContain("factory/repair-task-1");

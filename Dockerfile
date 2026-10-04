@@ -64,6 +64,7 @@ COPY --from=dependencies /app/node_modules ./node_modules
 COPY package.json ./
 COPY src ./src
 COPY agents/*.json ./agents/
+COPY guidance ./guidance
 
 # Mount a persistent volume here. Do not keep the authoritative DB in the image.
 RUN mkdir -p /var/lib/factory /home/node/.codex /home/node/.config/gh \

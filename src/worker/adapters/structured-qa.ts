@@ -27,6 +27,7 @@ import {
   type QaRepositoryRevision,
 } from "../qa-report.ts";
 import type { ResolvedRuntime, RuntimePolicy } from "../runtime-policy.ts";
+import { prepareAgentGuidance } from "../agent-guidance.ts";
 
 type ReadTextFile = (path: string) => Promise<string>;
 
@@ -44,10 +45,6 @@ const BACKEND_REQUESTS_MCP_PATH = fileURLToPath(
   new URL("../backend-requests-mcp.ts", import.meta.url),
 );
 
-const QA_TEST_DESIGN_SKILL_PATH = fileURLToPath(
-  new URL("../../../.agents/skills/qa-test-design/SKILL.md", import.meta.url),
-);
-
 export class CodexStructuredQaAdapter implements QaAgent {
   private readonly workspaceResolver: QaWorkspaceResolver;
   private readonly runtimePolicy: RuntimePolicy;
@@ -59,6 +56,7 @@ export class CodexStructuredQaAdapter implements QaAgent {
   private readonly prepareArtifacts: PrepareArtifacts;
   private readonly overrides: readonly string[];
   private readonly invoke: ((request: CodexExecutionRequest) => Promise<string | null>) | undefined;
+  private readonly environment: NodeJS.ProcessEnv;
 
   constructor(
     workspaceResolver: QaWorkspaceResolver,
@@ -73,6 +71,7 @@ export class CodexStructuredQaAdapter implements QaAgent {
     prepareArtifacts: PrepareArtifacts = prepareQaArtifactDirectory,
     overrides: readonly string[] = [],
     invoke?: (request: CodexExecutionRequest) => Promise<string | null>,
+    environment: NodeJS.ProcessEnv = process.env,
   ) {
     this.workspaceResolver = workspaceResolver;
     this.runtimePolicy = runtimePolicy;
@@ -87,11 +86,19 @@ export class CodexStructuredQaAdapter implements QaAgent {
     this.prepareArtifacts = prepareArtifacts;
     this.overrides = overrides;
     this.invoke = invoke;
+    this.environment = environment;
   }
 
   async run(input: QaAgentInput): Promise<QaAgentReport> {
     const prepared = await this.workspaceResolver.prepare(input);
     const runtime = this.runtimePolicy.resolve(input.runtimeSelection);
+
+    const instructions = await prepareAgentGuidance(
+      "qa",
+      this.instructions,
+      this.environment,
+      prepared.agentPath,
+    );
 
     const playwrightConfigPath = this.mcpConfiguration.enabled.includes("playwright")
       ? await this.prepareArtifacts(input.artifactDirectory, PLAYWRIGHT_MCP_CONFIG_PATH)
@@ -99,7 +106,7 @@ export class CodexStructuredQaAdapter implements QaAgent {
 
     // One captured configuration supplies both the MCP child and the current
     // turn's capability declaration. Codex's filtered shell is not MCP's env.
-    const secretsFile = process.env.PLAYWRIGHT_MCP_SECRETS_FILE?.trim() || undefined;
+    const secretsFile = this.environment.PLAYWRIGHT_MCP_SECRETS_FILE?.trim() || undefined;
 
     const backendRequestsConfigured =
       input.runtimeSelection.backend === "staging" && Boolean(secretsFile);
@@ -141,7 +148,7 @@ export class CodexStructuredQaAdapter implements QaAgent {
           input,
           runtime,
           [
-            this.instructions,
+            instructions,
             loginBridgeInstructions,
             backendRequestInstructions,
             ...(playwrightConfigPath
@@ -312,22 +319,15 @@ export function createQaPrompt(
   return [
     instructions,
     "",
-    `QA test-design skill: ${QA_TEST_DESIGN_SKILL_PATH}`,
-    "Read and use this skill before selecting or executing checks. Resolve its conditional references relative to the skill directory, not the product repository working directory.",
-    "This invocation still owns role, permissions, tools, and report/evidence protocol; the skill does not grant capabilities or replace those contracts.",
     `QA coverage plan: ${join(input.artifactDirectory, "diagnostics", "qa-plan.md")}`,
-    "Save a concise coverage plan there before executing checks; reconcile outcomes and gaps with that plan before the final verdict. The plan is a review artifact, not a new verdict gate or report schema.",
+    "The plan is a review artifact, not a new verdict gate or report schema.",
     "",
-    "Evaluate the selected runtime combination against the task specification.",
+    "This invocation is structured QA against the selected runtime combination.",
     "Every repository starts clean at origin/main.",
-    "Choose which branches or commits to inspect or check out. Pull requests are context only.",
-    "Install dependencies, run setup commands, and start only the allowed local services you need.",
     "Perform task-specific checks and evidence collection in this same turn.",
     "The selected runtime is the source of behavioral evidence; reading a diff alone cannot justify QA Passed.",
-    "Full QA means both browser and HTTP capabilities are available, not that either or both must be used when irrelevant. An unused method is not missing evidence; there are no browser or API check quotas.",
-    "Understand the intended behavior from the task, inspect relevant PR changes, callers, and guards, then select affected contracts and supported verification methods. Report verification gaps rather than narrowing the task to fit the tools.",
+    "Full QA means both browser and HTTP capabilities are available.",
     "Required verification that is unavailable blocks the verdict; do not issue a scoped pass for an unverified required contract.",
-    "When a broad repository check fails, compare the same check against clean origin/main; record identical baseline diagnostics as unrelated warnings, and fail or block only diagnostics introduced by the task branches.",
     "",
     `Task ID: ${task.externalId ?? task.id}`,
     `Factory task ID: ${task.id}`,
@@ -359,20 +359,7 @@ export function createQaPrompt(
         : "Missing"
     }`,
     "",
-    "Account and subscription setup (current factory invocation policy):",
-    "- This policy governs account setup for this structured QA invocation, including resumed threads. It supersedes older saved role instructions restricting named secrets to login-only or requiring AgentMail for every isolated signup; credential secrecy and staging-only safeguards still apply.",
-    "- Default to the existing test@test.com QA account using PRODUCT_STAGING_QA_EMAIL and PRODUCT_STAGING_QA_PASSWORD when a shared staging account is appropriate. Never print, commit, or save the credentials in artifacts.",
-    "- For ordinary isolated staging signup, use a unique synthetic email per account, such as qa-<uuid>@example.com, and fill the signup password through Playwright browser_fill_form with the literal named secret PRODUCT_STAGING_QA_PASSWORD. The staging application accepts any email and bypasses email verification when this QA password is used. A real mailbox and an additional password handoff are unnecessary when this named secret is configured. Use this bypass only on authorized staging signup/login forms, never production; never read, substitute, print, or save the secret value yourself.",
-    "- Use AgentMail only when the check actually exercises email delivery, email verification, or password reset. Exercise the real email flow rather than using the bypass as evidence that verification works.",
-    "- Create as many isolated accounts as the check requires and verify signup succeeded. Track and clean up only accounts/data created by this attempt through supported staging flows. Leave the shared QA account unchanged.",
-    "- For plan eligibility checks, establish and verify each isolated account's required plan through setup options supported today: staging Stripe test-mode checkout, or a repository-documented supported API setup when available. Do not invent fixtures, entitlement setters, seed endpoints, or new setup tools. The signup verification bypass does not grant a paid plan.",
-    "- Checkout behavior requires checkout evidence; entitlement checks may use supported setup but must independently verify the resulting plan and affected access contract. Setup success alone is not entitlement or checkout proof.",
-    "- For subscription checks on local or staging Stripe test mode, use test card 4242 4242 4242 4242 with any future expiration date and any three-digit CVC. Never enter test card data into a production or live-mode checkout.",
-    "- The Render CLI is available for read-only service, deploy, and log diagnostics. Use non-interactive structured output when relevant; never deploy, restart, mutate environment variables, or otherwise change Render resources.",
-    "",
     "Testing interface:",
-    "- Redirect stdout and stderr from every background service into the runtime log directory.",
-    "- Keep required local services running while performing their checks.",
     ...(input.runtimeSelection.client === "local"
       ? [
           `- If client execution is needed for the selected checks, start and verify it locally at ${runtime.web.url}.`,
@@ -395,7 +382,6 @@ export function createQaPrompt(
     ...(qaMode === "frontend" || qaMode === "full"
       ? [
           `- Use Playwright to exercise the web application at ${runtime.web.url} when affected UI behavior requires verification.`,
-          "- Prefer user-visible roles, labels, and accessible names over CSS selectors.",
           "- UI behavior requires UI evidence; supported API setup is permitted, but HTTP responses do not prove UI behavior.",
           "- Do not use Playwright APIRequestContext, request.newContext, or browser-evaluated fetch as a substitute for the configured HTTP helper or UI evidence. Keep HTTP checks outside browser automation.",
           ...(input.runtimeSelection.backend === "staging"
@@ -405,10 +391,8 @@ export function createQaPrompt(
             : [
                 "- For the isolated local backend, do not use the staging QA account. Create a unique local test account through the visible UI with an AgentMail inbox, or use a repository-documented local seed account, and clean up the data you create.",
               ]),
-          "- Before task-specific authenticated browser checks, complete a fresh UI sign-in and confirm the application bootstrap requests finish; do not rely on an existing browser session that has not loaded its user data.",
           "- Use the configured Playwright MCP tools for all browser interaction and evidence. Do not write or run ad hoc browser automation scripts.",
           "- Keep direct API checks separate from browser checks, even when an API is used for supported browser setup.",
-          "- Capture browser console errors and failed network requests relevant to the task.",
           "- Browser video is recorded automatically. Before completing each browser check, call browser_take_screenshot without a filename so MCP saves it in the attempt output directory.",
           "- Use browser_snapshot when it helps explain the observed state. Do not provide custom output filenames.",
           "- The factory organizes MCP output and builds the final evidence manifest after the browser closes.",
@@ -418,11 +402,7 @@ export function createQaPrompt(
     ...(qaMode === "backend" || qaMode === "full"
       ? [
           `- Exercise affected HTTP contracts at ${runtime.api.url} using the configured backend_requests.backend_request tool when supported.`,
-          "- Distinguish internal API ordinary login JWT, public API x-api-key, and affected product MCP/OAuth contracts. Inspect controllers, authentication guards, callers, and route-specific permissions before selecting requests and expected results; verify the auth and plan rules of the affected contract, not a different interface.",
           "- Tool path restrictions are limitations, not task exclusions. If a required contract cannot be exercised through a supported method, report the gap and block rather than replacing it with an unrelated ordinary JWT check.",
-          "- Establish accounts and plans through supported setup, then verify the affected contract with appropriate authentication. Public API plan gates do not apply automatically to web-login JWT routes; browser UI or key management alone does not prove direct API access.",
-          "- Validate response status, schema, and task-specific behavior without a browser.",
-          "- The parser is internal; test parser-backed behavior only through the backend API.",
         ]
       : []),
     "",

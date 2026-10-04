@@ -100,8 +100,7 @@ it("rejects missing setups and agent names that escape the config directory", as
 
 it.each([
   ["malformed JSON", "{"],
-  ["missing instructions", JSON.stringify({ ...setup(), instructions: undefined })],
-  ["blank instructions", JSON.stringify({ ...setup(), instructions: " \n " })],
+  ["non-text instructions", JSON.stringify({ ...setup(), instructions: 42 })],
   [
     "unsupported reasoning effort",
     JSON.stringify({
@@ -213,6 +212,7 @@ it("keeps QA and software completion contracts indivisible and rejects unavailab
     join(directory, "qa.json"),
     JSON.stringify({
       ...setup(),
+      instructions: undefined,
       workspace: "product-qa",
       invocations: {
         "structured-qa": { input: "qa-task-snapshot", completion: "qa-evidence-report" },
@@ -223,6 +223,7 @@ it("keeps QA and software completion contracts indivisible and rejects unavailab
     join(directory, "software.json"),
     JSON.stringify({
       ...setup(),
+      instructions: undefined,
       workspace: "product-software",
       invocations: {
         "structured-software": { input: "software-task-snapshot", completion: "github-pr" },
@@ -241,6 +242,10 @@ it("keeps QA and software completion contracts indivisible and rejects unavailab
   const software = await loadAgentConfig("software", directory);
   const reviewer = await loadAgentConfig("reviewer", directory);
 
+  expect(qa.instructions).toBe("");
+  expect(software.instructions).toBe("");
+  expect(parseAgentConfigSnapshot("qa", JSON.stringify(qa))).toEqual(qa);
+  expect(parseAgentConfigSnapshot("software", JSON.stringify(software))).toEqual(software);
   expect(requireAgentInvocation(qa, "structured-qa").completion).toBe("qa-evidence-report");
   expect(() => requireAgentInvocation(qa, "conversation")).toThrow("not supported");
   expect(requireAgentInvocation(software, "structured-software").completion).toBe("github-pr");

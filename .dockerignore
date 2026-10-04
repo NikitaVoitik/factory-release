@@ -6,6 +6,8 @@
 !src/**
 !agents/
 !agents/*.json
+!guidance/
+!guidance/**
 **/*.test.ts
 **/.env
 **/.env.*

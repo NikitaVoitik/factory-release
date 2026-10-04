@@ -56,6 +56,13 @@ spec.loader.exec_module(runner)
 with tempfile.TemporaryDirectory(prefix="packaging-", dir="/opt") as root:
     root = pathlib.Path(root)
     root.chmod(0o755)
+    runtime_source = root / "runtime.env"
+    runtime_source.write_text("FACTORY_GUIDANCE_S3_BUCKET=synthetic-guidance\\nFACTORY_GUIDANCE_S3_REGION=us-east-1\\n")
+    runtime_source.chmod(0o600)
+    assert runner.env_data(runtime_source, runner.RUNTIME_KEYS) == {
+        "FACTORY_GUIDANCE_S3_BUCKET": "synthetic-guidance",
+        "FACTORY_GUIDANCE_S3_REGION": "us-east-1",
+    }
     tools = root / "bin"
     tools.mkdir(mode=0o755)
     for name in ("node", "gh", "codex", "codex-code-mode-host"):
@@ -103,6 +110,7 @@ with tempfile.TemporaryDirectory(prefix="packaging-", dir="/opt") as root:
         user=runtime.pw_uid, group=runtime.pw_gid, extra_groups=[])
     assert startup.stdout == b""
     print(json.dumps({"missingExecutablesRefused": refused, "rootManaged0755": True,
+        "guidanceSourceAccepted": True,
         "runtimeUid": runtime.pw_uid, "nonrootStartup": True,
         "elfMachine": "x86_64", "stdioStartupExit": startup.returncode,
         "emptyPrivateHomeAtStartup": True, "network": "none", "help": help_result.stdout,
@@ -118,6 +126,7 @@ with tempfile.TemporaryDirectory(prefix="packaging-", dir="/opt") as root:
       "codex-path/rg",
     ],
     rootManaged0755: true,
+    guidanceSourceAccepted: true,
     nonrootStartup: true,
     elfMachine: "x86_64",
     stdioStartupExit: 0,

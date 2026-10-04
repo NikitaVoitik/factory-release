@@ -12,6 +12,7 @@ import {
   requireAgentInvocation,
   type AgentConfig,
 } from "./agent-config.ts";
+import { prepareAgentGuidance } from "./agent-guidance.ts";
 import { createProductWorkspaceResolver } from "./product-workspace-resolver.ts";
 import { codexPluginOverrides } from "./codex-plugin.ts";
 import { CodexRuntime } from "./codex-runtime.ts";
@@ -151,6 +152,13 @@ export async function executeConversationStart(
   const workspace = await preparation.prepareWorkspace(input.conversationId, config);
   const turn = await preparation.prepareTurn(input.conversationId);
 
+  const instructions = await prepareAgentGuidance(
+    input.agentName,
+    config.instructions,
+    environment,
+    turn.runDirectory,
+  );
+
   const completed = await withLocalAgentEnvironment(
     environment,
     turn.runDirectory,
@@ -165,7 +173,7 @@ export async function executeConversationStart(
       return codex.run({
         workspace,
         prompt: [
-          config.instructions,
+          instructions,
           "",
           "Respond to the message using the prepared workspace:",
           "<message>",
@@ -310,6 +318,13 @@ export async function executeConversationResume(
   const turn = await preparation.prepareTurn(work.conversationId);
   await objects.restore(work.snapshot, work.threadId, turn.codexHome);
 
+  const instructions = await prepareAgentGuidance(
+    work.agentName,
+    config.instructions,
+    environment,
+    turn.runDirectory,
+  );
+
   const completed = await withLocalAgentEnvironment(
     environment,
     turn.runDirectory,
@@ -324,6 +339,7 @@ export async function executeConversationResume(
       return codex.runResume(work.threadId, {
         workspace,
         prompt: [
+          instructions,
           "Continue this conversation using the restored Codex session:",
           "<message>",
           work.message.trim(),
