@@ -52,17 +52,20 @@ type FileErrorCode =
 
 /** Safe to report: no provider text, URLs, credentials, or raw error cause. */
 export class SlackFileTransportError extends Error {
-  constructor(
-    readonly code: FileErrorCode,
-    readonly fileId?: string,
-    readonly requiredScope?: "files:read" | "files:write",
-  ) {
+  readonly code: FileErrorCode;
+  readonly fileId: string | undefined;
+  readonly requiredScope: "files:read" | "files:write" | undefined;
+
+  constructor(code: FileErrorCode, fileId?: string, requiredScope?: "files:read" | "files:write") {
     super(
       requiredScope
         ? `Slack file transport requires ${requiredScope}`
         : `Slack file transport: ${code}`,
     );
     this.name = "SlackFileTransportError";
+    this.code = code;
+    this.fileId = fileId;
+    this.requiredScope = requiredScope;
   }
 }
 
