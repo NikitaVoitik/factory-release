@@ -1,9 +1,40 @@
+import { execFile } from "node:child_process";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { once } from "node:events";
+import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
 import * as v from "valibot";
 import { expect, it } from "vitest";
 import { SlackClient, SlackFileTransportError } from "./slack-client.ts";
+
+it("loads Slack transport and its safe error contract with native Node TypeScript stripping", async () => {
+  // Vitest transforms TypeScript that the production Node runtime may reject.
+  const moduleUrl = new URL("./slack-client.ts", import.meta.url).href;
+
+  const { stdout } = await promisify(execFile)(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      `const { SlackClient, SlackFileTransportError } = await import(${JSON.stringify(moduleUrl)});
+      new SlackClient({ botToken: "synthetic-token" });
+      const error = new SlackFileTransportError("missing_scope", "F123", "files:read");
+      console.log(JSON.stringify({
+        name: error.name, message: error.message, code: error.code,
+        fileId: error.fileId, requiredScope: error.requiredScope,
+      }));`,
+    ],
+    { env: { ...process.env, NODE_OPTIONS: "" }, timeout: 10_000, maxBuffer: 64 * 1024 },
+  );
+
+  expect(JSON.parse(stdout)).toEqual({
+    name: "SlackFileTransportError",
+    message: "Slack file transport requires files:read",
+    code: "missing_scope",
+    fileId: "F123",
+    requiredScope: "files:read",
+  });
+});
 
 it("posts a threaded reply through Slack's HTTP contract and surfaces rejection", async () => {
   const requests: { url?: string; authorization?: string; body: string }[] = [];
