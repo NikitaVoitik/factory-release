@@ -25,6 +25,44 @@ const PR = v.object({
   }),
 });
 
+/** Best effort only: no author preflight, fallback identity, ledger, or retry. */
+export async function requestQaRepairReview(
+  ghExecutable: string,
+  publication: { readonly repository: string; readonly url: string },
+): Promise<void> {
+  // Reviewer policy is independent of the product repository discovery allowlist.
+  const reviewer = ["client", "factory", "signaling", "extension"].includes(publication.repository)
+    ? "NikitaVoitik"
+    : "example-reviewer";
+
+  if (
+    /^https:\/\/github\.com\/example-org\/([A-Za-z0-9_.-]+)\/pull\/[1-9]\d*$/u.exec(
+      publication.url,
+    )?.[1] !== publication.repository
+  ) {
+    throw new Error("QA repair review publication identity is invalid");
+  }
+
+  try {
+    // Shared transport bounds the actual child lifetime/output and hard-kills it.
+    // GitHub owns idempotency and rejects self-review normally; never inspect authors.
+    await readCommand(
+      ghExecutable,
+      ["pr", "edit", publication.url, "--add-reviewer", reviewer],
+      "",
+      16_384,
+      10_000,
+    );
+  } catch {
+    // Includes ambiguous timeout/receipt loss, not proof GitHub rejected the write.
+    console.error(`qa_repair_review_request_failed ${publication.url} ${reviewer}`);
+
+    return;
+  }
+
+  console.info(`qa_repair_review_request_succeeded ${publication.url} ${reviewer}`);
+}
+
 export async function verifiedCloudPublications(
   ghExecutable: string,
   branch: string,
@@ -245,7 +283,7 @@ async function verifiedCloudProgress(
     throw new Error("Cloud original publication identity disappeared or changed");
   }
 
-  let progressed = false;
+  const progressed = new Set<string>();
 
   for (const head of current) {
     if (head.closed) {
@@ -255,7 +293,7 @@ async function verifiedCloudProgress(
     const original = previous.find((pr) => pr.repository === head.repository);
 
     if (!original) {
-      progressed = true;
+      progressed.add(head.repository);
       continue;
     }
 
@@ -275,12 +313,11 @@ async function verifiedCloudProgress(
       throw new Error("Cloud repair overwrote or diverged from the source head");
     }
 
-    progressed = true;
+    progressed.add(head.repository);
   }
 
-  return progressed
-    ? current
-        .filter((head) => !head.closed)
-        .map(({ repository, branch, url }) => ({ repository, branch, url }))
-    : [];
+  // Unchanged historical refs remain task history, not publications by this attempt.
+  return current
+    .filter((head) => !head.closed && progressed.has(head.repository))
+    .map(({ repository, branch, url }) => ({ repository, branch, url }));
 }

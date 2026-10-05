@@ -1,7 +1,12 @@
 import type { Dispatcher } from "../dispatcher/local-dispatcher.ts";
+import {
+  GhPullRequestBranchSource,
+  type PullRequestMergeSource,
+} from "../github/pull-request-branch-source.ts";
 import type { NotionTaskStatusSink, NotionTriggerSource } from "../notion/notion-task-source.ts";
 import type { NotionQaEvidenceDelivery } from "../notion/qa-evidence-delivery.ts";
 import type { TaskStore } from "../persistence/task-store.ts";
+import type { NotionStatusUpdateRecord } from "../persistence/workflow-store.ts";
 
 type ReportError = (error: Error) => void;
 
@@ -24,6 +29,7 @@ export class CoordinatorRunner {
   private generation = 0;
   private readonly readClock: () => string;
   private readonly qaEvidenceDelivery: Pick<NotionQaEvidenceDelivery, "sync"> | undefined;
+  private readonly pullRequestMergeSource: PullRequestMergeSource;
 
   constructor(
     store: TaskStore,
@@ -35,6 +41,7 @@ export class CoordinatorRunner {
     notionPollIntervalMs = 1_000,
     readClock: () => string = () => new Date().toISOString(),
     qaEvidenceDelivery?: Pick<NotionQaEvidenceDelivery, "sync">,
+    pullRequestMergeSource: PullRequestMergeSource = new GhPullRequestBranchSource(),
   ) {
     this.store = store;
     this.dispatcher = dispatcher;
@@ -45,6 +52,7 @@ export class CoordinatorRunner {
     this.notionPollIntervalMs = notionPollIntervalMs;
     this.readClock = readClock;
     this.qaEvidenceDelivery = qaEvidenceDelivery;
+    this.pullRequestMergeSource = pullRequestMergeSource;
   }
 
   start(): void {
@@ -241,14 +249,69 @@ export class CoordinatorRunner {
       return;
     }
 
-    const update = this.store.getNextPendingNotionStatusUpdate();
+    const attempted = new Set<string>();
 
-    if (!update) {
+    for (const update of this.store.getEligibleNotionStatusUpdates()) {
+      // Keep each task's intent ordered, but let independent tasks progress
+      // when one provider read or delivery fails.
+      if (attempted.has(update.taskId)) {
+        continue;
+      }
+
+      attempted.add(update.taskId);
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      await this.deliverNotionStatus(update);
+    }
+  }
+
+  private async deliverNotionStatus(update: NotionStatusUpdateRecord): Promise<void> {
+    if (!this.notionStatusSink) {
       return;
     }
 
     try {
-      await this.notionStatusSink.updateStatus(update.pageId, update.status);
+      let status = update.status;
+
+      if (status === "QA Passed" || status === "In review") {
+        const task = this.store.getTask(update.taskId);
+
+        if (
+          task?.state !== "qa_passed" ||
+          !this.store.getEligibleNotionStatusUpdates().some((row) => row.id === update.id)
+        ) {
+          throw new Error(`Notion successful QA handoff task ${update.taskId} no longer settled`);
+        }
+
+        // The complete ordered list retains linked history followed by factory
+        // publications. Do not use softwareTarget's original-reference preference.
+        const latest = new Map(task.pullRequests.map((pr) => [pr.repository, pr]));
+
+        // No PR is not evidence of a merge: preserve the existing trigger-based intent.
+        if (latest.size > 0) {
+          let allMerged = true;
+
+          for (const pr of latest.values()) {
+            // Resolve every repository, even after an unmerged PR: uncertainty
+            // must leave delivery pending rather than guess a handoff status.
+            // oxlint-disable-next-line eslint/no-await-in-loop
+            const merged = await this.pullRequestMergeSource.isMerged(pr.url);
+            allMerged = allMerged && merged;
+          }
+
+          const current = this.store.getTask(update.taskId);
+
+          if (
+            current?.version !== task.version ||
+            JSON.stringify(current.pullRequests) !== JSON.stringify(task.pullRequests)
+          ) {
+            throw new Error(`Notion handoff context changed for task ${update.taskId}`);
+          }
+
+          status = allMerged ? "QA Passed" : "In review";
+        }
+      }
+
+      await this.notionStatusSink.updateStatus(update.pageId, status);
 
       if (!this.store.markNotionStatusUpdateDelivered(update.id)) {
         throw new Error(`Notion status update ${update.id} could not be marked delivered`);

@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
 import type { OutputCommandRunner } from "../worker/command-runner.ts";
 import { GhPullRequestBranchSource } from "./pull-request-branch-source.ts";
 
@@ -31,6 +34,62 @@ describe("GhPullRequestBranchSource", () => {
       expected,
     );
   });
+
+  it.each(["timeout", "overflow"] as const)(
+    "bounds the default merge CLI read and reaps its process group on %s",
+    async (failure) => {
+      const directory = mkdtempSync(join(tmpdir(), "factory-gh-bounds-"));
+      const pidFile = join(directory, "pid");
+      writeFileSync(
+        join(directory, "gh"),
+        `#!${process.execPath}
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+${
+  failure === "timeout"
+    ? 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);'
+    : 'process.stdout.write(" ".repeat(1024 * 1024) + JSON.stringify({state:"MERGED",mergedAt:"2026-10-05T17:00:00Z"}));'
+}
+`,
+        { mode: 0o700 },
+      );
+      vi.stubEnv("PATH", `${directory}:${process.env.PATH ?? ""}`);
+      let guard: NodeJS.Timeout | undefined;
+
+      try {
+        const source = new GhPullRequestBranchSource();
+        // The test guard owns cleanup below even on pre-fix code; production
+        // must terminate/reap the CLI itself, not merely race its promise.
+        await expect(
+          Promise.race([
+            source.isMerged("https://github.com/example-org/server/pull/733"),
+            new Promise<never>((_resolve, reject) => {
+              guard = setTimeout(
+                () => reject(new Error("Test guard expired without CLI cleanup")),
+                13_000,
+              );
+            }),
+          ]),
+        ).rejects.toThrow(/bounds/u);
+        const pid = Number(readFileSync(pidFile, "utf8"));
+        expect(() => process.kill(pid, 0)).toThrow(/ESRCH/u);
+        expect(() => process.kill(-pid, 0)).toThrow(/ESRCH/u);
+      } finally {
+        clearTimeout(guard);
+        vi.unstubAllEnvs();
+
+        try {
+          // Pre-fix negative control must not leak its hanging fake CLI.
+          process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL");
+        } catch {
+          // Already reaped or never launched.
+        }
+
+        rmSync(directory, { recursive: true, force: true });
+      }
+    },
+    20_000,
+  );
 });
 
 class RecordingCommandRunner implements OutputCommandRunner {

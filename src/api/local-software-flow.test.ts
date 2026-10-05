@@ -88,6 +88,10 @@ describe("local software and QA flow", () => {
       (error) => runnerErrors.push(error),
       1_000,
       notion,
+      1_000,
+      undefined,
+      undefined,
+      { isMerged: async () => false },
     );
 
     store.initializeNotionPolling("2026-04-20T09:00:00.000Z");

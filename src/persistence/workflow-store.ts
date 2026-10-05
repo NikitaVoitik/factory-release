@@ -1,4 +1,5 @@
-import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, exists, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/sqlite-core";
 import { createHash, randomUUID } from "node:crypto";
 import { verifyAttemptCredential } from "../attempt-credential.ts";
 import type { LaunchRequest } from "../dispatcher/local-dispatcher.ts";
@@ -2371,15 +2372,39 @@ export class TaskStore {
   }
 
   getNextPendingNotionStatusUpdate(): NotionStatusUpdateRecord | null {
-    return (
-      this.database
-        .select()
-        .from(notionStatusUpdates)
-        .where(isNull(notionStatusUpdates.deliveredAt))
-        .orderBy(asc(notionStatusUpdates.id))
-        .limit(1)
-        .get() ?? null
-    );
+    return this.getEligibleNotionStatusUpdates()[0] ?? null;
+  }
+
+  getEligibleNotionStatusUpdates(): readonly NotionStatusUpdateRecord[] {
+    // Undelivered rows remain in getPendingNotionStatusUpdates for audit.
+    // Successful QA intent is eligible only while settled and still latest.
+    // Include delivered newer rows so an old success can never resurrect.
+    const newer = alias(notionStatusUpdates, "newer_notion_status");
+
+    const latest = this.database
+      .select({ id: sql<number>`max(${newer.id})` })
+      .from(newer)
+      .where(eq(newer.taskId, notionStatusUpdates.taskId));
+
+    const settled = this.database
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(and(eq(tasks.id, notionStatusUpdates.taskId), eq(tasks.state, "qa_passed")));
+
+    return this.database
+      .select()
+      .from(notionStatusUpdates)
+      .where(
+        and(
+          isNull(notionStatusUpdates.deliveredAt),
+          or(
+            notInArray(notionStatusUpdates.status, ["QA Passed", "In review"]),
+            and(exists(settled), eq(notionStatusUpdates.id, latest)),
+          ),
+        ),
+      )
+      .orderBy(asc(notionStatusUpdates.id))
+      .all();
   }
 
   markNotionStatusUpdateDelivered(id: number): boolean {

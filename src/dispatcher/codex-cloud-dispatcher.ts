@@ -20,6 +20,7 @@ import {
   verifiedCloudPublications,
   verifiedCloudBranchHeads,
   verifiedCloudBranchPublications,
+  requestQaRepairReview,
 } from "./codex-cloud-github.ts";
 
 export interface CodexCloudDispatcherOptions {
@@ -356,6 +357,29 @@ export class CodexCloudDispatcher implements Dispatcher {
 
     if (!result.accepted) {
       this.store.quarantineCloudAttempt(cloud.attemptId);
+
+      return;
+    }
+
+    // Correlate the reserved claim to its queue-creation transition, not a stale
+    // latest QA report or linked PR. Imported failures need no local QA report.
+    const repair = this.store
+      .getTaskHistory(snapshot.task.id)
+      .some(
+        (transition) =>
+          transition.queueEntryId === snapshot.claim.id &&
+          transition.taskVersion === snapshot.claim.taskVersion &&
+          (transition.eventType === "notion.qa_failed" ||
+            (transition.eventType === "software.queued" && transition.fromState === "qa_failed")),
+      );
+
+    if (repair) {
+      // Acceptance is already durable. A crash here may miss a request; completed
+      // work orders are never polled again, and provider failure cannot undo them.
+      for (const publication of publications) {
+        // eslint-disable-next-line no-await-in-loop -- one bounded best-effort request per accepted PR
+        await requestQaRepairReview(this.options.githubExecutable ?? "gh", publication);
+      }
     }
   }
 }

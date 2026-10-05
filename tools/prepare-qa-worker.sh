@@ -14,6 +14,13 @@ Run again to repair prerequisites; dependency installation may replace
 node_modules. Installs OS packages and pinned tools under /opt/product-factory-qa.
 Does not provision credentials or start a job/service.
 
+For a code-only release, add --code-only-from PREPARED_ROOT. The new checkout
+must be a distinct sibling of the currently installed release. This mode
+refuses changed dependency/tool contracts or an active host; it performs no
+downloads, installs, native rebuilds or service changes. Keep the original
+dependency-owning release: the new checkout links its prepared node_modules.
+Use root-managed copies of these tools when invoking them as root.
+
 For explicit service installation after preparation, use
   python3 tools/install-qa-worker-service.py --help
 That separate opt-in command installs the native one-attempt service; --enable
@@ -53,15 +60,19 @@ die() { printf '%s\n' "$1" >&2; exit 1; }
 worker_user=
 factory_root=
 workspace_root=
+code_only_from=
 while (($#)); do
   case "$1" in
     --help|-h) usage; exit 0 ;;
-    --user|--factory-root|--workspace-root)
+    --user|--factory-root|--workspace-root|--code-only-from)
       (($# >= 2)) || die "Missing option value."
       case "$1" in
         --user) worker_user=$2 ;;
         --factory-root) factory_root=$2 ;;
         --workspace-root) workspace_root=$2 ;;
+        --code-only-from)
+          [[ "$2" = /* ]] || die "Supply an absolute code-only baseline."
+          code_only_from=$2 ;;
       esac
       shift 2 ;;
     *) die "Unknown option; use --help." ;;
@@ -69,16 +80,27 @@ while (($#)); do
 done
 [[ -n "$worker_user" && "$factory_root" = /* && "$workspace_root" = /* ]] ||
   die "Supply --user and absolute --factory-root/--workspace-root paths."
+if [[ -z "$code_only_from" && -L "$factory_root/node_modules" ]]; then
+  die "Full preparation refuses shared node_modules; supply a fresh release."
+fi
 [[ "$EUID" -eq 0 ]] || die "Preparation requires root; no changes made."
 [[ "$(uname -m)" = x86_64 ]] || die "Only x86-64 is supported."
 # shellcheck source=/dev/null
 source /etc/os-release
 [[ "$ID" = amzn && "$VERSION_ID" = 2023 ]] || die "Only Amazon Linux 2023 is supported."
+if [[ -n "$code_only_from" ]]; then
+  # Branch before full preparation resolves paths or changes any prerequisites.
+  exec /usr/bin/python3 -I "$(dirname "$0")/prepare-qa-worker-code.py" \
+    --user "$worker_user" --factory-root "$factory_root" \
+    --workspace-root "$workspace_root" --from "$code_only_from"
+fi
 worker_uid=$(id -u -- "$worker_user") || die "Worker user does not exist."
 [[ "$worker_uid" -ne 0 ]] || die "Worker must not run as root."
 worker_home=$(getent passwd "$worker_user" | cut -d: -f6)
 [[ "$worker_home" = /* && -d "$worker_home" ]] || die "Worker needs an existing home directory."
 factory_root=$(realpath -e "$factory_root")
+[[ ! -L "$factory_root/node_modules" ]] ||
+  die "Full preparation refuses shared node_modules; supply a fresh release."
 for file in Dockerfile package.json pnpm-lock.yaml pnpm-workspace.yaml src/worker/reusable-worker-main.ts tools/playwright-mcp.json agents/qa/config.json; do
   [[ -f "$factory_root/$file" ]] || die "Factory checkout is incomplete."
 done

@@ -84,6 +84,10 @@ describe("CoordinatorRunner", () => {
           ),
         fetchTask: async () => input,
       },
+      1_000,
+      undefined,
+      undefined,
+      { isMerged: async () => false },
     );
 
     try {
