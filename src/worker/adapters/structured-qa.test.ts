@@ -174,6 +174,23 @@ describe("CodexStructuredQaAdapter", () => {
       expect(prompt).toContain(
         "The invocation's permissions, tools and completion contracts remain authoritative",
       );
+      // Candidate selection is agent-owned, but must be explicit in the delivered
+      // turn, including staged runtimes and sessions carrying older instructions.
+      expect(prompt).toContain(
+        "Before task-specific checks, select, fetch and check out the task's candidate branches",
+      );
+      expect(prompt).toContain(
+        "Use the QA playbook's candidate source selection steps for this invocation, including resumed sessions",
+      );
+      expect(prompt).toContain("last linked PR per repository");
+      expect(prompt).toContain("branches in related repositories");
+      expect(prompt).toContain("selected branch and full commit SHA");
+      expect(prompt).toContain(
+        "otherwise verify the selected remote branch head and record the PR as unavailable",
+      );
+      expect(prompt).toContain(
+        "A local checkout does not establish what the staging deployment serves",
+      );
       expect(prompt).toContain(
         "Unsupported authentication or request paths are limitations, not scope exclusions",
       );
