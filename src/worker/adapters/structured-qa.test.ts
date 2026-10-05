@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { access, mkdtemp, readFile, rm } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
@@ -18,7 +18,7 @@ describe("CodexStructuredQaAdapter", () => {
   // inherited servers stay enabled; staging loses its authenticated transport.
   // The native CLI owns parsing, without credentials, server startup or model turns.
   it.skipIf(process.env.FACTORY_CODEX_CONFIG_PROOF !== "1").each([
-    { backend: "local", secretsFile: "/synthetic/secrets.env", enabled: false },
+    { backend: "local", secretsFile: undefined, enabled: true },
     { backend: "staging", secretsFile: undefined, enabled: false },
     { backend: "staging", secretsFile: "/synthetic/secrets.env", enabled: true },
   ] as const)(
@@ -68,6 +68,56 @@ describe("CodexStructuredQaAdapter", () => {
       }
     },
   );
+
+  it("enables local HTTP and browser tools with isolated private local credentials, then removes them", async () => {
+    vi.stubEnv("PLAYWRIGHT_MCP_SECRETS_FILE", "/private/staging-secret.env");
+    const runner = new RecordingOutputCommandRunner(passedVerdict());
+    let localFile = "";
+
+    const agent = new CodexStructuredQaAdapter(
+      new RecordingWorkspaceResolver(),
+      new StaticRuntimePolicy(),
+      "QA",
+      "codex",
+      undefined,
+      undefined,
+      { enabled: ["playwright"], disabled: [] },
+      runner,
+      async () => PASSED_JOURNAL,
+      async () => "/artifacts/internal/playwright-mcp.json",
+      [],
+      async (request) => {
+        const override = request.overrides?.find((value) =>
+          value.startsWith("mcp_servers.backend_requests.env.FACTORY_QA_BACKEND_SECRETS_FILE="),
+        );
+
+        localFile = v.parse(
+          v.string(),
+          JSON.parse(override?.split("=").slice(1).join("=") ?? '""'),
+        );
+        const data = await readFile(localFile, "utf8");
+        expect(data).toMatch(/^PRODUCT_LOCAL_QA_PASSWORD=.+\n$/);
+        expect(data).not.toContain("STAGING");
+        expect((await stat(localFile)).mode & 0o777).toBe(0o600);
+        expect(request.overrides).toContain("mcp_servers.backend_requests.enabled=true");
+        expect(request.overrides).toContain(
+          'mcp_servers.backend_requests.env.FACTORY_QA_BACKEND_RUNTIME="local"',
+        );
+        expect(request.overrides).toContain(
+          `mcp_servers.playwright.env.PLAYWRIGHT_MCP_SECRETS_FILE=${JSON.stringify(localFile)}`,
+        );
+        expect(request.prompt).toContain("PRODUCT_LOCAL_QA_PASSWORD");
+        expect(request.prompt).toContain("mcp-oauth");
+        expect(request.prompt).not.toContain(data.trim().split("=")[1]);
+
+        return passedVerdict();
+      },
+    );
+
+    await agent.run({ ...qaInput(), runtimeSelection: { client: "local", backend: "local" } });
+    expect(localFile).not.toBe("");
+    await expect(access(localFile)).rejects.toThrow("ENOENT");
+  });
 
   it("prepares repositories and invokes Codex with QA MCP overrides", async () => {
     vi.stubEnv("PLAYWRIGHT_MCP_SECRETS_FILE", undefined);

@@ -1,4 +1,6 @@
-import { readFile } from "node:fs/promises";
+import { readFile, mkdtemp, writeFile, rm } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import type { QaAgentInput } from "../../dispatcher/local-qa-process-launcher.ts";
@@ -106,35 +108,68 @@ export class CodexStructuredQaAdapter implements QaAgent {
 
     // One captured configuration supplies both the MCP child and the current
     // turn's capability declaration. Codex's filtered shell is not MCP's env.
-    const secretsFile = this.environment.PLAYWRIGHT_MCP_SECRETS_FILE?.trim() || undefined;
+    const local = input.runtimeSelection.backend === "local";
 
-    const backendRequestsConfigured =
-      input.runtimeSelection.backend === "staging" && Boolean(secretsFile);
+    const localSecrets = local
+      ? await mkdtemp(join(tmpdir(), "factory-qa-local-secrets-"))
+      : undefined;
+
+    const secretsFile = localSecrets
+      ? join(localSecrets, "credentials.env")
+      : this.environment.PLAYWRIGHT_MCP_SECRETS_FILE?.trim() || undefined;
+
+    if (localSecrets && secretsFile) {
+      try {
+        await writeFile(
+          secretsFile,
+          `PRODUCT_LOCAL_QA_PASSWORD=Factory_QA_${randomBytes(32).toString("hex")}!\n`,
+          { mode: 0o600 },
+        );
+      } catch (error) {
+        await rm(localSecrets, { recursive: true, force: true });
+        throw error;
+      }
+    }
+
+    const backendRequestsConfigured = Boolean(secretsFile);
 
     const loginBridgeInstructions =
       playwrightConfigPath && secretsFile
-        ? [
-            "Playwright named-secret login bridge: configured.",
-            "This is the authoritative configuration for this turn, superseding earlier setup reports. The factory supplies the secret file to the Playwright MCP server, not to your shell.",
-            "On the authorized staging login form, use browser_fill_form with literal values PRODUCT_STAGING_QA_EMAIL and PRODUCT_STAGING_QA_PASSWORD; MCP substitutes the configured credentials.",
-            "An absent PLAYWRIGHT_MCP_SECRETS_FILE in your shell is not evidence that the MCP login bridge is missing. Do not inspect credentials or read secret files. Verify sign-in through the visible UI.",
-          ].join("\n")
+        ? local
+          ? "Playwright named-secret local login bridge: configured. For isolated local signup/login forms use a synthetic qa-<unique>@example.com email and the literal PRODUCT_LOCAL_QA_PASSWORD. MCP privately substitutes the per-invocation local password. Never use staging credential names locally or read the secret file."
+          : [
+              "Playwright named-secret login bridge: configured.",
+              "This is the authoritative configuration for this turn, superseding earlier setup reports. The factory supplies the secret file to the Playwright MCP server, not to your shell.",
+              "On the authorized staging login form, use browser_fill_form with literal values PRODUCT_STAGING_QA_EMAIL and PRODUCT_STAGING_QA_PASSWORD; MCP substitutes the configured credentials.",
+              "An absent PLAYWRIGHT_MCP_SECRETS_FILE in your shell is not evidence that the MCP login bridge is missing. Do not inspect credentials or read secret files. Verify sign-in through the visible UI.",
+            ].join("\n")
         : "Playwright named-secret login bridge: not configured. Do not submit secret names as literal credentials; report the handoff limitation if fresh sign-in requires credentials.";
 
-    const backendRequestInstructions = backendRequestsConfigured
+    const backendRequestInstructions = local
       ? [
-          "Direct staging backend request tool: configured as backend_requests.backend_request.",
-          'Specify auth: "jwt" | "api-key"; it defaults to jwt. For jwt the tool privately logs in through auth/login/v2 and sends the returned JWT as Authorization: Bearer. For api-key it acquires the key privately and sends only x-api-key to the target, not a login JWT. Your shell does not need credentials, a token, or a key handoff.',
-          "Use paths relative to the supplied API URL, such as auth/profile. Omit email for the shared QA account, or provide the synthetic qa-<unique>@example.com email of an isolated account created by this attempt. Each call signs in freshly so plan changes are reflected in its JWT.",
-          'Specify method, optional JSON body, and optional assertions as {path: ["field", "nestedField"], equals: expectedValue}. The tool returns login/request statuses, response types and assertion matches, not raw response values.',
-          "Require authentication and identity proof appropriate to the chosen auth and affected contract. Use login/request statuses and identity assertions when relevant; GET auth/profile is useful for JWT identity checks, not a mandatory check for every task or proof of public API access.",
-          "For api-key the tool uses GET user/api-key to reuse an existing key and POST only on confirmed key-not-found for an isolated synthetic account. Shared accounts may only reuse existing keys; missing shared keys or attempted shared key mutations are isolation setup limitations. The tool does not rotate an existing key. Receipts include authScheme (JWT Bearer or API Key) and keyAcquisition with status reused, created, denied, or failed, lookupHttpStatus/createHttpStatus when available, and sanitized response details.",
-          'If key creation itself is affected, test it explicitly with {auth:"jwt",method:"POST",path:"user/api-key",email:"qa-<unique>@example.com"} using the isolated account created by this attempt; implicit acquisition is not a substitute for that creation check. Never rotate the shared account key.',
-          "Denied key acquisition is an observable product result with no target request, not proof of the target response. Network or malformed acquisition failures are setup limitations. The HTTP helper does not implement product MCP OAuth; verify affected MCP/OAuth contracts through a supported method or report required verification as blocked.",
-          "The factory records sanitized request receipts in diagnostics/backend-network-requests.jsonl. Use these receipts to substantiate direct backend checks; keep browser checks separate.",
-          "Never retrieve, print, export, or save passwords, JWTs, API keys, cookies, or login response bodies. A tool authentication error is a setup limitation, not a product entitlement result.",
+          "Direct local backend request tool: configured as backend_requests.backend_request for the supplied loopback API URL. It uses an invocation-private local password, never staging credentials.",
+          'Supported auth: "none" for public routes and supported isolated signup; "jwt" for app endpoints; "api-key" for REST and MCP; "mcp-oauth" for the product MCP OAuth authorization-code/S256 PKCE flow. Authenticated calls require email:"qa-<unique>@example.com" for an isolated local account.',
+          'To create an isolated account via the supported product API, call {auth:"none",method:"POST",path:"auth/signup",email:"qa-<unique>@example.com",body:{email:"qa-<unique>@example.com",password:"PRODUCT_LOCAL_QA_PASSWORD",name:"QA"}}. The helper substitutes the password privately. Complete the product email verification flow when required; the helper does not bypass verification or create paid entitlements.',
+          'JWT calls log in through auth/login/v2 internally. API-key calls privately reuse GET user/api-key or POST only on confirmed key-not-found. Test issuance directly with {auth:"jwt",method:"POST",path:"user/api-key",email:"qa-<unique>@example.com"}. Use supported checkout/plan setup and clean up accounts through supported routes.',
+          "For same-credential downgrade checks set reuseCredential:true on BOTH the initial allowed request and subsequent denied request. The helper retains exactly that API key or MCP OAuth token in private process memory and does not reacquire/replace it after the plan change. Receipts identify credentialReused and acquisition statuses. Use unique emails to keep scenarios independent.",
+          'For MCP use path:"mcp", method:"POST", JSON-RPC bodies and reuseCredential:true. Initialize, send notifications/initialized, then exercise tools/list or task-relevant tools/call. The helper privately carries MCP session IDs and parses JSON or matching SSE responses without waiting for an open stream to close. MCP OAuth uses the real product registration, session cookies, authorization redirects and PKCE token exchange; no forged tokens.',
+          'Query parameters belong in query:{limit:2,...}, not path. Responses support assertions:[{path:["result","field"],equals:expected}]. Only status, schema and assertion matches are returned; passwords, keys, tokens, cookies, session IDs and response values remain private.',
+          "The factory records sanitized request receipts in diagnostics/backend-network-requests.jsonl. Reference them for HTTP checks. Account creation/login failures and unavailable product OAuth flows are setup blockers; HTTP 403 from the target with a retained credential is an observable product result. Track and clean up isolated data. Do not invent fixtures or entitlement setters.",
         ].join("\n")
-      : "Direct staging backend request tool: unavailable for this runtime or credential configuration. Never read secret files to replace it.";
+      : backendRequestsConfigured
+        ? [
+            "Direct staging backend request tool: configured as backend_requests.backend_request.",
+            'Specify auth: "jwt" | "api-key"; it defaults to jwt. For jwt the tool privately logs in through auth/login/v2 and sends the returned JWT as Authorization: Bearer. For api-key it acquires the key privately and sends only x-api-key to the target, not a login JWT. Your shell does not need credentials, a token, or a key handoff.',
+            "Use paths relative to the supplied API URL, such as auth/profile. Omit email for the shared QA account, or provide the synthetic qa-<unique>@example.com email of an isolated account created by this attempt. Each call signs in freshly so plan changes are reflected in its JWT.",
+            'Specify method, optional JSON body, and optional assertions as {path: ["field", "nestedField"], equals: expectedValue}. The tool returns login/request statuses, response types and assertion matches, not raw response values.',
+            "Require authentication and identity proof appropriate to the chosen auth and affected contract. Use login/request statuses and identity assertions when relevant; GET auth/profile is useful for JWT identity checks, not a mandatory check for every task or proof of public API access.",
+            "For api-key the tool uses GET user/api-key to reuse an existing key and POST only on confirmed key-not-found for an isolated synthetic account. Shared accounts may only reuse existing keys; missing shared keys or attempted shared key mutations are isolation setup limitations. The tool does not rotate an existing key. Receipts include authScheme (JWT Bearer or API Key) and keyAcquisition with status reused, created, denied, or failed, lookupHttpStatus/createHttpStatus when available, and sanitized response details.",
+            'If key creation itself is affected, test it explicitly with {auth:"jwt",method:"POST",path:"user/api-key",email:"qa-<unique>@example.com"} using the isolated account created by this attempt; implicit acquisition is not a substitute for that creation check. Never rotate the shared account key.',
+            "Denied key acquisition is an observable product result with no target request, not proof of the target response. Network or malformed acquisition failures are setup limitations. The HTTP helper does not implement product MCP OAuth; verify affected MCP/OAuth contracts through a supported method or report required verification as blocked.",
+            "The factory records sanitized request receipts in diagnostics/backend-network-requests.jsonl. Use these receipts to substantiate direct backend checks; keep browser checks separate.",
+            "Never retrieve, print, export, or save passwords, JWTs, API keys, cookies, or login response bodies. A tool authentication error is a setup limitation, not a product entitlement result.",
+          ].join("\n")
+        : "Direct staging backend request tool: unavailable for this runtime or credential configuration. Never read secret files to replace it.";
 
     let report: QaAgentReport;
     let stage: "invocation" | "report" = "invocation";
@@ -169,6 +204,7 @@ export class CodexStructuredQaAdapter implements QaAgent {
             runtime.api.url,
             secretsFile,
             input.artifactDirectory,
+            input.runtimeSelection.backend,
           ),
         ],
       });
@@ -184,6 +220,10 @@ export class CodexStructuredQaAdapter implements QaAgent {
       }
 
       report = createBlockedQaReport(failure.message);
+    } finally {
+      if (localSecrets) {
+        await rm(localSecrets, { recursive: true, force: true });
+      }
     }
 
     const revisions = await this.readRepositoryRevisions(prepared);
@@ -293,6 +333,7 @@ function factoryBackendRequestMcpOverrides(
   apiUrl: string,
   secretsFile: string | undefined,
   artifactDirectory: string,
+  runtime: "local" | "staging",
 ): string[] {
   // Codex validates transport even for disabled entries. Always define our
   // transport, including when the base registry has no backend_requests server.
@@ -309,6 +350,7 @@ function factoryBackendRequestMcpOverrides(
     "mcp_servers.backend_requests.enabled=true",
     ...transport,
     'mcp_servers.backend_requests.default_tools_approval_mode="approve"',
+    `mcp_servers.backend_requests.env.FACTORY_QA_BACKEND_RUNTIME=${JSON.stringify(runtime)}`,
     `mcp_servers.backend_requests.env.FACTORY_QA_BACKEND_URL=${JSON.stringify(apiUrl)}`,
     `mcp_servers.backend_requests.env.FACTORY_QA_BACKEND_SECRETS_FILE=${JSON.stringify(secretsFile)}`,
     `mcp_servers.backend_requests.env.FACTORY_QA_BACKEND_EVIDENCE_DIR=${JSON.stringify(artifactDirectory)}`,

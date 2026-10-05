@@ -22,7 +22,10 @@ When a broad repository check fails, compare it with clean `origin/main` and dis
 - Establish isolated accounts' plans through supported setup: staging Stripe test-mode checkout, or a repository-documented supported API when available. Do not invent fixtures, entitlement setters or seed endpoints.
 - API plan setup does not establish Stripe checkout behavior; checkout requires evidence from the checkout flow.
 - In local/staging **Stripe test mode**, use card `4242 4242 4242 4242`, a future expiration date and any three-digit CVC. Never use test card data in production/live checkout.
-- For local account setup, create an isolated account through the product's supported signup and verification flow. Staging credentials belong only to authorized staging forms.
+- For local account setup, create an isolated account through the product's supported signup and verification flow. Use a unique `qa-<unique>@example.com` email and the factory's named `PRODUCT_LOCAL_QA_PASSWORD` in supported HTTP signup or local browser forms. The helper privately substitutes a local password; staging credentials belong only to authorized staging forms. Verification and paid plans still require supported product flows.
+- The local `backend_requests.backend_request` tool supports public HTTP (`auth: "none"`), app JWT, API-key REST/MCP, and product MCP OAuth (`auth: "mcp-oauth"`). Paths are relative to the supplied loopback API URL; send query parameters in `query` and response checks in `assertions`. Never supply raw credentials or custom authentication headers.
+- To verify revocation after a plan change, use `reuseCredential: true` on both the initial allowed request and subsequent denied request. The tool retains that exact key or OAuth token privately; inspect `credentialReused` and the target response rather than treating a failed key lookup as proof of endpoint denial.
+- For local MCP, initialize, send `notifications/initialized`, then exercise the affected tools using `path: "mcp"`, `method: "POST"`, JSON-RPC bodies and retained credentials. The helper carries sessions and reads matching JSON/SSE responses. OAuth uses the real registration, session-cookie authorization and PKCE exchange; do not sign fabricated tokens. HTTP-helper evidence does not establish UI behavior.
 
 ## Verification interfaces
 
