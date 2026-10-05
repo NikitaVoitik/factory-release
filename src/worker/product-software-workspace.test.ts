@@ -14,7 +14,7 @@ import type { PreparedRepository, SourceRepository } from "./git-repository.ts";
 
 describe("ProductSoftwareWorkspace", () => {
   it.each(["implementing", "qa_failed"] as const)(
-    "prepares %s on the stable task branch, ignoring multiple historical PR targets",
+    "prepares %s on each original linked PR branch instead of a new task branch",
     async (state) => {
       const repositories = recordingRepositories();
 
@@ -33,9 +33,9 @@ describe("ProductSoftwareWorkspace", () => {
           url: "https://github.com/example-org/client/pull/41",
         },
         {
-          repository: "client",
-          branch: "latest-client",
-          url: "https://github.com/example-org/client/pull/42",
+          repository: "server",
+          branch: "original-server",
+          url: "https://github.com/example-org/server/pull/42",
         },
       ]);
 
@@ -46,9 +46,21 @@ describe("ProductSoftwareWorkspace", () => {
 
       expect(Object.keys(prepared.repositories)).toEqual(SOFTWARE_REPOSITORIES);
       expect(repositories.client.prepareRequests).toEqual([
-        { taskId: "change-products-task-1", pullRequestBranch: null, pullRequestUrl: undefined },
+        {
+          taskId: "change-products",
+          pullRequestBranch: "older-client",
+          pullRequestUrl: "https://github.com/example-org/client/pull/41",
+          createNewBranch: false,
+        },
       ]);
-      expect(repositories.server.prepareRequests).toEqual(repositories.client.prepareRequests);
+      expect(repositories.server.prepareRequests).toEqual([
+        {
+          taskId: "change-products",
+          pullRequestBranch: "original-server",
+          pullRequestUrl: "https://github.com/example-org/server/pull/42",
+          createNewBranch: false,
+        },
+      ]);
       expect(SOFTWARE_REPOSITORIES.map((name) => prepared.repositories[name].head)).toEqual(
         SOFTWARE_REPOSITORIES.map(() => "base"),
       );
@@ -163,6 +175,7 @@ class RecordingRepository implements SourceRepository {
     readonly taskId: string;
     readonly pullRequestBranch: string | null;
     readonly pullRequestUrl?: string;
+    readonly createNewBranch: boolean;
   }[] = [];
 
   constructor(private readonly path: string) {}
@@ -171,8 +184,9 @@ class RecordingRepository implements SourceRepository {
     taskId: string,
     pullRequestBranch: string | null,
     pullRequestUrl?: string,
+    createNewBranch = false,
   ): Promise<PreparedRepository> {
-    this.prepareRequests.push({ taskId, pullRequestBranch, pullRequestUrl });
+    this.prepareRequests.push({ taskId, pullRequestBranch, pullRequestUrl, createNewBranch });
 
     return { branch: pullRequestBranch ?? "factory/task-1", path: this.path };
   }

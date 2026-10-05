@@ -377,8 +377,9 @@ if (process.argv[3] === "list") {
     await writeFile(
       gh,
       `#!/usr/bin/env node
-if (process.argv[2] !== "api" || !process.argv.at(-1).includes("/pulls?state=open&head=")) process.exit(2);
-process.stdout.write(JSON.stringify([[]]));
+if (process.argv[2] !== "api") process.exit(2);
+const pr={html_url:"https://github.com/example-org/client/pull/91",state:"closed",head:{ref:"feature/evidence-task",sha:"${"a".repeat(40)}",repo:{full_name:"example-org/client"}},base:{repo:{full_name:"example-org/client"}}};
+process.stdout.write(JSON.stringify(process.argv.at(-1).includes("?") ? [[]] : pr));
 `,
     );
     await chmod(gh, 0o700);

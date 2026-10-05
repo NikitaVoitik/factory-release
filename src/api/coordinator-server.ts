@@ -14,6 +14,7 @@ import type {
 import type { Task } from "../task.ts";
 import { PULL_REQUEST_REFERENCE_SCHEMA, TASK_INPUT_SCHEMA } from "../tasks/task-input.ts";
 import { taskBranch } from "../worker/git-repository.ts";
+import { softwareRepositoryTarget, type SoftwareTarget } from "../worker/software-target.ts";
 import type { QaEvidenceVerifier } from "../worker/qa-evidence-verifier.ts";
 import { parseQaReport } from "../worker/qa-report.ts";
 
@@ -122,7 +123,13 @@ export async function handleRequest(
 
       const attemptResult =
         softwareResult.outcome === "prepped"
-          ? await decodeSoftwarePublication(request, softwareResult.taskId)
+          ? await decodeSoftwarePublication(
+              request,
+              store.getSoftwarePublicationTarget(softwareResult.attemptId) ?? {
+                branch: taskBranch(softwareResult.taskId),
+                repositories: [],
+              },
+            )
           : { success: true as const, output: { outcome: "failed" as const } };
 
       if (!attemptResult.success) {
@@ -170,7 +177,13 @@ export async function handleRequest(
         return;
       }
 
-      const publication = await decodePublication(request, publicationResult.taskId);
+      const publication = await decodePublication(
+        request,
+        store.getSoftwarePublicationTarget(publicationResult.attemptId) ?? {
+          branch: taskBranch(publicationResult.taskId),
+          repositories: [],
+        },
+      );
 
       if (!publication) {
         sendJson(response, 400, { error: "invalid_software_publication" });
@@ -506,7 +519,7 @@ function decodeNotionImportBody(body: string) {
   );
 }
 
-async function decodeSoftwarePublication(request: IncomingMessage, taskId: string) {
+async function decodeSoftwarePublication(request: IncomingMessage, target: SoftwareTarget) {
   if (!request.headers["content-type"]?.startsWith("application/json")) {
     return { success: false as const };
   }
@@ -519,7 +532,9 @@ async function decodeSoftwarePublication(request: IncomingMessage, taskId: strin
             v.pipe(
               PULL_REQUEST_REFERENCE_SCHEMA,
               v.check(
-                (publication) => publication.branch === taskBranch(taskId),
+                (publication) =>
+                  publication.branch ===
+                  softwareRepositoryTarget(target, publication.repository).branch,
                 "Publication branch must match the task",
               ),
             ),
@@ -544,7 +559,7 @@ async function decodeSoftwarePublication(request: IncomingMessage, taskId: strin
   }
 }
 
-async function decodePublication(request: IncomingMessage, taskId: string) {
+async function decodePublication(request: IncomingMessage, target: SoftwareTarget) {
   if (!request.headers["content-type"]?.startsWith("application/json")) {
     return null;
   }
@@ -554,7 +569,8 @@ async function decodePublication(request: IncomingMessage, taskId: string) {
       v.pipe(
         PULL_REQUEST_REFERENCE_SCHEMA,
         v.check(
-          (publication) => publication.branch === taskBranch(taskId),
+          (publication) =>
+            publication.branch === softwareRepositoryTarget(target, publication.repository).branch,
           "Publication branch must match the task",
         ),
       ),

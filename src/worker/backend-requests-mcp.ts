@@ -11,6 +11,7 @@ import { isDeepStrictEqual } from "node:util";
 import { parse } from "dotenv";
 import * as v from "valibot";
 import { null_ as nullSchema } from "valibot";
+import { localMcpOAuth, OAuthFailure, type OAuthAcquisitionReceipt } from "./backend-oauth.ts";
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
@@ -21,10 +22,12 @@ type Receipt = {
   finishedAt?: string;
   method?: string;
   path?: string;
-  authScheme: "JWT Bearer" | "API Key";
+  authScheme: "JWT Bearer" | "API Key" | "MCP OAuth" | "None";
+  credentialReused?: boolean;
+  oauthAcquisition?: OAuthAcquisitionReceipt;
   loginHttpStatus?: number;
   keyAcquisition?: {
-    status: "reused" | "created" | "denied" | "failed";
+    status: "reused" | "created" | "denied" | "failed" | "retained";
     lookupHttpStatus?: number;
     createHttpStatus?: number;
     response?: { status: number; contentType: string; schema: Json };
@@ -42,6 +45,12 @@ const METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] as const;
 
 const DEFAULT_EMAIL = "PRODUCT_STAGING_QA_EMAIL";
 
+const LOCAL_PASSWORD = "PRODUCT_LOCAL_QA_PASSWORD";
+
+const retainedCredentials = new Map<string, string>();
+
+const mcpSessions = new Map<string, string>();
+
 const SENSITIVE_KEY =
   /password|passwd|secret|token|credential|authorization|cookie|api.?key|private.?key|session/i;
 
@@ -57,7 +66,7 @@ const JSON_SCHEMA: v.GenericSchema<unknown, Json> = v.lazy(() =>
 );
 
 const INPUT_SCHEMA = v.strictObject({
-  auth: v.optional(v.picklist(["jwt", "api-key"]), "jwt"),
+  auth: v.optional(v.picklist(["jwt", "api-key", "none", "mcp-oauth"]), "jwt"),
   email: v.optional(
     v.union([
       v.literal(DEFAULT_EMAIL),
@@ -68,6 +77,21 @@ const INPUT_SCHEMA = v.strictObject({
   method: v.optional(v.picklist(METHODS), "GET"),
   path: v.pipe(v.string(), v.maxLength(512), v.regex(/^[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*\/?$/)),
   body: v.optional(JSON_SCHEMA),
+  reuseCredential: v.optional(v.boolean(), false),
+  query: v.optional(
+    v.pipe(
+      v.record(
+        v.pipe(v.string(), v.check(safeKey)),
+        v.union([
+          v.pipe(v.string(), v.maxLength(512)),
+          v.pipe(v.number(), v.finite()),
+          v.boolean(),
+        ]),
+      ),
+      v.check((value) => Object.keys(value).length <= 32),
+    ),
+    {},
+  ),
   assertions: v.optional(
     v.pipe(
       v.array(
@@ -114,7 +138,7 @@ const LOGIN_SCHEMA = v.object({
 
 type Input = v.InferOutput<typeof INPUT_SCHEMA>;
 
-type Configuration = { base: URL; secrets: string; evidence: string };
+type Configuration = { base: URL; secrets: string; evidence: string; runtime: "local" | "staging" };
 
 type McpResult =
   | {
@@ -238,12 +262,16 @@ function validateJson(value: Json, depth = 0, budget = { nodes: 0 }): void {
   }
 }
 
-function requestPath(value: string): string {
+function requestPath(value: string, runtime: Configuration["runtime"]): string {
   const segments = value.toLowerCase().split("/");
   const compact = segments.map((part) => part.replace(/[-_]/g, ""));
 
   if (
-    compact.includes("mcp") ||
+    (compact.includes("mcp") && runtime !== "local") ||
+    (runtime === "local" &&
+      compact.some((part) =>
+        ["register", "authorize", "token", "callback", "revoke"].includes(part),
+      )) ||
     (compact.includes("auth") && compact.some((part) => /login|token|refresh/.test(part)))
   ) {
     fail("restricted_path");
@@ -265,7 +293,7 @@ function requireIsolatedKeyMutation(args: Input, sharedEmail: string): void {
   }
 }
 
-function input(value: Json | undefined): Input {
+function input(value: Json | undefined, config: Configuration): Input {
   const parsed = v.safeParse(INPUT_SCHEMA, value);
 
   if (!parsed.success) {
@@ -273,7 +301,24 @@ function input(value: Json | undefined): Input {
   }
 
   const args = parsed.output;
-  args.path = requestPath(args.path);
+  args.path = requestPath(args.path, config.runtime);
+
+  if (config.runtime !== "local" && ["none", "mcp-oauth"].includes(args.auth)) {
+    fail("local_runtime_required");
+  }
+
+  if (config.runtime === "local" && args.auth !== "none" && args.email === DEFAULT_EMAIL) {
+    fail("isolated_account_required");
+  }
+
+  if (args.reuseCredential && !["api-key", "mcp-oauth"].includes(args.auth)) {
+    fail("invalid_arguments");
+  }
+
+  if (args.path.split("/").includes("mcp") && args.auth === "jwt") {
+    fail("mcp_auth_required");
+  }
+
   requireIsolatedKeyMutation(args, DEFAULT_EMAIL);
 
   if (args.body !== undefined) {
@@ -281,7 +326,23 @@ function input(value: Json | undefined): Input {
       fail("body_forbidden");
     }
 
-    validateJson(args.body);
+    if (args.path === "auth/signup" && config.runtime === "local") {
+      if (
+        args.auth !== "none" ||
+        args.method !== "POST" ||
+        !object(args.body) ||
+        args.email === DEFAULT_EMAIL ||
+        args.body.email !== args.email ||
+        args.body.password !== LOCAL_PASSWORD
+      ) {
+        fail("isolated_signup_required");
+      }
+
+      const { password: _password, ...publicBody } = args.body;
+      validateJson(publicBody);
+    } else {
+      validateJson(args.body);
+    }
   }
 
   for (const assertion of args.assertions) {
@@ -296,6 +357,7 @@ function configuration(): Configuration {
     const raw = process.env.FACTORY_QA_BACKEND_URL;
     const secrets = process.env.FACTORY_QA_BACKEND_SECRETS_FILE;
     const evidence = process.env.FACTORY_QA_BACKEND_EVIDENCE_DIR;
+    const runtime = process.env.FACTORY_QA_BACKEND_RUNTIME ?? "staging";
 
     if (!raw || !secrets || !evidence) {
       fail("configuration_unavailable");
@@ -304,7 +366,11 @@ function configuration(): Configuration {
     const base = new URL(raw);
 
     if (
-      base.protocol !== "https:" ||
+      !["local", "staging"].includes(runtime) ||
+      (runtime === "local"
+        ? !["http:", "https:"].includes(base.protocol) ||
+          !["127.0.0.1", "localhost", "[::1]"].includes(base.hostname)
+        : base.protocol !== "https:") ||
       base.username ||
       base.password ||
       base.search ||
@@ -321,7 +387,7 @@ function configuration(): Configuration {
     // that declare a version; ordinary auth routes must retain the configured root.
     base.pathname = `${base.pathname.replace(/\/+$/, "")}/`;
 
-    return { base, secrets, evidence };
+    return { base, secrets, evidence, runtime: runtime === "local" ? "local" : "staging" };
   } catch {
     return fail("configuration_unavailable");
   }
@@ -337,7 +403,10 @@ function resolvePath(base: URL, path: string): URL {
   return url;
 }
 
-async function credentials(file: string): Promise<{ email: string; password: string }> {
+async function credentials(
+  file: string,
+  runtime: Configuration["runtime"],
+): Promise<{ email: string; password: string }> {
   let handle;
 
   try {
@@ -371,8 +440,10 @@ async function credentials(file: string): Promise<{ email: string; password: str
     }
 
     const values = parse(buffer.subarray(0, bytesRead));
-    const email = values.PRODUCT_STAGING_QA_EMAIL;
-    const password = values.PRODUCT_STAGING_QA_PASSWORD;
+    const email = runtime === "local" ? DEFAULT_EMAIL : values.PRODUCT_STAGING_QA_EMAIL;
+
+    const password =
+      runtime === "local" ? values.PRODUCT_LOCAL_QA_PASSWORD : values.PRODUCT_STAGING_QA_PASSWORD;
 
     if (!email || !password) {
       fail("credentials_unavailable");
@@ -422,9 +493,13 @@ async function responseText(response: Response): Promise<string> {
 function contentType(response: Response): string {
   const mime = response.headers.get("content-type")?.split(";")[0].trim();
 
-  return ["application/json", "application/problem+json", "text/plain", "text/html"].includes(
-    mime ?? "",
-  )
+  return [
+    "application/json",
+    "application/problem+json",
+    "text/plain",
+    "text/html",
+    "text/event-stream",
+  ].includes(mime ?? "")
     ? (mime ?? "other")
     : "other";
 }
@@ -526,10 +601,18 @@ async function appendEvidence(directory: string, receipt: Receipt): Promise<void
 async function responsePayload(
   response: Response,
   summary: { status: number; contentType: string; schema: Json },
+  requestId?: Json,
 ): Promise<Json | undefined> {
   if (response.status >= 300 && response.status < 400) {
     await response.body?.cancel();
     fail("redirect_forbidden");
+  }
+
+  if (summary.contentType === "text/event-stream") {
+    const payload = await streamPayload(response, requestId);
+    summary.schema = schema(payload);
+
+    return payload;
   }
 
   const text = await responseText(response);
@@ -606,6 +689,156 @@ async function accountKey(
   return payload["x-api-key"];
 }
 
+async function streamPayload(response: Response, requestId: Json | undefined): Promise<Json> {
+  if (!response.body) {
+    fail("stream_response_missing");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let pending = "";
+  let length = 0;
+
+  try {
+    for (;;) {
+      // eslint-disable-next-line no-await-in-loop -- Bound and consume the stream until the matching JSON-RPC response, never await connection closure.
+      const { done, value } = await reader.read();
+
+      if (value) {
+        length += value.byteLength;
+      }
+
+      if (length > RESPONSE_LIMIT) {
+        fail("response_too_large");
+      }
+
+      pending += decoder.decode(value, { stream: !done }).replace(/\r\n/g, "\n");
+      let separator: number;
+
+      // eslint-disable-next-line no-unmodified-loop-condition -- Pending is consumed each iteration, including the final unterminated frame.
+      while ((separator = pending.indexOf("\n\n")) !== -1 || (done && pending.length)) {
+        const eventFrame = separator === -1 ? pending : pending.slice(0, separator);
+        pending = separator === -1 ? "" : pending.slice(separator + 2);
+
+        const text = eventFrame
+          .split("\n")
+          .flatMap((line) => (line.startsWith("data:") ? [line.slice(5).replace(/^ /, "")] : []))
+          .join("\n");
+
+        if (!text) {
+          continue;
+        }
+
+        const payload = parseJson(text, "invalid_response_json");
+
+        if (requestId === undefined || (object(payload) && payload.id === requestId)) {
+          return payload;
+        }
+      }
+
+      if (done) {
+        fail("stream_response_missing");
+      }
+    }
+  } finally {
+    await reader.cancel();
+  }
+}
+
+async function requestHeaders(
+  config: Configuration,
+  args: Input,
+  receipt: Receipt,
+  signal: AbortSignal,
+  identity: string,
+): Promise<Headers> {
+  const headers = new Headers();
+
+  if (args.auth === "none") {
+    return headers;
+  }
+
+  const installed = await credentials(config.secrets, config.runtime);
+  requireIsolatedKeyMutation(args, installed.email);
+
+  const cached = args.reuseCredential ? retainedCredentials.get(identity) : undefined;
+
+  if (args.reuseCredential) {
+    receipt.credentialReused = Boolean(cached);
+  }
+
+  if (cached) {
+    if (args.auth === "api-key") {
+      headers.set("x-api-key", cached);
+      receipt.keyAcquisition = { status: "retained" };
+    } else {
+      headers.set("Authorization", `Bearer ${cached}`);
+    }
+
+    return headers;
+  }
+
+  const login = await fetch(resolvePath(config.base, "auth/login/v2"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      email: args.email === DEFAULT_EMAIL ? installed.email : args.email,
+      password: installed.password,
+    }),
+    redirect: "manual",
+    signal,
+  });
+
+  receipt.loginHttpStatus = login.status;
+
+  if (!login.ok) {
+    await login.body?.cancel();
+    fail("login_failed");
+  }
+
+  const loginResult = v.safeParse(
+    LOGIN_SCHEMA,
+    parseJson(await responseText(login), "login_failed"),
+  );
+
+  if (!loginResult.success) {
+    fail("login_failed");
+  }
+
+  let credential: string | undefined;
+
+  if (args.auth === "api-key") {
+    credential = await accountKey(
+      config,
+      loginResult.output.accessToken,
+      signal,
+      receipt,
+      args.email !== DEFAULT_EMAIL && args.email !== installed.email,
+    );
+
+    if (credential !== undefined) {
+      headers.set("x-api-key", credential);
+    }
+  } else if (args.auth === "mcp-oauth") {
+    const acquisition: OAuthAcquisitionReceipt = {};
+    receipt.oauthAcquisition = acquisition;
+    credential = await localMcpOAuth(config.base, login.headers, signal, acquisition, responseText);
+    headers.set("Authorization", `Bearer ${credential}`);
+  } else {
+    headers.set("Authorization", `Bearer ${loginResult.output.accessToken}`);
+  }
+
+  if (args.reuseCredential && credential) {
+    if (retainedCredentials.size >= 64 && !retainedCredentials.has(identity)) {
+      fail("credential_limit");
+    }
+
+    retainedCredentials.set(identity, credential);
+  }
+
+  return headers;
+}
+
 async function backendRequest(argumentsValue: Json | undefined): Promise<Receipt> {
   const receipt: Receipt = {
     startedAt: new Date().toISOString(),
@@ -617,63 +850,47 @@ async function backendRequest(argumentsValue: Json | undefined): Promise<Receipt
   try {
     const config = configuration();
     evidenceDirectory = config.evidence;
-    const args = input(argumentsValue);
-    receipt.authScheme = args.auth === "api-key" ? "API Key" : "JWT Bearer";
+    const args = input(argumentsValue, config);
+    receipt.authScheme =
+      args.auth === "api-key"
+        ? "API Key"
+        : args.auth === "mcp-oauth"
+          ? "MCP OAuth"
+          : args.auth === "none"
+            ? "None"
+            : "JWT Bearer";
     receipt.method = args.method;
     receipt.path = args.path;
-    const installed = await credentials(config.secrets);
-    requireIsolatedKeyMutation(args, installed.email);
-
     const signal = AbortSignal.timeout(20_000);
+    const identity = `${config.base.href}|${args.email}|${args.auth}`;
+    const headers = await requestHeaders(config, args, receipt, signal, identity);
+    let body = args.body;
 
-    const login = await fetch(resolvePath(config.base, "auth/login/v2"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        email: args.email === DEFAULT_EMAIL ? installed.email : args.email,
-        password: installed.password,
-      }),
-      redirect: "manual",
-      signal,
-    });
-
-    receipt.loginHttpStatus = login.status;
-
-    if (!login.ok) {
-      await login.body?.cancel();
-      fail("login_failed");
+    if (args.path === "auth/signup" && object(body) && config.runtime === "local") {
+      const installed = await credentials(config.secrets, config.runtime);
+      body = { ...body, password: installed.password };
     }
 
-    const loginResult = v.safeParse(
-      LOGIN_SCHEMA,
-      parseJson(await responseText(login), "login_failed"),
-    );
+    const isMcp = args.path.split("/").includes("mcp");
 
-    if (!loginResult.success) {
-      fail("login_failed");
-    }
+    if (isMcp) {
+      headers.set("Accept", "application/json, text/event-stream");
+      headers.set("MCP-Protocol-Version", "2025-03-26");
 
-    const headers = new Headers();
-
-    if (args.auth === "api-key") {
-      const key = await accountKey(
-        config,
-        loginResult.output.accessToken,
-        signal,
-        receipt,
-        args.email !== DEFAULT_EMAIL && args.email !== installed.email,
-      );
-
-      if (key !== undefined) {
-        headers.set("x-api-key", key);
+      if (object(body) && body.method === "initialize") {
+        mcpSessions.delete(identity);
       }
-    } else {
-      headers.set("Authorization", `Bearer ${loginResult.output.accessToken}`);
+
+      const session = mcpSessions.get(identity);
+
+      if (session) {
+        headers.set("Mcp-Session-Id", session);
+      }
     }
 
     // A denied acquisition still finishes through the common receipt writer,
     // but cannot fall back to JWT on the public route.
-    if (args.auth === "jwt" || headers.has("x-api-key")) {
+    if (args.auth === "none" || headers.has("Authorization") || headers.has("x-api-key")) {
       const request: RequestInit = {
         method: args.method,
         headers,
@@ -681,12 +898,27 @@ async function backendRequest(argumentsValue: Json | undefined): Promise<Receipt
         signal,
       };
 
-      if (args.body !== undefined) {
+      if (body !== undefined) {
         headers.set("Content-Type", "application/json");
-        request.body = JSON.stringify(args.body);
+        request.body = JSON.stringify(body);
       }
 
-      const response = await fetch(resolvePath(config.base, args.path), request);
+      const target = resolvePath(config.base, args.path);
+
+      for (const [name, value] of Object.entries(args.query)) {
+        target.searchParams.set(name, String(value));
+      }
+
+      const response = await fetch(target, request);
+      const session = response.headers.get("mcp-session-id");
+
+      if (isMcp && response.ok && session && /^[A-Za-z0-9._:-]{1,256}$/.test(session)) {
+        if (mcpSessions.size >= 64 && !mcpSessions.has(identity)) {
+          fail("session_limit");
+        }
+
+        mcpSessions.set(identity, session);
+      }
 
       receipt.response = {
         status: response.status,
@@ -694,7 +926,12 @@ async function backendRequest(argumentsValue: Json | undefined): Promise<Receipt
         schema: { type: "unavailable" },
       };
 
-      const payload = await responsePayload(response, receipt.response);
+      const payload = await responsePayload(
+        response,
+        receipt.response,
+        object(body) ? body.id : undefined,
+      );
+
       receipt.assertions = args.assertions.map((assertion, index) => {
         const actual = assertionValue(payload, assertion.path);
 
@@ -707,7 +944,8 @@ async function backendRequest(argumentsValue: Json | undefined): Promise<Receipt
       });
     }
   } catch (error) {
-    receipt.error = error instanceof SafeFailure ? error.code : "request_failed";
+    receipt.error =
+      error instanceof SafeFailure || error instanceof OAuthFailure ? error.code : "request_failed";
   }
 
   receipt.finishedAt = new Date().toISOString();
@@ -726,7 +964,7 @@ async function backendRequest(argumentsValue: Json | undefined): Promise<Receipt
 const TOOL = {
   name: "backend_request",
   description:
-    "Fresh staging login and one backend HTTP request using jwt (default) or api-key. API-key auth privately retrieves the account key via GET user/api-key and creates via POST only when absent and an isolated email is selected; never overwrites. Shared-account key mutation is forbidden. To check creation directly, use jwt, POST user/api-key with an isolated qa-<unique>@example.com email. Public versioned routes include api/v1/board. Paths are relative to the configured staging API base; no queries, custom headers, credential controls or product MCP. Returns status, types and assertion outcomes, never response values or credentials. Clean up isolated test data.",
+    "Fresh staging login and one backend HTTP request using jwt (default) or api-key. API-key auth privately retrieves the account key via GET user/api-key and creates via POST only when absent and an isolated email is selected; never overwrites. Shared-account key mutation is forbidden. To check creation directly, use jwt, POST user/api-key with an isolated qa-<unique>@example.com email. Public versioned routes include api/v1/board. Paths are relative to the configured API base. Local mode supports private signup using PRODUCT_LOCAL_QA_PASSWORD, none/jwt/api-key/mcp-oauth authentication, MCP JSON/SSE sessions and PKCE OAuth. Set reuseCredential=true to retain exactly the same key or MCP OAuth token across plan changes. Query parameters are separate from path. No custom headers or raw credentials. Returns status, types and assertion outcomes, never response values or credentials. Clean up isolated test data.",
   inputSchema: {
     type: "object",
     additionalProperties: false,
@@ -741,6 +979,8 @@ const TOOL = {
       method: { type: "string", enum: METHODS, default: "GET" },
       path: { type: "string" },
       body: {},
+      query: { type: "object", additionalProperties: { type: ["string", "number", "boolean"] } },
+      reuseCredential: { type: "boolean", default: false },
       assertions: {
         type: "array",
         maxItems: 32,
@@ -806,7 +1046,24 @@ async function frame(line: Buffer): Promise<void> {
   } else if (message.method === "ping") {
     result = {};
   } else if (message.method === "tools/list") {
-    result = { tools: [TOOL] };
+    const local = process.env.FACTORY_QA_BACKEND_RUNTIME === "local";
+    result = {
+      tools: [
+        {
+          ...TOOL,
+          inputSchema: {
+            ...TOOL.inputSchema,
+            properties: {
+              ...TOOL.inputSchema.properties,
+              auth: {
+                ...TOOL.inputSchema.properties.auth,
+                enum: local ? ["none", "jwt", "api-key", "mcp-oauth"] : ["jwt", "api-key"],
+              },
+            },
+          },
+        },
+      ],
+    };
   } else if (message.method === "tools/call") {
     const call = v.safeParse(CALL_SCHEMA, params);
 

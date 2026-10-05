@@ -166,7 +166,7 @@ process.stdin.on("end", () => {
     await writeFile(
       gh,
       `#!/usr/bin/env node
-if (process.argv.at(-1).includes("?")) { process.stdout.write("[[]]"); process.exit(0); }
+if (process.argv.at(-1).includes("?")) { process.stdout.write(process.argv.at(-1).includes("repos/example-org/client/") && decodeURIComponent(process.argv.at(-1)).includes("feature/role-task") ? JSON.stringify([[{html_url:"https://github.com/example-org/client/pull/41",state:"open",head:{ref:"feature/role-task",sha:"${"a".repeat(40)}",repo:{full_name:"example-org/client"}},base:{repo:{full_name:"example-org/client"}}}]]) : "[[]]"); process.exit(0); }
 process.stdout.write(JSON.stringify({html_url:"https://github.com/example-org/client/pull/41",state:"open",head:{ref:"feature/role-task",sha:"${"a".repeat(40)}",repo:{full_name:"example-org/client"}},base:{repo:{full_name:"example-org/client"}}}));
 `,
     );
@@ -395,7 +395,7 @@ process.stdout.write(JSON.stringify([entries[endpoint.split("/")[2]] ?? []]));
     }
 
     expect(restarted.getCloudAttempt(second.attemptId)?.status).toBe("submitted");
-    const branch = "factory/cross-repo-synthetic-task-confirmed";
+    const branch = "feat/cross-repo-synthetic-task";
     await writeFile(
       listPath,
       JSON.stringify({
@@ -413,6 +413,7 @@ process.stdout.write(JSON.stringify([entries[endpoint.split("/")[2]] ?? []]));
 
     const pr = (repository: string, number: number) => ({
       html_url: `https://github.com/example-org/${repository}/pull/${number}`,
+      body: "Factory task: confirmed",
       state: "open",
       head: { ref: branch, sha: "a".repeat(40), repo: { full_name: `example-org/${repository}` } },
       base: { repo: { full_name: `example-org/${repository}` } },

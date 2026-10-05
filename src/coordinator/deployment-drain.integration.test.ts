@@ -287,7 +287,7 @@ if (!fs.existsSync(path)) {
 }
 const branch = fs.readFileSync(path, "utf8");
 const repo = process.argv.at(-1).split("/")[2];
-process.stdout.write(JSON.stringify([[{ html_url: "https://github.com/example-org/" + repo + "/pull/1", state: "open", head: { ref: branch, sha: "${"a".repeat(40)}", repo: { full_name: "example-org/" + repo } }, base: { repo: { full_name: "example-org/" + repo } } }]]));
+process.stdout.write(JSON.stringify([[{ html_url: "https://github.com/example-org/" + repo + "/pull/1", state: "open", body: "Factory task: cloud", head: { ref: branch, sha: "${"a".repeat(40)}", repo: { full_name: "example-org/" + repo } }, base: { repo: { full_name: "example-org/" + repo } } }]]));
 `,
   );
   await chmod(cli, 0o700);

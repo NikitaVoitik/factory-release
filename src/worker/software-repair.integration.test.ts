@@ -25,7 +25,7 @@ it.each([
   const wrongRepository = scenario === "wrong-repository";
   const unavailableObservation = scenario === "unavailable-pr-observation";
   const ambiguousObservation = scenario === "ambiguous-pr-observation";
-  const branch = "factory/qa-fix-task-1";
+  const branch = "feature/original-task";
   const root = await mkdtemp(join(tmpdir(), "factory-repair-git-"));
   const git = new SpawnCommandRunner();
   const remote = join(root, "remote.git");

@@ -1,28 +1,81 @@
 import type { LaunchRequest } from "../dispatcher/local-dispatcher.ts";
-import { taskBranch } from "./git-repository.ts";
+import { SOFTWARE_REPOSITORIES, type SoftwareRepositoryName } from "../tasks/repositories.ts";
 
 export interface SoftwareTarget {
   readonly branch: string;
+  readonly taskId?: string;
+  readonly repositories: readonly {
+    readonly repository: SoftwareRepositoryName;
+    readonly branch: string;
+    readonly pullRequestUrl?: string;
+  }[];
 }
 
-/** Task identity selects publication; historical PRs are context, not deliverables. */
-export function softwareTarget(request: Pick<LaunchRequest, "task">): SoftwareTarget {
-  const { task } = request;
+/** Original linked PRs own their branch; immutable old reservations retain their target. */
+export function softwareTarget(request: {
+  readonly task: Pick<LaunchRequest["task"], "id" | "title" | "pullRequests" | "taskTypes">;
+  readonly softwareBranch?: string;
+}): SoftwareTarget {
+  if (request.softwareBranch?.startsWith("factory/")) {
+    return { branch: request.softwareBranch, repositories: [] };
+  }
 
-  const title = task.title
+  const title = request.task.title
     .toLowerCase()
     .replace(/[^a-z0-9]+/gu, "-")
     .replace(/^-|-$/gu, "")
-    .slice(0, 60)
+    .split("-")
+    .slice(0, 4)
+    .join("-")
+    .slice(0, 32)
     .replace(/-$/u, "");
 
-  return { branch: taskBranch(`${title || "task"}-${task.id}`) };
+  const prefix = /^\s*refactor\b/iu.test(request.task.title)
+    ? "refactor"
+    : request.task.taskTypes.includes("Bug") || /^\s*(fix|repair)\b/iu.test(request.task.title)
+      ? "fix"
+      : "feat";
+
+  const branch = request.softwareBranch ?? `${prefix}/${title || "task"}`;
+
+  const repositories = SOFTWARE_REPOSITORIES.flatMap((repository) => {
+    const references = request.task.pullRequests.filter((pr) => pr.repository === repository);
+    const originals = references.filter((pr) => !pr.published);
+    const candidates = originals.length ? originals : references;
+
+    if (new Set(candidates.map((pr) => pr.branch)).size > 1) {
+      throw new Error(`Ambiguous linked PR branches for ${repository}`);
+    }
+
+    const pr = candidates.at(-1);
+
+    return pr ? [{ repository, branch: pr.branch, pullRequestUrl: pr.url }] : [];
+  });
+
+  return { branch, taskId: request.task.id, repositories };
+}
+
+export function softwareRepositoryTarget(
+  target: SoftwareTarget,
+  repository: SoftwareRepositoryName,
+) {
+  return (
+    target.repositories.find((candidate) => candidate.repository === repository) ?? {
+      repository,
+      branch: target.branch,
+      pullRequestUrl: undefined,
+    }
+  );
 }
 
 export function softwareTargetPrompt(target: SoftwareTarget): string[] {
   return [
-    `Use the readable, stable task branch ${target.branch} for software publication, including QA fixes.`,
-    "Historical task PRs are context, not mandatory deliverables. Reuse an open PR on the task branch or create a fix PR when prior work was merged or closed.",
+    `For repositories without a linked PR, use the short branch ${target.branch}. Do not append a task UUID.`,
+    ...target.repositories.map(
+      (pr) =>
+        `Reuse ${pr.repository} branch ${pr.branch} from ${pr.pullRequestUrl}. If deleted, fetch its refs/pull/<number>/head and restore the same branch name before applying changes.`,
+    ),
+    "Original linked PR branches remain the target even after merge or closure. Reuse an open PR on that branch; if it was merged or closed, open the follow-up PR from the same restored branch. Do not create a replacement branch.",
     "Preserve human commits. Do not force-push, rebase, overwrite history, or use an ours merge to discard remote work.",
     "Hand off the published PR URL, changes, and validation to the original PR author or task owner for review.",
     "Do not invent reviewer identity or claim notification delivery. If no configured review-notification contract is available, explicitly state that review handoff is required; use only the established review status through the factory's existing delivery contract.",

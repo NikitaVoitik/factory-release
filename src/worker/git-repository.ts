@@ -14,6 +14,7 @@ export interface SoftwareRepository {
     taskId: string,
     pullRequestBranch: string | null,
     pullRequestUrl?: string,
+    createNewBranch?: boolean,
   ): Promise<PreparedRepository>;
 }
 
@@ -44,8 +45,9 @@ export class DedicatedGitRepository implements SourceRepository {
     taskId: string,
     pullRequestBranch: string | null,
     pullRequestUrl?: string,
+    createNewBranch = false,
   ): Promise<PreparedRepository> {
-    return this.prepareBranch(taskId, pullRequestBranch, pullRequestUrl, true);
+    return this.prepareBranch(taskId, pullRequestBranch, pullRequestUrl, true, createNewBranch);
   }
 
   async prepareBase(taskId: string): Promise<PreparedRepository> {
@@ -68,6 +70,7 @@ export class DedicatedGitRepository implements SourceRepository {
     pullRequestBranch: string | null,
     pullRequestUrl: string | undefined,
     continueFactoryBranch: boolean,
+    createNewBranch = false,
   ): Promise<PreparedRepository> {
     await requireFactoryMarker(this.path);
 
@@ -95,6 +98,10 @@ export class DedicatedGitRepository implements SourceRepository {
         "",
       ));
 
+    if (createNewBranch && branchExists) {
+      throw new Error(`Short branch already exists: ${branch}`);
+    }
+
     let checkoutRef = branchExists ? `origin/${branch}` : this.baseRef;
 
     if (pullRequestBranch && !branchExists && pullRequestUrl) {
@@ -115,7 +122,7 @@ export class DedicatedGitRepository implements SourceRepository {
         `${pullRequestRef}:${localPullRequestRef}`,
       ]);
       checkoutRef = localPullRequestRef;
-    } else if (pullRequestBranch && !branchExists) {
+    } else if (pullRequestBranch && !branchExists && !createNewBranch) {
       throw new Error(`Connected pull request branch was not found on origin: ${branch}`);
     }
 
@@ -168,10 +175,11 @@ export class ProvisionedGitRepository implements SourceRepository {
     taskId: string,
     pullRequestBranch: string | null,
     pullRequestUrl?: string,
+    createNewBranch = false,
   ): Promise<PreparedRepository> {
     await this.provision();
 
-    return this.repository.prepare(taskId, pullRequestBranch, pullRequestUrl);
+    return this.repository.prepare(taskId, pullRequestBranch, pullRequestUrl, createNewBranch);
   }
 
   async prepareBase(taskId: string): Promise<PreparedRepository> {

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import * as v from "valibot";
 import type {
   QaAgentInput,
   QaWorkerProcessInput,
@@ -7,8 +8,55 @@ import type { OutputCommandRunner } from "./command-runner.ts";
 import type { FinalizedQaArtifacts } from "./qa-artifacts.ts";
 import type { QaAgentReport, QaReport } from "./qa-report.ts";
 import { CommandQaAgent, parseQaWorkerInput, runQaWorker, type QaAgent } from "./qa-worker.ts";
+import { CodexStructuredQaAdapter } from "./adapters/structured-qa.ts";
 
 describe("QA worker", () => {
+  // An invocation failure and an invalid reply must remain distinguishable in
+  // the delivered report, without publishing private exception/reply contents.
+  it.each([
+    {
+      stage: "invocation",
+      invoke: async () => {
+        throw new Error("PRIVATE_CREDENTIAL");
+      },
+      reason:
+        "The QA agent invocation failed before producing a reply. Check the Codex configuration and execution environment.",
+    },
+    {
+      stage: "report",
+      invoke: async () => '{"outcome":"passed","summary":"Synthetic QA","blockingReason":null}',
+      reason: "The QA agent reply or check journal could not be validated.",
+    },
+  ])("publishes a safe $stage failure reason for saved-thread QA", async ({ invoke, reason }) => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 200 }));
+
+    const agent = new CodexStructuredQaAdapter(
+      { prepare: async () => ({ agentPath: "/synthetic/workspace", repositories: {} }) },
+      { resolve: () => ({ web: { url: "http://web.test" }, api: { url: "http://api.test" } }) },
+      "QA",
+      "codex",
+      undefined,
+      undefined,
+      { enabled: [], disabled: [] },
+      undefined,
+      async () => {
+        throw new Error("PRIVATE_CREDENTIAL");
+      },
+      undefined,
+      [],
+      invoke,
+    );
+
+    await runQaWorker(qaInput(), {
+      agent,
+      fetch: fetchMock,
+      finalizeArtifacts: passthroughFinalizer,
+    });
+    const body = v.parse(v.string(), fetchMock.mock.calls[0]?.[1]?.body);
+    expect(JSON.parse(body)).toMatchObject({ outcome: "blocked", blockingReason: reason });
+    expect(body).not.toContain("PRIVATE_CREDENTIAL");
+  });
+
   it.each(["passed", "failed", "blocked"] as const)("posts the %s outcome", async (outcome) => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 200 }));
 

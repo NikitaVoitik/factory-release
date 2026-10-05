@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,6 +36,9 @@ const INVOCATION_TRACE = v.object({
   home: v.string(),
   privateHome: v.string(),
   cwd: v.string(),
+  npmCache: v.optional(v.string()),
+  xdgCache: v.optional(v.string()),
+  nodeGypCache: v.optional(v.string()),
 });
 
 async function fixture(registry: RegistryFixture, failure = false) {
@@ -57,7 +60,7 @@ const args = process.argv.slice(2);
 const home = process.env.CODEX_HOME;
 const config = JSON.parse(fs.readFileSync(path.join(home, "config.toml"), "utf8"));
 const directory = path.dirname(path.dirname(home));
-fs.appendFileSync(path.join(directory, "trace.jsonl"), JSON.stringify({args, home, privateHome: process.env.HOME, cwd: process.cwd()}) + "\\n");
+fs.appendFileSync(path.join(directory, "trace.jsonl"), JSON.stringify({args, home, privateHome: process.env.HOME, cwd: process.cwd(), npmCache: process.env.npm_config_cache, xdgCache: process.env.XDG_CACHE_HOME, nodeGypCache: process.env.npm_config_devdir}) + "\\n");
 if (args[0] === "mcp" && args[1] === "list" && args[2] === "--json") {
   const child = cp.spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {stdio: "ignore"});
   fs.writeFileSync(path.join(directory, "descendant.pid"), String(child.pid));
@@ -70,7 +73,13 @@ if (args[0] === "mcp" && args[1] === "list" && args[2] === "--json") {
 if (args[0] !== "exec") process.exit(5);
 fs.writeFileSync(path.join(directory, "last-prompt.txt"), fs.readFileSync(0, "utf8"));
 // Structured QA reaches the real CLI transport, then fails without a model turn.
-if (args.includes("mcp_servers.playwright.enabled=true")) process.exit(8);
+if (args.includes("mcp_servers.playwright.enabled=true")) {
+  if (process.env.npm_config_cache && process.env.XDG_CACHE_HOME && process.env.npm_config_devdir) {
+    const probe = cp.spawnSync(process.execPath, ["-e", 'const fs = require("node:fs"); const path = require("node:path"); for (const key of ["npm_config_cache", "XDG_CACHE_HOME", "npm_config_devdir"]) fs.writeFileSync(path.join(process.env[key], "native-cache-probe"), "CACHE_WRITABLE");'], { env: process.env });
+    if (probe.status !== 0) process.exit(9);
+  }
+  process.exit(8);
+}
 const names = config.registry.map(entry => entry.name);
 const disabled = args.filter(arg => /^mcp_servers\\..+\\.enabled=false$/.test(arg));
 if (disabled.length !== names.length || disabled.some(arg => !names.some(name => arg === "mcp_servers." + name + ".enabled=false"))) process.exit(6);
@@ -470,6 +479,48 @@ test("structured QA delivers network capability with bounded writes and derives 
     expect(invocation.cwd).toBe(workspace);
     expect(invocation.args).toContain(
       `sandbox_workspace_write.writable_roots=${JSON.stringify([workspace, artifacts])}`,
+    );
+    // Regression: package lifecycle children must receive existing writable caches
+    // without granting writes to HOME/CODEX_HOME or changing the sandbox roots.
+
+    const caches = {
+      npm_config_cache: join(workspace, ".factory-cache", "npm"),
+      XDG_CACHE_HOME: join(workspace, ".factory-cache", "xdg"),
+      npm_config_devdir: join(workspace, ".factory-cache", "node-gyp"),
+    };
+
+    expect(invocation).toMatchObject({
+      npmCache: caches.npm_config_cache,
+      xdgCache: caches.XDG_CACHE_HOME,
+      nodeGypCache: caches.npm_config_devdir,
+    });
+
+    for (const [key, path] of Object.entries(caches)) {
+      expect(invocation.args).toContain(
+        `shell_environment_policy.set.${key}=${JSON.stringify(path)}`,
+      );
+      // eslint-disable-next-line no-await-in-loop -- Validate the actual lifecycle child's durable write before fixture cleanup.
+      expect(await readFile(join(path, "native-cache-probe"), "utf8")).toBe("CACHE_WRITABLE");
+      // eslint-disable-next-line no-await-in-loop -- Check privacy on each separate cache directory.
+      expect((await stat(path)).mode & 0o777).toBe(0o700);
+    }
+
+    const proof = join(process.cwd(), "test-results", "qa-package-cache");
+    await mkdir(proof, { recursive: true, mode: 0o700 });
+    await writeFile(
+      join(proof, "structured-startup.json"),
+      JSON.stringify(
+        {
+          scenario: "structured QA native dependency caches",
+          caches: Object.keys(caches),
+          lifecycleChildWrites: "verified",
+          privateDirectoryMode: "0700",
+          sandboxRootsUnchanged: true,
+        },
+        null,
+        2,
+      ) + "\n",
+      { mode: 0o600 },
     );
     expect(invocation.args).not.toContain("--dangerously-bypass-approvals-and-sandbox");
   } finally {

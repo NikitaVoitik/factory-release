@@ -88,7 +88,7 @@ it("runs Codex from the shared non-Git workspace and publishes changed repositor
   expect(calls[0]?.input).toContain(
     "describe what you actually changed in each modified repository",
   );
-  expect(calls[0]?.input).toContain("factory/repair-task-1");
+  expect(calls[0]?.input).toContain("fix/repair");
   expect(calls[0]?.input).toContain("original PR author or task owner");
   expect(calls[0]?.input).toContain("Do not invent reviewer identity");
   await rm(workspacePath, { recursive: true, force: true });

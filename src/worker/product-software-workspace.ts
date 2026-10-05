@@ -8,7 +8,7 @@ import {
   type PreparedRepository,
   type SourceRepository,
 } from "./git-repository.ts";
-import { softwareTarget } from "./software-target.ts";
+import { softwareTarget, softwareRepositoryTarget } from "./software-target.ts";
 
 export interface SoftwareRepositoryBaseline {
   readonly head: string;
@@ -44,14 +44,22 @@ export class ProductSoftwareWorkspace implements SoftwareWorkspace {
 
   async prepare(input: SoftwareAgentInput): Promise<PreparedSoftwareWorkspace> {
     const target = softwareTarget(input.request);
+    const legacyReservation = input.request.softwareBranch?.startsWith("factory/") ?? false;
+
+    const taskBranchName = target.branch.slice(target.branch.indexOf("/") + 1);
 
     await mkdir(this.path, { recursive: true });
 
     const entries = await Promise.all(
       SOFTWARE_REPOSITORIES.map(async (name) => {
+        const selected = softwareRepositoryTarget(target, name);
+
         const repository = await this.repositories[name].prepare(
-          target.branch.slice("factory/".length),
-          null,
+          taskBranchName,
+          // Legacy task branches can continue remotely or start from main in untouched repos.
+          legacyReservation ? null : selected.branch,
+          selected.pullRequestUrl,
+          !selected.pullRequestUrl && !legacyReservation,
         );
 
         const head = await this.readGit(repository.path, ["rev-parse", "HEAD"]);
