@@ -47,6 +47,8 @@ const BACKEND_REQUESTS_MCP_PATH = fileURLToPath(
   new URL("../backend-requests-mcp.ts", import.meta.url),
 );
 
+const QA_CHECKS_MCP_PATH = fileURLToPath(new URL("../qa-checks-mcp.ts", import.meta.url));
+
 export class CodexStructuredQaAdapter implements QaAgent {
   private readonly workspaceResolver: QaWorkspaceResolver;
   private readonly runtimePolicy: RuntimePolicy;
@@ -206,6 +208,11 @@ export class CodexStructuredQaAdapter implements QaAgent {
             input.artifactDirectory,
             input.runtimeSelection.backend,
           ),
+          "mcp_servers.qa_checks.enabled=true",
+          `mcp_servers.qa_checks.command=${JSON.stringify(process.execPath)}`,
+          `mcp_servers.qa_checks.args=${JSON.stringify([QA_CHECKS_MCP_PATH])}`,
+          'mcp_servers.qa_checks.default_tools_approval_mode="approve"',
+          `mcp_servers.qa_checks.env.FACTORY_QA_ARTIFACT_DIR=${JSON.stringify(input.artifactDirectory)}`,
         ],
       });
 
@@ -465,14 +472,16 @@ export function createQaPrompt(
     "- Distinguish original-candidate results from checks after temporary product changes. A demonstrated candidate defect remains failed even if your scratch repair works; the software repair loop publishes fixes. Identify unrelated baseline repairs and coverage limits in the report. Complete unresolved setup checks as blocked after reasonable targeted repairs; reconcile the overall verdict under the outcome rules. Keep the selected runtime and shared staging services unchanged.",
     "",
     "Check reporting:",
-    `- Append exactly one JSON object per line to ${join(input.artifactDirectory, QA_CHECK_JOURNAL_FILENAME)} as each check happens.`,
-    '- Before a check, append: {"event":"check_started","checkId":"stable-id","recordedAt":"ISO-8601 timestamp","name":"concise name","method":"browser","expected":"expected behavior"}',
+    "- Use the configured qa_checks.start_check and qa_checks.complete_check tools for this invocation, including resumed sessions. These tools replace any saved instructions to append journal events manually.",
+    "- The factory supplies timestamps and appends the check journal. Do not write or edit the check journal or supply, guess, or backfill timestamps.",
+    '- Before a check, call qa_checks.start_check with {"checkId":"stable-id","name":"concise name","method":"browser","expected":"expected behavior"}. Wait for start_check to succeed before performing check actions.',
     '- Require method on every new check: "browser", "http", or "command", matching how the behavior is actually verified. Split checks when different methods require separate evidence.',
-    '- Immediately after it, append: {"event":"check_completed","checkId":"same-id","recordedAt":"ISO-8601 timestamp","status":"passed|failed|blocked","observed":"what happened","evidence":["relative/path"]}',
-    "- Match evidence to the method: browser video and screenshot for browser checks; nonempty sanitized diagnostics/backend-network-requests.jsonl receipts recorded during each HTTP check's open journal interval for HTTP checks. Earlier receipts cannot prove a new check. For browser and HTTP checks, leave the evidence array empty; the factory associates runner captures with checks and assigns stable evidence IDs after the run.",
-    "- Command checks may capture nonsecret command output under the attempt diagnostics directory. For command checks, list the relative paths of the nonempty captured output in check_completed.evidence, such as diagnostics/command.log; internal files and browser/network captures are not command proof. Do not use command checks to run ad hoc browser scripts.",
-    "- Append exactly one check_started and one check_completed per unique checkId. Keep a logical check open while trying reasonable setup alternatives and record only its final result.",
+    '- After the actions and required captures finish, call qa_checks.complete_check with {"checkId":"same-id","status":"passed|failed|blocked","observed":"what happened","evidence":[]}. Only one check may be open at a time; await completion before starting another.',
+    "- Match evidence to the method: browser video and screenshot for browser checks; take the screenshot while the check is open, before complete_check. Await HTTP requests so their full saved diagnostics/backend-network-requests.jsonl receipt intervals fall inside the open check. Earlier or later captures cannot prove a new check. For browser and HTTP checks, leave the evidence array empty; the factory associates runner captures with checks and assigns stable evidence IDs after the run.",
+    "- Command checks may capture nonsecret command output under the attempt diagnostics directory. For command checks, list the relative paths of the nonempty captured output in complete_check.evidence, such as diagnostics/command.log; internal files and browser/network captures are not command proof. Do not use command checks to run ad hoc browser scripts.",
+    "- The tools record exactly one check_started and one check_completed per unique checkId. Keep a logical check open while trying reasonable setup alternatives and record only its final result.",
     "- Once completed, a checkId is closed: after resolving setup, use a new checkId and link the earlier setup check in prose in observed. Distinguish setup checks from task acceptance checks in name and expected; successful setup does not establish acceptance. Never append blocked then passed completions for the same ID.",
+    "- If a check tool refuses an operation, diagnose the error; never bypass it by editing the journal, inventing times, or replaying an ID. Unfinished checks and missing required evidence remain blocking.",
     "- Do not create failed or blocked checks for diagnostics deterministically confirmed as unrelated on clean origin/main.",
     "- Do not rewrite or delete earlier journal lines. Do not export, move, rename, or recreate Playwright evidence.",
     "",

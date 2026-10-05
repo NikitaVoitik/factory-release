@@ -40,7 +40,10 @@ const CHECK_COMPLETED_SCHEMA = v.strictObject({
   evidence: v.optional(v.array(EVIDENCE_PATH), []),
 });
 
-const QA_CHECK_EVENT_SCHEMA = v.variant("event", [CHECK_STARTED_SCHEMA, CHECK_COMPLETED_SCHEMA]);
+export const QA_CHECK_EVENT_SCHEMA = v.variant("event", [
+  CHECK_STARTED_SCHEMA,
+  CHECK_COMPLETED_SCHEMA,
+]);
 
 export const QA_REPOSITORY_REVISION_SCHEMA = v.strictObject({
   repository: REQUIRED_TEXT,
