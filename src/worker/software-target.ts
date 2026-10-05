@@ -13,7 +13,7 @@ export interface SoftwareTarget {
 
 /** Original linked PRs own their branch; immutable old reservations retain their target. */
 export function softwareTarget(request: {
-  readonly task: Pick<LaunchRequest["task"], "id" | "title" | "pullRequests">;
+  readonly task: Pick<LaunchRequest["task"], "id" | "title" | "pullRequests" | "taskTypes">;
   readonly softwareBranch?: string;
 }): SoftwareTarget {
   if (request.softwareBranch?.startsWith("factory/")) {
@@ -30,7 +30,13 @@ export function softwareTarget(request: {
     .slice(0, 32)
     .replace(/-$/u, "");
 
-  const branch = request.softwareBranch ?? `feat/${title || "task"}`;
+  const prefix = /^\s*refactor\b/iu.test(request.task.title)
+    ? "refactor"
+    : request.task.taskTypes.includes("Bug") || /^\s*(fix|repair)\b/iu.test(request.task.title)
+      ? "fix"
+      : "feat";
+
+  const branch = request.softwareBranch ?? `${prefix}/${title || "task"}`;
 
   const repositories = SOFTWARE_REPOSITORIES.flatMap((repository) => {
     const references = request.task.pullRequests.filter((pr) => pr.repository === repository);

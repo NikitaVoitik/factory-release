@@ -46,9 +46,7 @@ export class ProductSoftwareWorkspace implements SoftwareWorkspace {
     const target = softwareTarget(input.request);
     const legacyReservation = input.request.softwareBranch?.startsWith("factory/") ?? false;
 
-    const taskBranchName = target.branch.slice(
-      legacyReservation ? "factory/".length : "feat/".length,
-    );
+    const taskBranchName = target.branch.slice(target.branch.indexOf("/") + 1);
 
     await mkdir(this.path, { recursive: true });
 

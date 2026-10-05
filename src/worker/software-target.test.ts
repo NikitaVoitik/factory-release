@@ -4,8 +4,12 @@ import { softwareTarget } from "./software-target.ts";
 
 // Failures: replacing the original branch with a repair branch, choosing among
 // conflicting linked branches, UUID names for new work, and retargeting old reservations.
-function request(pullRequests: LaunchRequest["task"]["pullRequests"] = [], title = "Pro AI") {
-  return { task: { id: "a-long-task-uuid", title, pullRequests } };
+function request(
+  pullRequests: LaunchRequest["task"]["pullRequests"] = [],
+  title = "Pro AI",
+  taskTypes: LaunchRequest["task"]["taskTypes"] = [],
+) {
+  return { task: { id: "a-long-task-uuid", title, pullRequests, taskTypes } };
 }
 
 const original = {
@@ -45,19 +49,38 @@ describe("software branch policy", () => {
     ).toThrow("Ambiguous linked PR branches for server");
   });
   it.each([
-    ["Pro AI", "feat/pro-ai"],
-    ["", "feat/task"],
-    ["Allow API to be used only on Pro Agency", "feat/allow-api-to-be"],
-  ])("uses a short readable branch for new work: %s", (title, branch) => {
-    expect(softwareTarget(request([], title)).branch).toBe(branch);
+    ["Pro AI", [], "feat/pro-ai"],
+    ["", [], "feat/task"],
+    ["Allow API to be used only on Pro Agency", [], "feat/allow-api-to-be"],
+    ["Board access", ["Bug"], "fix/board-access"],
+    ["Fix API access", [], "fix/fix-api-access"],
+    ["Repair board access", [], "fix/repair-board-access"],
+    ["Refactor token storage", [], "refactor/refactor-token-storage"],
+  ] as const)("uses a short readable branch for new work: %s", (title, taskTypes, branch) => {
+    expect(softwareTarget(request([], title, [...taskTypes])).branch).toBe(branch);
   });
-  it("does not retarget a reserved factory branch after a naming policy update", () => {
+  it.each([
+    "factory/already-reserved",
+    "feat/already-reserved",
+    "fix/already-reserved",
+    "refactor/already-reserved",
+  ])("does not rename reserved branch %s after a naming policy update", (branch) => {
     const target = softwareTarget({
-      ...request([original]),
-      softwareBranch: "factory/already-reserved",
+      ...request([original], "Refactor token storage", ["Bug"]),
+      softwareBranch: branch,
     });
 
-    expect(target.branch).toBe("factory/already-reserved");
-    expect(target.repositories).toEqual([]);
+    expect(target.branch).toBe(branch);
+    expect(target.repositories).toEqual(
+      branch.startsWith("factory/")
+        ? []
+        : [
+            {
+              repository: original.repository,
+              branch: original.branch,
+              pullRequestUrl: original.url,
+            },
+          ],
+    );
   });
 });
