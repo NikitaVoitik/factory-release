@@ -219,9 +219,18 @@ test("a finalized QA page lets a reviewer inspect checks, screenshots, video and
     expect(incomplete.deliveryReport.outcome).toBe("blocked");
     await page.reload();
     await expect(page.getByRole("heading", { name: "QA blocked", exact: true })).toBeVisible();
-    await expect(page.getByText("No browser video was finalized.", { exact: true })).toBeVisible();
+
+    const warnings = page
+      .getByRole("region", { name: "Evidence package — incomplete", exact: true })
+      .getByRole("listitem");
+
     await expect(
-      page.getByText("No browser screenshot was captured.", { exact: true }),
+      warnings.filter({ hasText: /^Check literal-evidence .*: No browser video was finalized\.$/ }),
+    ).toBeVisible();
+    await expect(
+      warnings.filter({
+        hasText: /^Check literal-evidence .*: No browser screenshot was captured\.$/,
+      }),
     ).toBeVisible();
     await testInfo.attach("qa-report-incomplete", {
       body: await readFile(join(artifacts, "report.html")),

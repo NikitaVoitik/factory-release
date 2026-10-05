@@ -300,21 +300,87 @@ describe("QA reports", () => {
     });
   });
 
-  it("rejects invalid journal ordering and unsafe evidence paths", () => {
-    expect(() =>
-      assembleQaReport(
-        PASSED_VERDICT,
-        journal({
-          event: "check_completed",
-          checkId: "missing",
-          recordedAt: "2026-04-20T10:01:00.000Z",
-          status: "passed",
-          observed: "It worked.",
-          evidence: [],
-        }),
-      ),
-    ).toThrow("completed before it started");
+  it.each([
+    [
+      "blocked then passed",
+      "completion",
+      "QA check pro-checkout-setup was completed more than once",
+    ],
+    [
+      "passed then blocked",
+      "reverse-completion",
+      "QA check pro-checkout-setup was completed more than once",
+    ],
+    ["duplicate start", "start", "QA check pro-checkout-setup was started more than once"],
+    [
+      "completion without start",
+      "orphan",
+      "QA check pro-checkout-setup completed before it started",
+    ],
+    [
+      "completion before a later start",
+      "early-completion",
+      "QA check pro-checkout-setup completed before it started",
+    ],
+    ["invalid JSON", "json", "invalid JSON"],
+    ["invalid schema", "schema", "invalid event schema"],
+  ])("blocks %s while retaining independent checks and evidence", (_name, scenario, diagnostic) => {
+    const started = {
+      event: "check_started",
+      checkId: "pro-checkout-setup",
+      recordedAt: "2026-04-20T10:00:00.000Z",
+      name: "Pro checkout setup",
+      expected: "Checkout is available.",
+    };
 
+    const completed = {
+      event: "check_completed",
+      checkId: started.checkId,
+      recordedAt: "2026-04-20T10:01:00.000Z",
+      status: "passed",
+      observed: "Checkout is available.",
+      evidence: ["screenshots/checkout.png"],
+    };
+
+    const blocked = { ...completed, status: "blocked", observed: "Checkout is unavailable." };
+
+    const invalidLines =
+      scenario === "completion"
+        ? journal(started, blocked, completed)
+        : scenario === "reverse-completion"
+          ? journal(started, completed, blocked)
+          : scenario === "start"
+            ? journal(started, { ...started, name: "Retry setup" }, completed)
+            : scenario === "orphan"
+              ? journal(completed)
+              : scenario === "early-completion"
+                ? journal(completed, started, { ...completed, observed: "Retry passed." })
+                : scenario === "json"
+                  ? "{"
+                  : journal({ ...completed, status: "unknown" });
+
+    const independent = journal(
+      { ...started, checkId: "independent" },
+      { ...completed, checkId: "independent", evidence: ["screenshots/independent.png"] },
+    );
+
+    const report = assembleQaReport(
+      PASSED_VERDICT,
+      [independent, invalidLines, independent.replaceAll("independent", "cleanup")].join("\n"),
+    );
+
+    expect(report.outcome).toBe("blocked");
+    expect(report.blockingReason).toContain("invalid journal");
+    expect(report.blockingReason).toContain("line ");
+    expect(report.blockingReason).toContain(diagnostic);
+    expect(report.checks).toMatchObject([
+      { checkId: "independent", status: "passed", evidence: ["screenshots/independent.png"] },
+      { checkId: "cleanup", status: "passed", evidence: ["screenshots/cleanup.png"] },
+    ]);
+    expect(report.checks).toHaveLength(2);
+  });
+
+  it("rejects unsafe evidence paths in delivered reports", () => {
     expect(() =>
       parseQaReport(
         JSON.stringify({

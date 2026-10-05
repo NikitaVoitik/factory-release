@@ -181,12 +181,12 @@ export function assembleQaReport(
   serializedJournal: string | null,
   repositories: readonly QaRepositoryRevision[] = [],
 ): QaAgentReport {
-  const { checks, valid } = parseQaCheckJournal(serializedJournal);
+  const { checks, diagnostics } = parseQaCheckJournal(serializedJournal);
 
-  if (!valid) {
+  if (diagnostics.length > 0) {
     return blockedReport(
       verdict?.summary ?? "QA produced an invalid journal.",
-      "QA produced an invalid journal; valid checks are retained for investigation.",
+      `QA produced an invalid journal; valid checks are retained for investigation. ${diagnostics.join("; ")}`,
       checks,
       repositories,
     );
@@ -275,43 +275,13 @@ export function createBlockedQaReport(
 
 function parseQaCheckJournal(serializedJournal: string | null) {
   if (!serializedJournal?.trim()) {
-    return { checks: [], valid: true };
+    return { checks: [], diagnostics: [] };
   }
 
   const seen = new Set<string>();
-  let valid = true;
+  const invalidCheckIds = new Set<string>();
+  const diagnostics: string[] = [];
 
-  const events = serializedJournal.split("\n").flatMap((line) => {
-    if (!line.trim()) {
-      return [];
-    }
-
-    const parsed = v.safeParse(v.pipe(v.string(), v.parseJson(), QA_CHECK_EVENT_SCHEMA), line);
-
-    if (!parsed.success) {
-      // Retain independent valid records without accepting the corrupt journal
-      // as authoritative. The caller must block, even if every check passed.
-      valid = false;
-
-      return [];
-    }
-
-    const event = parsed.output;
-    const eventKey = JSON.stringify(event);
-
-    if (seen.has(eventKey)) {
-      return [];
-    }
-
-    seen.add(eventKey);
-
-    return [event];
-  });
-
-  return { checks: checksFromEvents(events), valid };
-}
-
-function checksFromEvents(events: readonly QaCheckEvent[]): readonly QaCheck[] {
   const checks = new Map<
     string,
     {
@@ -324,12 +294,53 @@ function checksFromEvents(events: readonly QaCheckEvent[]): readonly QaCheck[] {
     }
   >();
 
-  for (const event of events) {
-    if (event.event === "check_started") {
-      if (checks.has(event.checkId)) {
-        throw new Error(`QA check ${event.checkId} was started more than once`);
-      }
+  for (const [index, line] of serializedJournal.split("\n").entries()) {
+    if (!line.trim()) {
+      continue;
+    }
 
+    const location = `${QA_CHECK_JOURNAL_FILENAME} line ${index + 1}`;
+    const decoded = v.safeParse(v.pipe(v.string(), v.parseJson()), line);
+
+    if (!decoded.success) {
+      diagnostics.push(`${location}: invalid JSON`);
+      continue;
+    }
+
+    const parsed = v.safeParse(QA_CHECK_EVENT_SCHEMA, decoded.output);
+
+    if (!parsed.success) {
+      diagnostics.push(`${location}: invalid event schema`);
+      continue;
+    }
+
+    const event = parsed.output;
+    const eventKey = JSON.stringify(event);
+
+    if (seen.has(eventKey) || invalidCheckIds.has(event.checkId)) {
+      continue;
+    }
+
+    seen.add(eventKey);
+    const started = checks.get(event.checkId);
+
+    const conflict =
+      event.event === "check_started"
+        ? started && "was started more than once"
+        : !started
+          ? "completed before it started"
+          : started.completed && "was completed more than once";
+
+    if (conflict) {
+      diagnostics.push(`${location}: QA check ${event.checkId} ${conflict}; check invalidated`);
+      // Neither first-wins nor last-wins is authoritative. Keep independent
+      // checks, but never let later events rehabilitate this ambiguous check ID.
+      invalidCheckIds.add(event.checkId);
+      checks.delete(event.checkId);
+      continue;
+    }
+
+    if (event.event === "check_started") {
       checks.set(event.checkId, {
         checkId: event.checkId,
         name: event.name,
@@ -340,20 +351,12 @@ function checksFromEvents(events: readonly QaCheckEvent[]): readonly QaCheck[] {
       continue;
     }
 
-    const started = checks.get(event.checkId);
-
-    if (!started) {
-      throw new Error(`QA check ${event.checkId} completed before it started`);
+    if (started) {
+      started.completed = event;
     }
-
-    if (started.completed) {
-      throw new Error(`QA check ${event.checkId} was completed more than once`);
-    }
-
-    started.completed = event;
   }
 
-  return [...checks.values()].map((check) =>
+  const retainedChecks: QaCheck[] = [...checks.values()].map((check) =>
     check.completed
       ? {
           checkId: check.checkId,
@@ -381,6 +384,8 @@ function checksFromEvents(events: readonly QaCheckEvent[]): readonly QaCheck[] {
           completedAt: null,
         },
   );
+
+  return { checks: retainedChecks, diagnostics };
 }
 
 function blockedReport(
