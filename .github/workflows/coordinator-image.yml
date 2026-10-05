@@ -30,6 +30,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
+      - name: Verify native recovery safety
+        run: python3 -m unittest discover -s src/recovery -p 'test_*.py'
       - name: Build coordinator image
         run: |
           docker build --platform linux/amd64 \
