@@ -119,12 +119,12 @@ process.stdout.write(JSON.stringify(endpoint.includes("?") ? [pr && pr.state ===
             ? []
             : multipleReferences
               ? [
-                  ...refs,
                   {
                     ...refs[0],
                     branch: "historical-closed-fix",
                     url: "https://github.com/example-org/client/pull/53",
                   },
+                  ...refs,
                 ]
               : refs,
       },
@@ -574,13 +574,31 @@ test("short branch collisions cannot adopt another task's PR", async () => {
   }
 }, 30_000);
 
-test("conflicting linked branches block admission before any Cloud submission", async () => {
+test("multiple linked branches select the last reference and retain history through submission", async () => {
   const f = await fixture(true, undefined, true, true);
 
   try {
-    await expect(f.dispatch()).rejects.toThrow("Ambiguous linked PR branches for client");
-    expect(await f.prompts()).toEqual([]);
-    expect(f.store.getPendingCloudAttempts()).toEqual([]);
+    const result = await f.dispatch();
+    expect(result.type).toBe("started");
+
+    if (result.type !== "started") {
+      throw new Error("Missing repair submission");
+    }
+
+    const prompts = await f.prompts();
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain(
+      "Reuse client branch feature/original-client from https://github.com/example-org/client/pull/51",
+    );
+    expect(prompts[0]).toContain("https://github.com/example-org/client/pull/53");
+    expect(prompts[0]).toContain('"branch":"historical-closed-fix"');
+    expect(f.store.getCloudSnapshot(result.attemptId)?.softwareBranchHeads).toContainEqual({
+      repository: "client",
+      branch: "feature/original-client",
+      url: "https://github.com/example-org/client/pull/51",
+      headSha: "a".repeat(40),
+    });
+    expect(f.store.getTask("repair-task")?.state).toBe("implementing");
   } finally {
     await f.cleanup();
   }
