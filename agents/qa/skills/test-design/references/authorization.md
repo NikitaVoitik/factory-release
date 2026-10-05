@@ -30,7 +30,7 @@ When authority persists beyond issuance, test relevant sequences with the same c
 
 Define expected behavior and the transition-completion oracle before choosing a setup mechanism. Account for documented grace, caching, expiration, and propagation semantics. A new ineligible account does not establish what happens to previously issued authority.
 
-Use only capabilities authorized by the invocation. Model unavailable transitions or protocols as blocked; a simulated entitlement change cannot establish an external billing or webhook contract.
+Use only capabilities authorized by the invocation. An unavailable billing portal immediate entitlement change may be a genuine external-transition limitation after documenting its constraint/proof and supported alternatives tried. Keep the transition check blocked and name what remains unverified; reconcile the overall verdict under the playbook's completed-limitations policy. A simulated entitlement change cannot establish an external billing or webhook contract. A lower-priced monthly plan does not prove non-Pro; verify the actual entitlement and transition-completion oracle.
 
 ## Counterexample review
 

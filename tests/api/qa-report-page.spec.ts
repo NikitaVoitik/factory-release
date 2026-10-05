@@ -211,14 +211,69 @@ test("a finalized QA page lets a reviewer inspect checks, screenshots, video and
       }),
       contentType: "application/json",
     });
+
+    const limitation = {
+      checkId: "external-access",
+      name: "External <script>window.reportInjected = true</script> access",
+      expected: "External access can be verified",
+      observed: '<img src=x onerror="window.reportInjected = true"> Access denied by sandbox',
+      status: "blocked" as const,
+      startedAt: "2020-01-01T00:00:00Z",
+      completedAt: "2099-01-01T00:00:00Z",
+      evidence: [],
+    };
+
+    const limited = await finalizeQaArtifacts(input, {
+      ...finalized.deliveryReport,
+      checks: [...finalized.deliveryReport.checks, limitation],
+    });
+
+    expect(limited.deliveryReport.outcome).toBe("passed");
+    expect(limited.deliveryReport.checks[1]?.status).toBe("blocked");
+    await page.reload();
+    await expect(
+      page.getByRole("heading", { name: "QA Passed with limitations", exact: true }),
+    ).toBeVisible();
+    const unverified = page.getByRole("region", { name: "What remains unverified" });
+    await expect(unverified.getByRole("listitem")).toHaveText(
+      `${limitation.name} — ${limitation.observed}`,
+    );
+    await expect(
+      page.getByRole("heading", { name: `2. ${limitation.name} — blocked`, exact: true }),
+    ).toBeVisible();
+    expect(await page.evaluate(() => "reportInjected" in window)).toBe(false);
+    const markdown = await page.request.get(`${origin}/evidence/report.md`);
+    expect(await markdown.text()).toContain("**Outcome:** Passed with limitations");
+    expect(await markdown.text()).toContain("## What remains unverified");
+    await testInfo.attach("qa-report-limitations", {
+      body: await readFile(join(artifacts, "report.html")),
+      contentType: "text/html",
+    });
+    await testInfo.attach("qa-report-limitations-screenshot", {
+      body: await page.screenshot({ fullPage: true }),
+      contentType: "image/png",
+    });
+
+    const historical = await finalizeQaArtifacts(input, {
+      ...limited.deliveryReport,
+      outcome: "blocked",
+      blockingReason: "Historical blocked result",
+    });
+
+    expect(historical.deliveryReport.outcome).toBe("blocked");
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "QA blocked", exact: true })).toBeVisible();
+    expect(await readFile(join(artifacts, "report.md"), "utf8")).toContain("**Outcome:** Blocked");
     // A passing agent check is not a passing handoff when required media is
     // missing. The page must show the producer's effective blocked outcome.
     await rm(join(artifacts, "screenshots"), { recursive: true });
     await rm(join(artifacts, "video"), { recursive: true });
-    const incomplete = await finalizeQaArtifacts(input, finalized.deliveryReport);
+    const incomplete = await finalizeQaArtifacts(input, limited.deliveryReport);
     expect(incomplete.deliveryReport.outcome).toBe("blocked");
     await page.reload();
     await expect(page.getByRole("heading", { name: "QA blocked", exact: true })).toBeVisible();
+    expect(await readFile(join(artifacts, "report.md"), "utf8")).toContain("**Outcome:** Blocked");
+    await expect(page.getByRole("region", { name: "What remains unverified" })).toHaveCount(0);
 
     const warnings = page
       .getByRole("region", { name: "Evidence package — incomplete", exact: true })
@@ -238,6 +293,9 @@ test("a finalized QA page lets a reviewer inspect checks, screenshots, video and
     });
   } finally {
     await capture?.close();
+    // Reloaded video requests can keep sockets active after the assertions.
+    // This fixture owns those connections; finish them before awaiting close.
+    server.closeAllConnections();
     await new Promise<void>((resolve, reject) =>
       server.close((error) => (error ? reject(error) : resolve())),
     );

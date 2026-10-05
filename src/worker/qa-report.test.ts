@@ -1,8 +1,12 @@
+import * as v from "valibot";
 import { describe, expect, it } from "vitest";
 import {
+  QA_AGENT_REPORT_SCHEMA,
+  QA_REPORT_SCHEMA,
   assembleQaReport,
   parseQaFinalVerdict,
   parseQaReport,
+  type QaCheck,
   type QaEvidencePackage,
   type QaFinalVerdict,
 } from "./qa-report.ts";
@@ -116,45 +120,142 @@ describe("QA reports", () => {
     },
   );
 
-  it("assembles ordered checks from progress events", () => {
-    expect(
-      assembleQaReport(
-        PASSED_VERDICT,
-        journal(
+  it.each([false, true])(
+    "assembles ordered checks with completed limitations: %s",
+    (limitations) => {
+      const limitationEvents = limitations
+        ? [
+            {
+              event: "check_started",
+              checkId: "offline",
+              recordedAt: "2026-04-20T10:02:00.000Z",
+              name: "Offline behavior",
+              expected: "Changes survive offline use.",
+            },
+            {
+              event: "check_completed",
+              checkId: "offline",
+              recordedAt: "2026-04-20T10:03:00.000Z",
+              status: "blocked",
+              observed: "The environment cannot simulate offline use.",
+              evidence: ["logs/offline.txt"],
+            },
+          ]
+        : [];
+
+      expect(
+        assembleQaReport(
+          PASSED_VERDICT,
+          journal(
+            {
+              event: "check_started",
+              checkId: "create-group",
+              recordedAt: "2026-04-20T10:00:00.000Z",
+              name: "Create group",
+              expected: "The description is preserved.",
+            },
+            {
+              event: "check_completed",
+              checkId: "create-group",
+              recordedAt: "2026-04-20T10:01:00.000Z",
+              status: "passed",
+              observed: "The description remained visible.",
+              evidence: ["screenshots/group.png", "videos/session.webm"],
+            },
+            ...limitationEvents,
+          ),
+        ),
+      ).toEqual({
+        ...PASSED_VERDICT,
+        repositories: [],
+        checks: [
           {
-            event: "check_started",
             checkId: "create-group",
-            recordedAt: "2026-04-20T10:00:00.000Z",
             name: "Create group",
-            expected: "The description is preserved.",
-          },
-          {
-            event: "check_completed",
-            checkId: "create-group",
-            recordedAt: "2026-04-20T10:01:00.000Z",
             status: "passed",
+            expected: "The description is preserved.",
             observed: "The description remained visible.",
             evidence: ["screenshots/group.png", "videos/session.webm"],
+            startedAt: "2026-04-20T10:00:00.000Z",
+            completedAt: "2026-04-20T10:01:00.000Z",
           },
-        ),
-      ),
-    ).toEqual({
-      ...PASSED_VERDICT,
-      repositories: [],
-      checks: [
+          ...(limitations
+            ? [
+                {
+                  checkId: "offline",
+                  name: "Offline behavior",
+                  status: "blocked",
+                  expected: "Changes survive offline use.",
+                  observed: "The environment cannot simulate offline use.",
+                  evidence: ["logs/offline.txt"],
+                  startedAt: "2026-04-20T10:02:00.000Z",
+                  completedAt: "2026-04-20T10:03:00.000Z",
+                },
+              ]
+            : []),
+        ],
+      });
+    },
+  );
+
+  it.each([
+    ["completed limitation", ["passed", "blocked"], true],
+    ["failed check", ["passed", "failed"], false],
+    ["unfinished limitation", ["passed", null], false],
+    ["unfinished passed check", [null], false],
+    ["all blocked", ["blocked"], false],
+    ["no checks", [], false],
+  ] as const)(
+    "validates a passed verdict with %s at assembly and ingestion",
+    (_name, statuses, valid) => {
+      const checks: QaCheck[] = statuses.map((status, index) => ({
+        checkId: `check-${index}`,
+        name: `Check ${index}`,
+        status: status ?? (index === 0 ? "passed" : "blocked"),
+        expected: "The behavior works.",
+        observed: "Recorded result.",
+        evidence: [],
+        startedAt: "2026-04-20T10:00:00.000Z",
+        completedAt: status === null ? null : "2026-04-20T10:01:00.000Z",
+      }));
+
+      const events = checks.flatMap((check) => [
         {
-          checkId: "create-group",
-          name: "Create group",
-          status: "passed",
-          expected: "The description is preserved.",
-          observed: "The description remained visible.",
-          evidence: ["screenshots/group.png", "videos/session.webm"],
-          startedAt: "2026-04-20T10:00:00.000Z",
-          completedAt: "2026-04-20T10:01:00.000Z",
+          event: "check_started",
+          checkId: check.checkId,
+          recordedAt: check.startedAt,
+          name: check.name,
+          expected: check.expected,
         },
-      ],
-    });
-  });
+        ...(check.completedAt === null
+          ? []
+          : [
+              {
+                event: "check_completed",
+                checkId: check.checkId,
+                recordedAt: check.completedAt,
+                status: check.status,
+                observed: check.observed,
+                evidence: check.evidence,
+              },
+            ]),
+      ]);
+
+      expect(assembleQaReport(PASSED_VERDICT, journal(...events)).outcome).toBe(
+        valid ? "passed" : "blocked",
+      );
+
+      const agentReport = { ...PASSED_VERDICT, checks, repositories: [] };
+
+      const deliveredReport = {
+        ...agentReport,
+        evidencePackage: { status: "unavailable", warnings: ["Not packaged yet."] },
+      };
+
+      expect(v.safeParse(QA_AGENT_REPORT_SCHEMA, agentReport).success).toBe(valid);
+      expect(v.safeParse(QA_REPORT_SCHEMA, deliveredReport).success).toBe(valid);
+    },
+  );
 
   it("defaults omitted completion evidence to an empty list", () => {
     expect(

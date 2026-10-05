@@ -13,6 +13,8 @@ Read the task's acceptance criteria, relevant repository instructions, and the a
 
 Use documented contracts rather than guessed ordering or exact marketing names for discovery and assertions. Require order or exact labels only when the contract specifies them. Masked schemas are not evidence that values are missing; verify presence or behavior through supported observations.
 
+Correct or replace known-false assertions with a supported oracle before execution. A guessed `profile.email` response contract or deliberately false assertion is not an impossible feature test or an untestable limitation. An actual product failure against a supported oracle remains failed.
+
 Identify affected observable contracts and enforcement boundaries, including shared consumers outside the apparent entry point. Distinguish interfaces that use different credentials, permissions, or protocols.
 
 **Done when:** each task obligation and relevant changed boundary has a source, an expected behavior or explicit question, and a place in the coverage model.
@@ -64,7 +66,7 @@ Prune duplicate scenarios only after retaining the distinct regression they prot
 
 After execution, distinguish **verified**, **contradicted**, **blocked**, **unknown**, and **excluded with justification** obligations. An attempted action, successful setup, or missing evidence is not a verified contract. Reconcile new discoveries with the model before recommending acceptance.
 
-Produce a coverage conclusion supported by the executed scenarios and unresolved obligations. Use the invocation's evidence, verdict, and publication contracts; this skill neither replaces them nor grants additional capabilities.
+Produce a coverage conclusion supported by the executed scenarios and unresolved obligations. For a genuine untestable limitation, document the unverified contract, constraint/proof and supported alternatives tried; keep its completed check blocked. Apply the playbook's completed-limitations policy to the overall verdict, including the explicit "passed with limitations" summary when eligible. Temporary execution failures, unfinished checks, invalid journals, missing required executed evidence and product failures are not waivable. Use the invocation's evidence, verdict, and publication contracts; this skill neither replaces them nor grants additional capabilities.
 
 ## Planning output
 

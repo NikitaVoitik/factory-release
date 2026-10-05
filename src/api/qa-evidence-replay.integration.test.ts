@@ -19,8 +19,9 @@ interface QaReplayReceipt {
 
 // The evidence shortcut must recognize the callback's persisted attempt, not
 // just the task's latest report. Authentication and result digests still decide
-// whether that callback may be acknowledged.
-test("an older exact QA callback survives an evidence outage after a newer report", async () => {
+// whether that callback may be acknowledged. A passed callback's documented
+// limitations must survive persistence and replay without blocking task progression.
+test("an older exact QA callback with limitations survives an evidence outage after a newer report", async () => {
   const root = await mkdtemp(join(tmpdir(), "factory-qa-evidence-replay-"));
   const database = openFactoryDatabase(join(root, "factory.sqlite"));
   const store = new TaskStore(database);
@@ -118,8 +119,26 @@ test("an older exact QA callback survives an evidence outage after a newer repor
 
     const reportA = reportFor(taskId, "attempt-a");
     const reportB = reportFor(taskId, "attempt-b");
+    reportA.summary =
+      "Synthetic QA passed with limitations: the scheduled transition is unverified.";
+    reportA.checks.push({
+      checkId: "scheduled-transition",
+      name: "Scheduled entitlement transition",
+      status: "blocked",
+      expected: "The same key is denied after entitlement removal.",
+      observed:
+        "The synthetic billing environment schedules the transition for a future date and has no supported immediate transition control.",
+      evidence: [],
+      startedAt: "2026-09-30T10:00:01.000Z",
+      completedAt: "2026-09-30T10:00:02.000Z",
+    });
     start("attempt-a");
     expect((await post("attempt-a", reportA)).status).toBe(200);
+    expect(store.getTask(taskId)?.state).toBe("qa_passed");
+    expect(store.getLatestQaReport(taskId)?.report.checks).toEqual(reportA.checks);
+    expect(store.getPendingNotionStatusUpdates()).toEqual([
+      expect.objectContaining({ status: "QA Passed" }),
+    ]);
     expect(store.acceptNotionTrigger(input, "In QA", "2026-09-30T11:00:00.000Z").outcome).toBe(
       "accepted",
     );

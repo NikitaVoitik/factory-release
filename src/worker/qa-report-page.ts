@@ -67,6 +67,18 @@ export function renderQaReportHtml(
       ? "blocked"
       : report.verdict.outcome;
 
+  const limitations =
+    outcome === "passed" && report.evidence.status === "complete"
+      ? report.checks.filter((check) => check.status === "blocked" && check.completedAt !== null)
+      : [];
+
+  const label = limitations.length > 0 ? "Passed with limitations" : outcome;
+
+  const unverified =
+    limitations.length > 0
+      ? `<section class="result blocked" aria-labelledby="unverified"><h2 id="unverified">What remains unverified</h2><ul>${limitations.map((check) => `<li>${escape(check.name)} — ${escape(check.observed)}</li>`).join("")}</ul></section>`
+      : "";
+
   const counts = (["passed", "failed", "blocked"] as const)
     .map((status) => `${report.checks.filter((check) => check.status === status).length} ${status}`)
     .join(" · ");
@@ -131,10 +143,11 @@ export function renderQaReportHtml(
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; media-src 'self'; style-src 'sha256-${styleHash}'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
-<title>QA ${outcome} — ${escape(report.task.title)}</title><style>${STYLE}</style>
+<title>QA ${label} — ${escape(report.task.title)}</title><style>${STYLE}</style>
 </head><body><main>
 <p class="eyebrow">Factory · QA evidence</p><h1>${escape(report.task.title)}</h1>
-<section class="result ${outcome}" aria-labelledby="result"><h2 id="result">QA ${outcome}</h2><p>${counts}</p><p>${escape(report.verdict.summary)}</p>${warning}</section>
+<section class="result ${outcome}" aria-labelledby="result"><h2 id="result">QA ${label}</h2><p>${counts}</p><p>${escape(report.verdict.summary)}</p>${warning}</section>
+${unverified}
 <nav aria-label="Report navigation"><a href="#checks">Checks</a><a href="#screenshots">Screenshots (${screenshots.length})</a><a href="#videos">Videos (${videos.length})</a><a href="#artifacts">All artifacts (${manifest.artifacts.length})</a></nav>
 <nav aria-label="Report downloads"><a href="report.md">Markdown report</a><a href="report.json">JSON report</a><a href="manifest.json">Artifact manifest</a></nav>
 <p class="meta">Generated ${escape(report.generatedAt)} · ${escape(report.attempt.mode)} QA · ${escape(report.attempt.runtime.client)} client / ${escape(report.attempt.runtime.backend)} backend</p>
