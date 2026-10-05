@@ -2,15 +2,25 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, test } from "vitest";
+import { createRequire } from "node:module";
+import { expect, test, vi } from "vitest";
 import * as v from "valibot";
 import { openFactoryDatabase } from "../persistence/database.ts";
 import { TaskStore } from "../persistence/task-store.ts";
 import { CodexCloudDispatcher } from "./codex-cloud-dispatcher.ts";
+import { requestQaRepairReview } from "./codex-cloud-github.ts";
 
 // Owner boundary risks: historical closed/multiple refs blocking admission,
 // unchanged task PRs passing after retry, lost head lineage/CAS across restart,
 // retargeting old reservations, and duplicate submission.
+// Reviewer failure inventory at this SQLite/process/GitHub owner:
+// wrong policy; historical/unchanged source requests; request before head/CAS
+// acceptance; omitted new/updated repair PR; self-review preemptively skipped;
+// provider error/output leaks or poisoned acceptance/QA admission; restart
+// retry/resubmission; ordinary software mistaken for a QA-driven repair.
+// Additional budget risk: a silent/SIGTERM-resistant reviewer holds shared
+// reconciliation for the metadata command's 120s instead of its own 10s cap.
+// Existing tests prove publication but do not observe reviewer transport.
 async function fixture(
   repair = true,
   failure?: "closed" | "missing",
@@ -31,6 +41,9 @@ async function fixture(
 
   const githubPath = join(root, "github.json");
   const comparisonPath = join(root, "comparison.json");
+  const reviewPath = join(root, "reviews.json");
+  const reviewFailurePath = join(root, "review-failure");
+  const reviewPidPath = join(root, "review-pid");
   const log = join(root, "exec.json");
   const cli = join(root, "codex");
   const gh = join(root, "gh");
@@ -52,6 +65,7 @@ async function fixture(
     html_url: ref.url,
     state: failure === "closed" ? "closed" : "open",
     merged: failure === "closed",
+    user: { login: "NikitaVoitik" },
     head: {
       ref: ref.branch,
       sha: "a".repeat(40),
@@ -64,6 +78,8 @@ async function fixture(
 
   await writeFile(githubPath, JSON.stringify(prs));
   await writeFile(comparisonPath, JSON.stringify({ status: "ahead" }));
+  await writeFile(reviewPath, "[]");
+  await writeFile(reviewFailurePath, "");
   await writeFile(log, "[]");
   await writeFile(
     cli,
@@ -87,6 +103,33 @@ if (process.argv[3] === "list") {
     gh,
     `#!/usr/bin/env node
 const fs = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] === "pr" && args[1] === "edit" && args[3] === "--add-reviewer") {
+  const Database = require(${JSON.stringify(createRequire(import.meta.url).resolve("better-sqlite3"))});
+  const db = new Database(${JSON.stringify(path)}, {readonly:true});
+  const pending = db.prepare("SELECT COUNT(*) AS count FROM work_orders JOIN attempts ON attempts.id = work_orders.attempt_id WHERE work_orders.status = 'reserved' AND attempts.status = 'running'").get().count;
+  db.close();
+  if (pending) process.exit(9); // Synthetic provider refuses requests before acceptance.
+  const reviews = JSON.parse(fs.readFileSync(${JSON.stringify(reviewPath)}));
+  reviews.push({url: args[2], reviewer: args[4]});
+  fs.writeFileSync(${JSON.stringify(reviewPath)}, JSON.stringify(reviews));
+  const failure = fs.readFileSync(${JSON.stringify(reviewFailurePath)}, "utf8");
+  if (failure) {
+    process.stderr.write("SYNTHETIC-PRIVATE provider detail: " + failure);
+    if (failure === "oversized" || failure === "hung") {
+      fs.writeFileSync(${JSON.stringify(reviewPidPath)}, String(process.pid));
+      process.on("SIGTERM", () => {});
+      if (failure === "oversized") process.stdout.write("SYNTHETIC-PRIVATE" + "x".repeat(2_100_000));
+      setInterval(() => {}, 1000);
+    } else {
+      process.stdout.write("SYNTHETIC-PRIVATE response body");
+      process.exit(1);
+    }
+  } else {
+    process.stdout.write("SYNTHETIC-PRIVATE success body");
+  }
+  return;
+}
 const endpoint = process.argv.at(-1);
 if (endpoint.includes("/compare/")) { process.stdout.write(fs.readFileSync(${JSON.stringify(comparisonPath)})); process.exit(0); }
 const prs = JSON.parse(fs.readFileSync(${JSON.stringify(githubPath)}));
@@ -206,6 +249,37 @@ process.stdout.write(JSON.stringify(endpoint.includes("?") ? [pr && pr.state ===
       new CodexCloudDispatcher(store, options).dispatchNext(canAdmit),
     reconcile: () => new CodexCloudDispatcher(store, options).reconcile(),
     prompts: async () => v.parse(v.array(v.string()), JSON.parse(await readFile(log, "utf8"))),
+    reviews: async () =>
+      v.parse(
+        v.array(v.object({ url: v.string(), reviewer: v.string() })),
+        JSON.parse(await readFile(reviewPath, "utf8")),
+      ),
+    reviewFailure: (mode: string) => writeFile(reviewFailurePath, mode),
+    reviewPid: async () => Number(await readFile(reviewPidPath, "utf8")),
+    reviewFactory: () =>
+      requestQaRepairReview(gh, {
+        repository: "factory",
+        url: "https://github.com/example-org/factory/pull/71",
+      }),
+    newPublications(repositories: readonly string[]) {
+      return writeFile(
+        githubPath,
+        JSON.stringify(
+          repositories.map((repository, index) => ({
+            html_url: `https://github.com/example-org/${repository}/pull/${100 + index}`,
+            body: "Factory task: repair-task",
+            state: "open",
+            user: { login: "NikitaVoitik" },
+            head: {
+              ref: "feat/readable-repair-task",
+              sha: "b".repeat(40),
+              repo: { full_name: `example-org/${repository}` },
+            },
+            base: { repo: { full_name: `example-org/${repository}` } },
+          })),
+        ),
+      );
+    },
     diverged: () => writeFile(comparisonPath, JSON.stringify({ status: "diverged" })),
     stablePublication(headSha: string, url?: string, owner = "repair-task") {
       return writeFile(
@@ -343,6 +417,7 @@ process.stdout.write(JSON.stringify(endpoint.includes("?") ? [pr && pr.state ===
             .map((attempt) => store.getCloudAttempt(attempt.id))
             .filter(Boolean),
           submissions: (await this.prompts()).length,
+          reviewerRequests: await this.reviews(),
         }),
       );
       database.$client.close();
@@ -350,6 +425,167 @@ process.stdout.write(JSON.stringify(endpoint.includes("?") ? [pr && pr.state ===
     },
   };
 }
+
+test("reviewer-specific process budget hard-kills a silent provider without asserting definitive rejection", async () => {
+  const f = await fixture();
+  let watchdog: NodeJS.Timeout | undefined;
+  let timedOut = false;
+  let request: Promise<void> | undefined;
+
+  try {
+    await f.reviewFailure("hung");
+    request = f.reviewFactory();
+    await Promise.race([
+      request,
+      new Promise<never>((_resolve, reject) => {
+        watchdog = setTimeout(() => {
+          timedOut = true;
+          reject(new Error("Reviewer exceeded its reconciliation budget"));
+        }, 15_000);
+      }),
+    ]);
+    expect(await f.reviews()).toHaveLength(1);
+    const pid = await f.reviewPid();
+
+    expect(() => process.kill(pid, 0)).toThrow(/ESRCH/u);
+  } finally {
+    clearTimeout(watchdog);
+
+    if (timedOut) {
+      process.kill(await f.reviewPid(), "SIGKILL");
+    }
+
+    await request;
+    await f.cleanup();
+  }
+}, 20_000);
+
+test("GitHub adapter includes factory reviewer policy without expanding Cloud product discovery", async () => {
+  const f = await fixture();
+
+  try {
+    await f.reviewFactory();
+    expect(await f.reviews()).toEqual([
+      { url: "https://github.com/example-org/factory/pull/71", reviewer: "NikitaVoitik" },
+    ]);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("new imported QA-repair publications use repository policy, while ordinary software never requests review", async () => {
+  const f = await fixture(true, "missing", true);
+  const ordinary = await fixture(false);
+
+  try {
+    await f.dispatch();
+    await f.newPublications([
+      "client",
+      "extension",
+      "signaling",
+      "server",
+      "parser",
+      "social-data-package",
+      "admin_pannel",
+      "lambdas",
+      "viral_scraper",
+    ]);
+    await f.reconcile();
+    expect(f.store.getTask("repair-task")?.state).toBe("prepped");
+    expect(await f.reviews()).toEqual(
+      expect.arrayContaining([
+        { url: "https://github.com/example-org/client/pull/100", reviewer: "NikitaVoitik" },
+        { url: "https://github.com/example-org/extension/pull/101", reviewer: "NikitaVoitik" },
+        { url: "https://github.com/example-org/signaling/pull/102", reviewer: "NikitaVoitik" },
+        { url: "https://github.com/example-org/server/pull/103", reviewer: "example-reviewer" },
+        { url: "https://github.com/example-org/parser/pull/104", reviewer: "example-reviewer" },
+        { url: "https://github.com/example-org/social-data-package/pull/105", reviewer: "example-reviewer" },
+        { url: "https://github.com/example-org/admin_pannel/pull/106", reviewer: "example-reviewer" },
+        { url: "https://github.com/example-org/lambdas/pull/107", reviewer: "example-reviewer" },
+        { url: "https://github.com/example-org/viral_scraper/pull/108", reviewer: "example-reviewer" },
+      ]),
+    );
+    expect(await f.reviews()).toHaveLength(9);
+    await ordinary.dispatch();
+    await ordinary.stablePublication("b".repeat(40));
+    await ordinary.reconcile();
+    expect(ordinary.store.getTask("repair-task")?.state).toBe("prepped");
+    expect(await ordinary.reviews()).toEqual([]);
+  } finally {
+    await f.cleanup();
+    await ordinary.cleanup();
+  }
+}, 30_000);
+
+test.each(["", "self-review", "provider-error", "oversized"])(
+  "updated repair review %s is attempted once after acceptance, never poisons QA admission or restart",
+  async (failure) => {
+    const f = await fixture();
+    const receipts: string[] = [];
+
+    const info = vi.spyOn(console, "info").mockImplementation((message: string) => {
+      receipts.push(message);
+    });
+
+    const error = vi.spyOn(console, "error").mockImplementation((message: string) => {
+      receipts.push(message);
+    });
+
+    try {
+      const started = await f.dispatch();
+
+      if (started.type !== "started") {
+        throw new Error("No repair attempt");
+      }
+
+      await f.reviewFailure(failure);
+      await f.stablePublication("b".repeat(40));
+      await f.reconcile();
+      expect(f.store.getTask("repair-task")?.state).toBe("prepped");
+      expect(f.store.getCloudAttempt(started.attemptId)?.status).toBe("submitted");
+      expect(f.store.getWorkOrderStatus(started.attemptId)?.status).toBe("completed");
+      // Server's unchanged historical source is not this attempt's publication.
+      expect(await f.reviews()).toEqual([
+        { url: "https://github.com/example-org/client/pull/51", reviewer: "NikitaVoitik" },
+      ]);
+      expect(f.store.getTask("repair-task")?.pullRequests).toContainEqual({
+        ...f.refs[1],
+        published: true,
+      });
+      expect(receipts).toEqual([
+        `qa_repair_review_request_${failure ? "failed" : "succeeded"} https://github.com/example-org/client/pull/51 NikitaVoitik`,
+      ]);
+      f.restart();
+      await f.reconcile();
+      expect(await f.dispatch()).toEqual({ type: "queue_empty" });
+      expect(await f.reviews()).toHaveLength(1);
+      expect(await f.prompts()).toHaveLength(1);
+      // Existing Notion-triggered QA admission must still work after rejection.
+      expect(
+        f.store.acceptNotionTrigger(
+          {
+            source: "notion",
+            sourceId: "synthetic-repair",
+            title: "Readable repair task",
+            description: "Offline contract",
+            complexity: "S",
+            taskTypes: [],
+          },
+          "Prepped",
+          "2026-05-02T00:00:00.000Z",
+        ).outcome,
+      ).toBe("accepted");
+      expect(f.store.getQueuedEntries()).toEqual([
+        expect.objectContaining({ taskId: "repair-task", workType: "qa" }),
+      ]);
+    } finally {
+      info.mockRestore();
+      error.mockRestore();
+      await f.cleanup();
+    }
+  },
+  30_000,
+);
 
 test("merged QA source keeps its original branch and a descendant follow-up PR completes after restart", async () => {
   const f = await fixture(true, "closed", true);
@@ -371,6 +607,9 @@ test("merged QA source keeps its original branch and a descendant follow-up PR c
       url: "https://github.com/example-org/client/pull/99",
       published: true,
     });
+    expect(await f.reviews()).toEqual([
+      { url: "https://github.com/example-org/client/pull/99", reviewer: "NikitaVoitik" },
+    ]);
     expect(await f.dispatch()).toEqual({ type: "queue_empty" });
     expect(await f.prompts()).toHaveLength(1);
   } finally {
@@ -386,6 +625,7 @@ test("historical open PRs alone cannot complete a Cloud software attempt", async
     expect(result.type).toBe("started");
     await f.reconcile();
     expect(f.store.getTask("repair-task")?.state).toBe("implementing");
+    expect(await f.reviews()).toEqual([]);
     expect(await f.prompts()).toHaveLength(1);
   } finally {
     await f.cleanup();
@@ -452,6 +692,7 @@ test.each(["replacement-pr", "diverged-head", "changed-task"] as const)(
       await f.reconcile();
       expect(f.store.getTask("repair-task")?.state).toBe("implementing");
       expect(f.store.getCloudAttempt(result.attemptId)?.status).toBe("quarantined");
+      expect(await f.reviews()).toEqual([]);
       f.restart();
       expect(await f.dispatch()).toEqual({ type: "queue_empty" });
       expect(await f.prompts()).toHaveLength(1);
@@ -481,6 +722,12 @@ test("a later QA failure reserves the same task branch with a fresh observed hea
       "b".repeat(40),
     );
     expect(await f.prompts()).toHaveLength(2);
+    await f.stablePublication("c".repeat(40));
+    await f.reconcile();
+    expect(await f.reviews()).toEqual([
+      { url: "https://github.com/example-org/client/pull/51", reviewer: "NikitaVoitik" },
+      { url: "https://github.com/example-org/client/pull/51", reviewer: "NikitaVoitik" },
+    ]);
   } finally {
     await f.cleanup();
   }

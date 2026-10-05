@@ -24,10 +24,11 @@ export async function readCommand(
   args: readonly string[],
   input = "",
   outputLimit = 2_000_000,
+  timeoutMs = 120_000,
 ): Promise<string> {
   const child = spawn(executable, [...args], {
     stdio: ["pipe", "pipe", "ignore"],
-    timeout: 120_000,
+    timeout: timeoutMs,
     killSignal: "SIGKILL",
   });
 
