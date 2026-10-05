@@ -11,7 +11,7 @@ export interface SoftwareTarget {
   }[];
 }
 
-/** Original linked PRs own their branch; immutable old reservations retain their target. */
+/** The last task-linked PR per repository owns its branch; old reservations retain their target. */
 export function softwareTarget(request: {
   readonly task: Pick<LaunchRequest["task"], "id" | "title" | "pullRequests" | "taskTypes">;
   readonly softwareBranch?: string;
@@ -42,10 +42,6 @@ export function softwareTarget(request: {
     const references = request.task.pullRequests.filter((pr) => pr.repository === repository);
     const originals = references.filter((pr) => !pr.published);
     const candidates = originals.length ? originals : references;
-
-    if (new Set(candidates.map((pr) => pr.branch)).size > 1) {
-      throw new Error(`Ambiguous linked PR branches for ${repository}`);
-    }
 
     const pr = candidates.at(-1);
 

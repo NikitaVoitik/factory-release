@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { LaunchRequest } from "../dispatcher/local-dispatcher.ts";
 import { softwareTarget } from "./software-target.ts";
 
-// Failures: replacing the original branch with a repair branch, choosing among
-// conflicting linked branches, UUID names for new work, and retargeting old reservations.
+// Failures: replacing the original branch with a repair branch, not selecting
+// the last linked branch, UUID names for new work, and retargeting old reservations.
 function request(
   pullRequests: LaunchRequest["task"]["pullRequests"] = [],
   title = "Pro AI",
@@ -38,16 +38,38 @@ describe("software branch policy", () => {
       pullRequestUrl: original.url,
     });
   });
-  it("rejects conflicting original branches in the same repository", () => {
-    expect(() =>
-      softwareTarget(
+  it.each([false, true])(
+    "selects the last linked branch per repository: reversed=%s",
+    (reversed) => {
+      const other = {
+        ...original,
+        branch: "feat/other",
+        url: "https://github.com/example-org/server/pull/734",
+      };
+
+      const target = softwareTarget(
         request([
-          original,
-          { ...original, branch: "feat/other", url: "https://github.com/example-org/server/pull/734" },
+          ...(reversed ? [other, original] : [original, other]),
+          {
+            repository: "client",
+            branch: "fix/client",
+            url: "https://github.com/example-org/client/pull/42",
+          },
         ]),
-      ),
-    ).toThrow("Ambiguous linked PR branches for server");
-  });
+      );
+
+      expect(target.repositories).toContainEqual({
+        repository: "server",
+        branch: reversed ? original.branch : other.branch,
+        pullRequestUrl: reversed ? original.url : other.url,
+      });
+      expect(target.repositories).toContainEqual({
+        repository: "client",
+        branch: "fix/client",
+        pullRequestUrl: "https://github.com/example-org/client/pull/42",
+      });
+    },
+  );
   it.each([
     ["Pro AI", [], "feat/pro-ai"],
     ["", [], "feat/task"],
