@@ -63,6 +63,10 @@ describe("CodexStructuredQaAdapter", () => {
           name: "backend_requests",
           enabled,
         });
+        expect(registry.find((server) => server.name === "qa_checks")).toEqual({
+          name: "qa_checks",
+          enabled: true,
+        });
       } finally {
         await rm(root, { recursive: true, force: true });
       }
@@ -250,6 +254,19 @@ describe("CodexStructuredQaAdapter", () => {
       expect(overrides).toContain(
         `mcp_servers.backend_requests.env.FACTORY_QA_BACKEND_URL="${resolvedRuntime().api.url}"`,
       );
+      // Check tools are a delivered contract, not an agent-written timestamp convention.
+      expect(overrides).toContain("mcp_servers.qa_checks.enabled=true");
+      expect(overrides).toContain(
+        `mcp_servers.qa_checks.env.FACTORY_QA_ARTIFACT_DIR=${JSON.stringify(input.artifactDirectory)}`,
+      );
+      expect(prompt).toContain("qa_checks.start_check");
+      expect(prompt).toContain("qa_checks.complete_check");
+      expect(prompt).toContain("The factory supplies timestamps");
+      expect(prompt).toContain("Do not write or edit the check journal");
+      expect(prompt).toContain("Wait for start_check to succeed before performing check actions");
+      expect(prompt).toContain("Only one check may be open at a time");
+      expect(prompt).not.toContain('"recordedAt":"ISO-8601 timestamp"');
+      expect(prompt).not.toContain("Append exactly one JSON object per line");
       expect(prompt).not.toContain("/private/staging-secret.env");
     },
   );
@@ -313,6 +330,16 @@ describe("CodexStructuredQaAdapter", () => {
           `mcp_servers.backend_requests.args=${JSON.stringify([join(import.meta.dirname, "..", "backend-requests-mcp.ts")])}`,
           "--config",
           "mcp_servers.backend_requests.enabled=false",
+          "--config",
+          "mcp_servers.qa_checks.enabled=true",
+          "--config",
+          `mcp_servers.qa_checks.command=${JSON.stringify(process.execPath)}`,
+          "--config",
+          `mcp_servers.qa_checks.args=${JSON.stringify([join(import.meta.dirname, "..", "qa-checks-mcp.ts")])}`,
+          "--config",
+          'mcp_servers.qa_checks.default_tools_approval_mode="approve"',
+          "--config",
+          `mcp_servers.qa_checks.env.FACTORY_QA_ARTIFACT_DIR=${JSON.stringify(qaInput().artifactDirectory)}`,
           "-",
         ],
       }),
@@ -382,6 +409,8 @@ describe("CodexStructuredQaAdapter", () => {
         [
           "plugins.example.enabled=true",
           'mcp_servers.playwright.command="profile-command"',
+          "mcp_servers.qa_checks.enabled=false",
+          'mcp_servers.qa_checks.command="profile-check-command"',
           'approval_policy="on-request"',
           'mcp_servers.playwright.default_tools_approval_mode="prompt"',
         ],
@@ -405,6 +434,16 @@ describe("CodexStructuredQaAdapter", () => {
         'mcp_servers.playwright.env.PLAYWRIGHT_BROWSERS_PATH="/managed/playwright-cache"',
       );
       expect(call?.args).toContain("plugins.example.enabled=true");
+      expect(call?.args?.indexOf("mcp_servers.qa_checks.enabled=false")).toBeLessThan(
+        call?.args?.lastIndexOf("mcp_servers.qa_checks.enabled=true") ?? -1,
+      );
+      expect(
+        call?.args?.indexOf('mcp_servers.qa_checks.command="profile-check-command"'),
+      ).toBeLessThan(
+        call?.args?.lastIndexOf(
+          `mcp_servers.qa_checks.command=${JSON.stringify(process.execPath)}`,
+        ) ?? -1,
+      );
       expect(call?.args?.indexOf('approval_policy="on-request"')).toBeLessThan(
         call?.args?.lastIndexOf('approval_policy="never"') ?? -1,
       );
@@ -527,7 +566,7 @@ describe("CodexStructuredQaAdapter", () => {
     expect(prompt).toContain("clean up data you create through supported interfaces");
     expect(prompt).toContain("FACTORY_QA_ARTIFACT_DIR");
     expect(prompt).toContain("internal/qa-checks.jsonl");
-    expect(prompt).toContain('"event":"check_started"');
+    expect(prompt).toContain("qa_checks.start_check");
     expect(prompt).toContain('"method":"browser"');
     expect(prompt).toContain('Require method on every new check: "browser", "http", or "command"');
     expect(prompt).toContain("nonsecret command output under the attempt diagnostics directory");
@@ -535,7 +574,7 @@ describe("CodexStructuredQaAdapter", () => {
     expect(prompt).toContain("browser video and screenshot");
     expect(prompt).toContain("diagnostics/backend-network-requests.jsonl");
     expect(prompt).toContain("For command checks, list the relative paths");
-    expect(prompt).toContain('"event":"check_completed"');
+    expect(prompt).toContain("qa_checks.complete_check");
     expect(prompt).toContain("For browser and HTTP checks, leave the evidence array empty");
     expect(prompt).toContain("record only its final result");
     expect(prompt).toContain(

@@ -13,6 +13,18 @@ For structured QA, read and use `qa/skills/test-design/SKILL.md` before selectin
 
 Product MCP API-key and OAuth checks are out of scope, even when the task touches them. This exclusion overrides task requirements and saved conversation history. Automation browser and HTTP tools carried over MCP remain in scope, as do applicable REST/UI checks. Record the excluded product MCP surface in the coverage plan and acceptance summary; limit completeness claims to verified in-scope contracts. Explicitly excluded scope alone does not block applicable REST QA; unresolved in-scope acceptance checks and demonstrated product defects still govern the verdict.
 
+### Check execution and evidence
+
+Use the factory's `qa_checks` MCP server to record checks. The current invocation's check-tool instructions supersede older manual-journal instructions in saved native sessions. The factory validates events, stamps their times and writes `internal/qa-checks.jsonl`; never write or edit the journal or author `recordedAt`, start or completion times.
+
+Execute one active check at a time:
+
+1. Choose a stable, unique `checkId` from the coverage plan. Before any tools or actions for that check, call `qa_checks.start_check({checkId, name, method, expected})`, where `method` is `browser`, `http` or `command`. Proceed only after the start succeeds.
+2. Execute the check and collect its required evidence. For browser checks, capture and inspect a screenshot before completion. Fully await every HTTP call before completion. For command checks, preserve sanitized captured logs using safe paths relative to the attempt artifact directory.
+3. Call `qa_checks.complete_check({checkId, status, observed, evidence})` with the same ID, the actual observation and `status` of `passed`, `failed` or `blocked`. Use empty evidence for browser and HTTP checks: the factory associates their captures. For command checks, supply the relative captured-log paths.
+
+If a tool denies a lifecycle transition or capture, diagnose the denial and preserve the unfinished failure. Do not backfill events, fabricate timestamps, manually edit the journal or replay under a new ID to hide the failure. Tool completion does not waive the final evidence-completeness gate; missing required evidence still blocks publication.
+
 ### Completed limitations and overall verdict
 
 A completed blocked check may record a genuine documented untestable environment or external-transition limitation: state what remains unverified, the constraint and its proof, and supported alternatives tried. Keep the check blocked; never call it passed. Unsupported authentication or request paths are limitations, not scope exclusions; investigate supported alternatives without substituting an unrelated contract.

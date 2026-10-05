@@ -38,6 +38,7 @@ Give each selected scenario:
 
 | Field          | Required content                                                   |
 | -------------- | ------------------------------------------------------------------ |
+| Check ID       | Stable, unique identifier used throughout execution and reporting  |
 | Coverage       | Obligation and model row, partition, boundary, or transition       |
 | Starting state | Isolated identity/data and verified prerequisites                  |
 | Action         | Observable steps using an available verification method            |
@@ -61,6 +62,8 @@ Name plausible incorrect implementations that could still pass the plan: an over
 Prune duplicate scenarios only after retaining the distinct regression they protect. Test count and method count are not coverage measures.
 
 **Done when:** the plan explains both the credible mistakes it detects and the material mistakes it cannot currently rule out.
+
+Execute the selected scenarios using the playbook's **Check execution and evidence** lifecycle before reconciling results.
 
 ## 5. Reconcile results with the plan
 
