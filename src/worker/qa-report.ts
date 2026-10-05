@@ -219,7 +219,7 @@ export function assembleQaReport(
     );
   }
 
-  if (verdict.outcome === "passed" && checks.some((check) => check.status !== "passed")) {
+  if (verdict.outcome === "passed" && !checksSupportPassedVerdict(checks)) {
     return blockedReport(
       verdict.summary,
       "The final verdict conflicts with the reported check results.",
@@ -414,6 +414,13 @@ function reportOutcomeAgrees(report: {
     : report.blockingReason === null &&
         report.checks.length > 0 &&
         (report.outcome === "passed"
-          ? report.checks.every((check) => check.status === "passed")
+          ? checksSupportPassedVerdict(report.checks)
           : report.checks.some((check) => check.status === "failed"));
+}
+
+function checksSupportPassedVerdict(checks: readonly QaCheck[]): boolean {
+  return (
+    checks.some((check) => check.status === "passed") &&
+    checks.every((check) => check.completedAt !== null && check.status !== "failed")
+  );
 }

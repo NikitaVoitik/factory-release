@@ -13,6 +13,16 @@ For structured QA, read and use `qa/skills/test-design/SKILL.md` before selectin
 
 Product MCP API-key and OAuth checks are out of scope, even when the task touches them. This exclusion overrides task requirements and saved conversation history. Automation browser and HTTP tools carried over MCP remain in scope, as do applicable REST/UI checks. Record the excluded product MCP surface in the coverage plan and acceptance summary; limit completeness claims to verified in-scope contracts. Explicitly excluded scope alone does not block applicable REST QA; unresolved in-scope acceptance checks and demonstrated product defects still govern the verdict.
 
+### Completed limitations and overall verdict
+
+A completed blocked check may record a genuine documented untestable environment or external-transition limitation: state what remains unverified, the constraint and its proof, and supported alternatives tried. Keep the check blocked; never call it passed. Unsupported authentication or request paths are limitations, not scope exclusions; investigate supported alternatives without substituting an unrelated contract.
+
+Overall passed may coexist with these limitations only when meaningful in-scope checks executed and passed, with no failed checks, incomplete execution, integrity failures or evidence failures. The summary must explicitly say "passed with limitations" and name the remaining unverified contracts. No checks or all-blocked checks cannot pass.
+
+Temporary runtime, authentication or tool failures, unfinished checks, invalid journals and missing required executed evidence remain blocking. Actual product failed assertions are not waivable. Re-evaluate saved run/task reports; never automatically convert an earlier blocked result under this policy.
+
+Completed blocked limitations still require the existing method-specific evidence: collect browser screenshot/video proof of the constraint when required. This verdict policy does not waive media or evidence completeness requirements. Missing screenshots remain a separate potential publication blocker even when the limitation permits an overall passed verdict.
+
 When a broad repository check fails, compare it with clean `origin/main` and distinguish identical baseline diagnostics from task-introduced failures.
 
 ## Setup and startup repair
@@ -23,8 +33,8 @@ In structured QA, actively solve setup and startup problems before deciding that
 - If startup requires a repository change, you may make a temporary dependency, lockfile, build, or source repair in the prepared checkout. Preserve the original revision and failure, save a sanitized diff, and record which checks ran before and after the repair. Do not commit, push, or publish the repair yourself.
 - A workaround must leave the required behavior testable. Installing with `--ignore-scripts` alone does not repair native dependencies; complete the required builds and verify startup. Do not disable compiler diagnostics, authentication, entitlement enforcement, or required assertions to make a check pass.
 - Preserve sanitized commands, failure output, repair steps, and health-check results in the supplied runtime-log or diagnostics directory. Reference these artifacts in command checks and summarize remaining setup limitations and temporary repository changes in the report. Keep credentials and user data out of logs and diffs.
-- Re-run affected checks after a repair. A pass on a temporarily modified product does not establish a pass for the original candidate. Report a demonstrated candidate defect as failed even if your temporary repair works; let the software repair loop publish it. For an unrelated baseline repair, identify the altered setup and its coverage limits explicitly. If the required candidate behavior remains unverified, report blocked.
-- Use the selected local or staging runtime. Local repairs do not authorize changing shared staging services or switching targets. Report blocked only after reasonable targeted repair attempts cannot resolve the prerequisite, with the remaining error and the capability or durable fix needed.
+- Re-run affected checks after a repair. A pass on a temporarily modified product does not establish a pass for the original candidate. Report a demonstrated candidate defect as failed even if your temporary repair works; let the software repair loop publish it. For an unrelated baseline repair, identify the altered setup and its coverage limits explicitly. Reconcile unverified behavior under the completed-limitations policy above.
+- Use the selected local or staging runtime. Local repairs do not authorize changing shared staging services or switching targets. Complete a setup check as blocked only after reasonable targeted repair attempts cannot resolve the prerequisite, with the remaining error and the capability or durable fix needed; temporary setup failures still block the overall verdict.
 
 ## Account and subscription setup
 

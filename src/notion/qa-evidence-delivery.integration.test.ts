@@ -523,6 +523,158 @@ test.each([
   ).toThrow("QA evidence download requires a bucket and HTTPS origin only");
 });
 
+// Notification presentation is owned by delivery through the real Notion client,
+// not a direct call to the rich-text formatter.
+test.each([
+  ["passed", "complete", "QA: Passed with limitations"],
+  ["passed", "incomplete", "QA: Blocked"],
+  ["blocked", "complete", "QA: Blocked"],
+  ["failed", "complete", "QA: Failed"],
+  [
+    "passed",
+    "complete",
+    "QA: Passed with limitations",
+    `${"a".repeat(1969)}😀${"🧪".repeat(1200)}`,
+    false,
+  ],
+  ["passed", "complete", "QA: Passed with limitations", "🧪".repeat(100_000), true],
+] as const)(
+  "delivers %s / %s without hiding constraints",
+  async (outcome, status, heading, observed = "Sandbox denied <access>", oversized = false) => {
+    const database = openFactoryDatabase(":memory:");
+    const store = new TaskStore(database);
+    const posted: string[] = [];
+    const postedLinks: string[] = [];
+
+    const source = new NotionApiTaskSource("synthetic-token", async (_url, init) => {
+      if (init?.method !== "POST") {
+        return Response.json({ results: [], has_more: false, next_cursor: null });
+      }
+
+      const body = v.parse(
+        v.object({
+          rich_text: v.pipe(
+            v.array(
+              v.object({
+                text: v.object({
+                  content: v.pipe(
+                    v.string(),
+                    v.maxLength(2000),
+                    v.check((text) => !/\p{Surrogate}/u.test(text)),
+                  ),
+                  link: v.optional(v.object({ url: v.string() })),
+                }),
+              }),
+            ),
+            v.maxLength(100),
+          ),
+        }),
+        JSON.parse(v.parse(v.string(), init.body)),
+      );
+
+      const text = body.rich_text.map((part) => part.text.content).join("");
+      posted.push(text);
+      postedLinks.push(
+        ...body.rich_text.flatMap((part) => (part.text.link ? [part.text.link.url] : [])),
+      );
+
+      return Response.json({ id: "synthetic-comment", rich_text: [{ plain_text: text }] });
+    });
+
+    try {
+      const accepted = store.acceptNotionTrigger(
+        {
+          source: "notion",
+          sourceId: "synthetic-page",
+          externalId: "ECM-92",
+          title: "Synthetic",
+          description: "Synthetic",
+          complexity: "S",
+          taskTypes: [],
+        },
+        "In QA",
+        clock(),
+      );
+
+      expect(accepted.outcome).toBe("accepted");
+
+      const snapshot = store.reserveNextWorkOrder(
+        "limited-attempt",
+        digestAttemptCredential("synthetic"),
+      );
+
+      if (!snapshot) {
+        throw new Error("Missing work order");
+      }
+
+      expect(
+        store.finishQaAttempt(snapshot.task.id, snapshot.attemptId, {
+          outcome,
+          summary: "Verified reachable behavior",
+          blockingReason: outcome === "blocked" ? "Historical blocked result" : null,
+          checks: [
+            {
+              checkId: "reachable",
+              name: "Reachable",
+              status: outcome === "failed" ? "failed" : "passed",
+              expected: "Reachable",
+              observed: "Observed",
+              startedAt: clock(),
+              completedAt: clock(),
+              evidence: [],
+            },
+            {
+              checkId: "external",
+              name: "External <access>",
+              status: "blocked",
+              expected: "Accessible",
+              observed,
+              startedAt: clock(),
+              completedAt: clock(),
+              evidence: [],
+            },
+          ],
+          repositories: [],
+          evidencePackage: {
+            status,
+            warnings: status === "incomplete" ? ["Missing media"] : [],
+            manifestRef: {
+              bucket: "synthetic-evidence",
+              key: `qa/${snapshot.task.id}/${snapshot.attemptId}/${"a".repeat(64)}-11111111-1111-4111-8111-111111111111/manifest.json`,
+              sha256: "a".repeat(64),
+              reportFile: "report.html",
+            },
+          },
+        }).accepted,
+      ).toBe(true);
+      await new NotionQaEvidenceDelivery(store, source, {
+        origin: "https://evidence.example",
+        bucket: "synthetic-evidence",
+      }).sync();
+      expect(posted).toHaveLength(1);
+      expect(posted[0]).toMatch(new RegExp(`^${heading}\\n`));
+      expect(
+        posted[0]?.includes(`What remains unverified\n- External <access> — ${observed}`),
+      ).toBe(heading === "QA: Passed with limitations" && !oversized);
+      expect(
+        posted[0]?.includes(
+          "Full limitation details exceed the comment limit; view the QA report for every unverified check and observed constraint.",
+        ),
+      ).toBe(oversized);
+      expect(postedLinks).toContain(
+        store.getQaEvidenceComment(snapshot.task.id, snapshot.attemptId)?.url,
+      );
+      expect(posted[0]).toContain(
+        outcome === "failed"
+          ? "0 passed · 1 failed · 1 blocked"
+          : "1 passed · 0 failed · 1 blocked",
+      );
+    } finally {
+      database.$client.close();
+    }
+  },
+);
+
 // Distinct transport contract: ambiguity/denial on one page cannot duplicate its
 // non-idempotent POST or starve an independently acknowledged page.
 test.each([

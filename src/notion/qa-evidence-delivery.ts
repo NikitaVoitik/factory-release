@@ -117,6 +117,18 @@ export function createQaEvidenceComment(
   link: QaEvidenceLink,
 ): NotionQaEvidenceComment {
   const outcomes = { passed: "Passed", failed: "Failed", blocked: "Blocked" };
+
+  const outcome =
+    report.outcome === "passed" && report.evidencePackage.status === "incomplete"
+      ? "blocked"
+      : report.outcome;
+
+  const limitations =
+    outcome === "passed" && report.evidencePackage.status === "complete"
+      ? report.checks.filter((check) => check.status === "blocked" && check.completedAt !== null)
+      : [];
+
+  const label = limitations.length > 0 ? "Passed with limitations" : outcomes[outcome];
   const counts = { passed: 0, failed: 0, blocked: 0 };
 
   for (const check of report.checks) {
@@ -130,10 +142,25 @@ export function createQaEvidenceComment(
     ["Artifact manifest", new URL("manifest.json", link.url).href],
   ] as const;
 
+  // 1,000 code points fit even as 2,000 UTF-16 units, without splitting emoji.
+  // Reserve ten rich-text spans for the heading, counts, disclosure and links.
+  const limitationChunks =
+    limitations
+      .map((check) => `- ${check.name} — ${check.observed}\n`)
+      .join("")
+      .match(/.{1,1000}/gsu) ?? [];
+
+  const disclosedChunks =
+    limitationChunks.length > 90
+      ? [
+          "Full limitation details exceed the comment limit; view the QA report for every unverified check and observed constraint.\n",
+        ]
+      : limitationChunks;
+
   return [
     {
       type: "text",
-      text: { content: `QA: ${outcomes[report.outcome]}` },
+      text: { content: `QA: ${label}` },
       annotations: { bold: true },
     },
     {
@@ -142,6 +169,19 @@ export function createQaEvidenceComment(
         content: `\n${counts.passed} passed · ${counts.failed} failed · ${counts.blocked} blocked\n`,
       },
     },
+    ...(limitations.length > 0
+      ? [
+          {
+            type: "text" as const,
+            text: { content: "What remains unverified\n" },
+            annotations: { bold: true },
+          },
+          ...disclosedChunks.map((content) => ({
+            type: "text" as const,
+            text: { content },
+          })),
+        ]
+      : []),
     ...links.flatMap(([content, url], index): NotionQaEvidenceComment =>
       index === 0
         ? [{ type: "text", text: { content, link: { url } } }]

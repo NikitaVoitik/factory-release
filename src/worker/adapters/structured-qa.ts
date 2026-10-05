@@ -186,7 +186,7 @@ export class CodexStructuredQaAdapter implements QaAgent {
             instructions,
             loginBridgeInstructions,
             backendRequestInstructions,
-            "Apply the QA playbook's scope exclusions before selecting HTTP checks. For remaining in-scope contracts, unsupported authentication or request paths are setup limitations: use a supported verification method or report required verification as blocked.",
+            "Apply the QA playbook's scope exclusions before selecting HTTP checks. Unsupported authentication or request paths are limitations, not scope exclusions: investigate supported alternatives and reconcile completed blocked checks under the outcome rules below.",
             ...(playwrightConfigPath
               ? [
                   'Microphone input is synthetic, not a physical microphone. The configured QA browser loops a spoken fixture: "The factory microphone recording works." Exercise recording through visible UI controls and verify the resulting transcription; do not substitute or inject a transcript. Describe this as synthetic-audio coverage, not physical-device coverage.',
@@ -379,7 +379,7 @@ export function createQaPrompt(
     "Perform task-specific checks and evidence collection in this same turn.",
     "The selected runtime is the source of behavioral evidence; reading a diff alone cannot justify QA Passed.",
     "Full QA means both browser and HTTP capabilities are available.",
-    "Required in-scope verification that is unavailable blocks the verdict; do not issue a scoped pass for an unverified required in-scope contract. Apply the QA playbook's explicit exclusions without implying full task verification.",
+    "Apply the QA playbook's explicit exclusions and completed-limitations policy without implying full task verification. The outcome rules below apply to this invocation, including resumed sessions.",
     "",
     `Task ID: ${task.externalId ?? task.id}`,
     `Factory task ID: ${task.id}`,
@@ -454,7 +454,7 @@ export function createQaPrompt(
     ...(qaMode === "backend" || qaMode === "full"
       ? [
           `- Exercise affected HTTP contracts at ${runtime.api.url} using the configured backend_requests.backend_request tool when supported.`,
-          "- Apply the QA playbook's explicit scope exclusions first. For remaining in-scope contracts, tool path restrictions are limitations, not exclusions: report the gap and block rather than replacing a required contract with an unrelated ordinary JWT check.",
+          "- Apply the QA playbook's explicit scope exclusions first. For remaining in-scope contracts, tool path restrictions are limitations, not exclusions: document the gap and supported alternatives tried; keep an untestable contract blocked rather than replacing it with an unrelated ordinary JWT check. Reconcile the overall verdict under the outcome rules.",
         ]
       : []),
     "",
@@ -462,7 +462,7 @@ export function createQaPrompt(
     "- Actively diagnose and repair setup or startup failures, then continue QA. Reversible repairs in the attempt's private environment and prepared checkouts do not require another permission request. Follow the QA playbook's setup and startup repair policy.",
     "- You may repair caches, dependency installation, native builds, local configuration and isolated services, and try temporary dependency, lockfile, build or source fixes in prepared checkouts. Preserve the original revision and failure; save sanitized repair commands, logs, diffs and health-check results under the supplied runtime-log or diagnostics directory.",
     "- Verify the repair and re-run affected checks. Do not stop at the first startup failure or treat --ignore-scripts as a completed native build. Do not disable compiler diagnostics, authentication, entitlement enforcement or required assertions to obtain a pass.",
-    "- Distinguish original-candidate results from checks after temporary product changes. A demonstrated candidate defect remains failed even if your scratch repair works; the software repair loop publishes fixes. Identify unrelated baseline repairs and coverage limits in the report. Block only when reasonable targeted repairs leave a required prerequisite or candidate behavior unverified. Keep the selected runtime and shared staging services unchanged.",
+    "- Distinguish original-candidate results from checks after temporary product changes. A demonstrated candidate defect remains failed even if your scratch repair works; the software repair loop publishes fixes. Identify unrelated baseline repairs and coverage limits in the report. Complete unresolved setup checks as blocked after reasonable targeted repairs; reconcile the overall verdict under the outcome rules. Keep the selected runtime and shared staging services unchanged.",
     "",
     "Check reporting:",
     `- Append exactly one JSON object per line to ${join(input.artifactDirectory, QA_CHECK_JOURNAL_FILENAME)} as each check happens.`,
@@ -483,9 +483,13 @@ export function createQaPrompt(
     ...qaEvidencePrompt(input.request.qaEvidence),
     "",
     "Outcome rules:",
-    '- Return "passed" only when deterministic checks demonstrate the requested behavior works.',
+    '- Return "passed" when deterministic checks demonstrate the in-scope requested behavior works.',
+    "- A completed blocked check may record a genuine documented untestable environment or external-transition limitation: state what remains unverified, the constraint and its proof, and supported alternatives tried. Keep the check blocked; never call it passed.",
+    "- Completed blocked limitations still require the existing method-specific evidence: collect browser screenshot/video proof of the constraint when required. This verdict policy does not waive media or evidence completeness requirements. Missing screenshots remain a separate potential publication blocker even when the limitation permits an overall passed verdict.",
+    '- Return "passed" with limitations only when meaningful in-scope checks executed and passed and every remaining blocked check meets that limitation policy, with no failed checks, incomplete execution, integrity failures or evidence failures. The summary must explicitly say "passed with limitations" and name the remaining unverified contracts. No checks or all-blocked checks cannot pass.',
     '- Return "failed" when a deterministic check demonstrates a product defect.',
-    '- Return "blocked" when setup, authentication, runtime, or missing evidence prevents a verdict.',
+    '- Return "blocked" when no verdict is possible. Temporary runtime, authentication or tool failures, unfinished checks, invalid journals and missing required executed evidence remain blocking. Actual product failed assertions are not waivable.',
+    "- Re-evaluate saved run/task reports; never automatically convert an earlier blocked result under this policy.",
     "",
     "Factory-specific boundaries:",
     "- Do not update Notion, merge, commit, push, or open pull requests.",

@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { access, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as v from "valibot";
@@ -171,8 +171,58 @@ describe("CodexStructuredQaAdapter", () => {
         "The invocation's permissions, tools and completion contracts remain authoritative",
       );
       expect(prompt).toContain(
-        "For remaining in-scope contracts, unsupported authentication or request paths are setup limitations: use a supported verification method or report required verification as blocked.",
+        "Unsupported authentication or request paths are limitations, not scope exclusions",
       );
+      expect(prompt).toContain(
+        "A completed blocked check may record a genuine documented untestable environment or external-transition limitation",
+      );
+      expect(prompt).toContain(
+        "state what remains unverified, the constraint and its proof, and supported alternatives tried",
+      );
+      expect(prompt).toContain("Keep the check blocked; never call it passed");
+      expect(prompt).toContain(
+        'Return "passed" with limitations only when meaningful in-scope checks executed and passed',
+      );
+      expect(prompt).toContain(
+        "no failed checks, incomplete execution, integrity failures or evidence failures",
+      );
+      expect(prompt).toContain(
+        'The summary must explicitly say "passed with limitations" and name the remaining unverified contracts',
+      );
+      expect(prompt).toContain("No checks or all-blocked checks cannot pass");
+      expect(prompt).toContain(
+        "Temporary runtime, authentication or tool failures, unfinished checks, invalid journals and missing required executed evidence remain blocking",
+      );
+      expect(prompt).toContain(
+        "Completed blocked limitations still require the existing method-specific evidence",
+      );
+      expect(prompt).toContain(
+        "collect browser screenshot/video proof of the constraint when required",
+      );
+      expect(prompt).toContain(
+        "Missing screenshots remain a separate potential publication blocker",
+      );
+      expect(prompt).toContain("Actual product failed assertions are not waivable");
+      expect(prompt).toContain("Re-evaluate saved run/task reports; never automatically convert");
+      expect(prompt).not.toContain(
+        "Required in-scope verification that is unavailable blocks the verdict",
+      );
+      expect(prompt).not.toContain("report the gap and block rather than");
+      expect(prompt).not.toContain("report required verification as blocked");
+      const skillPath = prompt.match(/^Skill qa-test-design: (.+)$/mu)?.[1] ?? "";
+      const skill = await readFile(skillPath, "utf8");
+
+      const authorization = await readFile(
+        join(dirname(skillPath), "references", "authorization.md"),
+        "utf8",
+      );
+
+      expect(skill).toContain("Correct or replace known-false assertions with a supported oracle");
+      expect(skill).toContain("profile.email");
+      expect(skill).toContain("passed with limitations");
+      expect(authorization).toContain("billing portal");
+      expect(authorization).toContain("A lower-priced monthly plan does not prove non-Pro");
+      expect(authorization).toContain("Keep the transition check blocked");
       expect(prompt).toContain(
         '{auth:"jwt",method:"POST",path:"user/api-key",email:"qa-<unique>@example.com"}',
       );
@@ -291,7 +341,7 @@ describe("CodexStructuredQaAdapter", () => {
       "excluded product MCP surface in the coverage plan and acceptance summary",
     );
     expect(prompt).toContain(
-      "Required in-scope verification that is unavailable blocks the verdict",
+      'The summary must explicitly say "passed with limitations" and name the remaining unverified contracts',
     );
     expect(prompt).not.toContain("For local MCP, initialize");
     expect(prompt).toContain(
@@ -455,7 +505,7 @@ describe("CodexStructuredQaAdapter", () => {
     expect(prompt).toContain("QA mode: full");
     expect(prompt).toContain("both browser and HTTP capabilities are available");
     expect(prompt).toContain(
-      "Required in-scope verification that is unavailable blocks the verdict",
+      'Return "passed" with limitations only when meaningful in-scope checks executed and passed',
     );
     expect(prompt).toContain("Use Playwright to exercise the web application");
     expect(prompt).toContain("Do not use Playwright APIRequestContext");

@@ -1355,10 +1355,20 @@ function renderQaReportMarkdown(
 ): string {
   const artifactById = new Map(manifest.artifacts.map((artifact) => [artifact.id, artifact]));
 
+  const outcome =
+    report.verdict.outcome === "passed" && report.evidence.status === "incomplete"
+      ? "blocked"
+      : report.verdict.outcome;
+
+  const limitations =
+    outcome === "passed" && report.evidence.status === "complete"
+      ? report.checks.filter((check) => check.status === "blocked" && check.completedAt !== null)
+      : [];
+
   const lines = [
     `# QA report — ${report.task.title}`,
     "",
-    `**Outcome:** ${titleCase(report.verdict.outcome)}`,
+    `**Outcome:** ${limitations.length > 0 ? "Passed with limitations" : titleCase(outcome)}`,
     `**Evidence:** ${titleCase(report.evidence.status)}`,
     `**Attempt:** ${report.attempt.id}`,
     `**QA mode:** ${report.attempt.mode}`,
@@ -1381,6 +1391,19 @@ function renderQaReportMarkdown(
 
   if (report.verdict.blockingReason) {
     lines.push("", "## Blocking reason", "", report.verdict.blockingReason);
+  }
+
+  if (limitations.length > 0) {
+    // New summary entries are literal Markdown text, never links or raw HTML.
+    lines.push(
+      "",
+      "## What remains unverified",
+      "",
+      ...limitations.map(
+        (check) =>
+          `- ${check.name.replace(/[\\`*_{}[\]()#+.!<>|~-]/gu, "\\$&")} — ${check.observed.replace(/[\\`*_{}[\]()#+.!<>|~-]/gu, "\\$&")}`,
+      ),
+    );
   }
 
   lines.push("", "## Checks");
