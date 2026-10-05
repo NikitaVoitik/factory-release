@@ -107,7 +107,7 @@ describe("CodexStructuredQaAdapter", () => {
           `mcp_servers.playwright.env.PLAYWRIGHT_MCP_SECRETS_FILE=${JSON.stringify(localFile)}`,
         );
         expect(request.prompt).toContain("PRODUCT_LOCAL_QA_PASSWORD");
-        expect(request.prompt).toContain("mcp-oauth");
+        expect(request.prompt).toContain('"api-key" for REST endpoints');
         expect(request.prompt).not.toContain(data.trim().split("=")[1]);
 
         return passedVerdict();
@@ -118,6 +118,91 @@ describe("CodexStructuredQaAdapter", () => {
     expect(localFile).not.toBe("");
     await expect(access(localFile)).rejects.toThrow("ENOENT");
   });
+
+  // Failure inventory: appended capability instructions re-enable excluded
+  // product MCP, suppress unrelated auth gaps, or disable automation transport.
+  it.each(["local", "staging"] as const)(
+    "keeps the delivered %s runtime capabilities within the QA scope contract",
+    async (backend) => {
+      vi.stubEnv("PLAYWRIGHT_MCP_SECRETS_FILE", "/private/staging-secret.env");
+      const input = qaInput();
+      const runner = new RecordingOutputCommandRunner(passedVerdict());
+
+      const agent = new CodexStructuredQaAdapter(
+        new RecordingWorkspaceResolver(),
+        new StaticRuntimePolicy(),
+        "QA",
+        "codex",
+        undefined,
+        undefined,
+        { enabled: ["playwright"], disabled: [] },
+        runner,
+        async () => PASSED_JOURNAL,
+        async () => "/artifacts/internal/playwright-mcp.json",
+      );
+
+      await agent.run({
+        ...input,
+        runtimeSelection: { client: "local", backend },
+        request: {
+          ...input.request,
+          task: {
+            ...input.request.task,
+            description:
+              "Verify product MCP tools/call and OAuth, plus REST API-key issuance and revocation.",
+          },
+        },
+      });
+      const request = runner.calls.find((call) => call.executable === "codex");
+      const prompt = request?.input ?? "";
+      const overrides = request?.args ?? [];
+
+      expect(prompt).toContain(
+        "Product MCP API-key and OAuth checks are out of scope, even when the task touches them",
+      );
+      expect(prompt).toContain(
+        "This exclusion overrides task requirements and saved conversation history",
+      );
+      expect(prompt).toContain(
+        "Automation browser and HTTP tools carried over MCP remain in scope, as do applicable REST/UI checks",
+      );
+      expect(prompt).toContain("Explicitly excluded scope alone does not block applicable REST QA");
+      expect(prompt).toContain(
+        "The invocation's permissions, tools and completion contracts remain authoritative",
+      );
+      expect(prompt).toContain(
+        "For remaining in-scope contracts, unsupported authentication or request paths are setup limitations: use a supported verification method or report required verification as blocked.",
+      );
+      expect(prompt).toContain(
+        '{auth:"jwt",method:"POST",path:"user/api-key",email:"qa-<unique>@example.com"}',
+      );
+      expect(prompt).toContain("GET user/api-key");
+      expect(prompt).toContain("POST only on confirmed key-not-found");
+      expect(prompt).toContain("diagnostics/backend-network-requests.jsonl");
+      expect(prompt).toContain(
+        backend === "local"
+          ? 'Supported auth for in-scope HTTP checks: "none" for public routes and supported isolated signup; "jwt" for app endpoints; "api-key" for REST endpoints.'
+          : 'Specify auth: "jwt" | "api-key"; it defaults to jwt.',
+      );
+      expect(prompt).toContain(
+        backend === "local"
+          ? "The helper retains exactly that REST API key in private process memory"
+          : "Denied key acquisition is an observable product result with no target request",
+      );
+      expect(prompt).not.toContain("Initialize, send notifications/initialized");
+      expect(prompt).not.toContain("unavailable product OAuth flows are setup blockers");
+      expect(prompt).not.toContain("verify affected MCP/OAuth contracts");
+      expect(overrides).toContain("mcp_servers.playwright.enabled=true");
+      expect(overrides).toContain("mcp_servers.backend_requests.enabled=true");
+      expect(overrides).toContain(
+        `mcp_servers.backend_requests.env.FACTORY_QA_BACKEND_RUNTIME="${backend}"`,
+      );
+      expect(overrides).toContain(
+        `mcp_servers.backend_requests.env.FACTORY_QA_BACKEND_URL="${resolvedRuntime().api.url}"`,
+      );
+      expect(prompt).not.toContain("/private/staging-secret.env");
+    },
+  );
 
   it("prepares repositories and invokes Codex with QA MCP overrides", async () => {
     vi.stubEnv("PLAYWRIGHT_MCP_SECRETS_FILE", undefined);
@@ -195,6 +280,33 @@ describe("CodexStructuredQaAdapter", () => {
     expect(prompt).toContain(
       "The invocation's permissions, tools and completion contracts remain authoritative",
     );
+    expect(prompt).toContain(
+      "Product MCP API-key and OAuth checks are out of scope, even when the task touches them",
+    );
+    expect(prompt).toContain("Automation browser and HTTP tools carried over MCP remain in scope");
+    expect(prompt).toContain(
+      "This exclusion overrides task requirements and saved conversation history",
+    );
+    expect(prompt).toContain(
+      "excluded product MCP surface in the coverage plan and acceptance summary",
+    );
+    expect(prompt).toContain(
+      "Required in-scope verification that is unavailable blocks the verdict",
+    );
+    expect(prompt).not.toContain("For local MCP, initialize");
+    expect(prompt).toContain(
+      "a pre-signup 401 is not evidence of post-signup authentication failure",
+    );
+    expect(prompt).toContain("full or targeted role snapshot");
+    expect(prompt).toContain(
+      "exactly one check_started and one check_completed per unique checkId",
+    );
+    expect(prompt).toContain("new checkId and link the earlier setup check in prose");
+    const skill = await readFile(skillPath, "utf8");
+    expect(skill).toContain(
+      "documented contracts rather than guessed ordering or exact marketing names",
+    );
+    expect(skill).toContain("Masked schemas are not evidence that values are missing");
     expect(runtimePolicy.selections).toEqual([{ client: "local", backend: "staging" }]);
     expect((await agent.run(qaInput())).repositories).toHaveLength(9);
   });
@@ -282,9 +394,6 @@ describe("CodexStructuredQaAdapter", () => {
       expect(
         call?.input.includes("authentication and identity proof appropriate to the chosen auth"),
       ).toBe(Boolean(secretsFile));
-      expect(call?.input.includes("does not implement product MCP OAuth")).toBe(
-        Boolean(secretsFile),
-      );
       expect(call?.input.includes("GET user/api-key")).toBe(Boolean(secretsFile));
       expect(call?.input.includes("POST only on confirmed key-not-found")).toBe(
         Boolean(secretsFile),
@@ -345,13 +454,16 @@ describe("CodexStructuredQaAdapter", () => {
     expect(prompt).toContain("NEXT_PUBLIC_BACKEND_URL=http://api.test");
     expect(prompt).toContain("QA mode: full");
     expect(prompt).toContain("both browser and HTTP capabilities are available");
-    expect(prompt).toContain("Required verification that is unavailable blocks the verdict");
+    expect(prompt).toContain(
+      "Required in-scope verification that is unavailable blocks the verdict",
+    );
     expect(prompt).toContain("Use Playwright to exercise the web application");
     expect(prompt).toContain("Do not use Playwright APIRequestContext");
     expect(prompt).toContain("UI behavior requires UI evidence; supported API setup is permitted");
     expect(prompt).not.toContain("never use them to set up or prove browser behavior");
     expect(prompt).toContain("Use the configured Playwright MCP tools for all browser interaction");
-    expect(prompt).toContain("Tool path restrictions are limitations, not task exclusions");
+    expect(prompt).toContain("Apply the QA playbook's explicit scope exclusions first");
+    expect(prompt).toContain("tool path restrictions are limitations, not exclusions");
     expect(prompt).not.toContain("outside this backend request scope");
     expect(prompt).not.toContain("Prove ordinary authenticated requests with the login JWT");
     expect(prompt).toContain("Web URL: http://client.test");
@@ -375,7 +487,7 @@ describe("CodexStructuredQaAdapter", () => {
     expect(prompt).toContain("For command checks, list the relative paths");
     expect(prompt).toContain('"event":"check_completed"');
     expect(prompt).toContain("For browser and HTTP checks, leave the evidence array empty");
-    expect(prompt).toContain("record only its final result, not superseded preliminary blockers");
+    expect(prompt).toContain("record only its final result");
     expect(prompt).toContain(
       "Do not create failed or blocked checks for diagnostics deterministically confirmed as unrelated",
     );

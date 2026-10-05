@@ -11,6 +11,8 @@ Produce a reviewable coverage plan before execution. Select methods from the beh
 
 Read the task's acceptance criteria, relevant repository instructions, and the actual change with its callers, guards, and existing tests. Separate the intended contract from what the implementation currently does. Record disagreements or missing requirements as questions with their consequences for verification.
 
+Use documented contracts rather than guessed ordering or exact marketing names for discovery and assertions. Require order or exact labels only when the contract specifies them. Masked schemas are not evidence that values are missing; verify presence or behavior through supported observations.
+
 Identify affected observable contracts and enforcement boundaries, including shared consumers outside the apparent entry point. Distinguish interfaces that use different credentials, permissions, or protocols.
 
 **Done when:** each task obligation and relevant changed boundary has a source, an expected behavior or explicit question, and a place in the coverage model.

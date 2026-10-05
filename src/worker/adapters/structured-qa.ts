@@ -148,13 +148,12 @@ export class CodexStructuredQaAdapter implements QaAgent {
     const backendRequestInstructions = local
       ? [
           "Direct local backend request tool: configured as backend_requests.backend_request for the supplied loopback API URL. It uses an invocation-private local password, never staging credentials.",
-          'Supported auth: "none" for public routes and supported isolated signup; "jwt" for app endpoints; "api-key" for REST and MCP; "mcp-oauth" for the product MCP OAuth authorization-code/S256 PKCE flow. Authenticated calls require email:"qa-<unique>@example.com" for an isolated local account.',
+          'Supported auth for in-scope HTTP checks: "none" for public routes and supported isolated signup; "jwt" for app endpoints; "api-key" for REST endpoints. Authenticated calls require email:"qa-<unique>@example.com" for an isolated local account.',
           'To create an isolated account via the supported product API, call {auth:"none",method:"POST",path:"auth/signup",email:"qa-<unique>@example.com",body:{email:"qa-<unique>@example.com",password:"PRODUCT_LOCAL_QA_PASSWORD",name:"QA"}}. The helper substitutes the password privately. Complete the product email verification flow when required; the helper does not bypass verification or create paid entitlements.',
           'JWT calls log in through auth/login/v2 internally. API-key calls privately reuse GET user/api-key or POST only on confirmed key-not-found. Test issuance directly with {auth:"jwt",method:"POST",path:"user/api-key",email:"qa-<unique>@example.com"}. Use supported checkout/plan setup and clean up accounts through supported routes.',
-          "For same-credential downgrade checks set reuseCredential:true on BOTH the initial allowed request and subsequent denied request. The helper retains exactly that API key or MCP OAuth token in private process memory and does not reacquire/replace it after the plan change. Receipts identify credentialReused and acquisition statuses. Use unique emails to keep scenarios independent.",
-          'For MCP use path:"mcp", method:"POST", JSON-RPC bodies and reuseCredential:true. Initialize, send notifications/initialized, then exercise tools/list or task-relevant tools/call. The helper privately carries MCP session IDs and parses JSON or matching SSE responses without waiting for an open stream to close. MCP OAuth uses the real product registration, session cookies, authorization redirects and PKCE token exchange; no forged tokens.',
+          "For same-credential REST downgrade checks set reuseCredential:true on BOTH the initial allowed request and subsequent denied request. The helper retains exactly that REST API key in private process memory and does not reacquire/replace it after the plan change. Receipts identify credentialReused and acquisition statuses. Use unique emails to keep scenarios independent.",
           'Query parameters belong in query:{limit:2,...}, not path. Responses support assertions:[{path:["result","field"],equals:expected}]. Only status, schema and assertion matches are returned; passwords, keys, tokens, cookies, session IDs and response values remain private.',
-          "The factory records sanitized request receipts in diagnostics/backend-network-requests.jsonl. Reference them for HTTP checks. Account creation/login failures and unavailable product OAuth flows are setup blockers; HTTP 403 from the target with a retained credential is an observable product result. Track and clean up isolated data. Do not invent fixtures or entitlement setters.",
+          "The factory records sanitized request receipts in diagnostics/backend-network-requests.jsonl. Reference them for HTTP checks. Account creation/login failures required for in-scope checks are setup blockers; HTTP 403 from the target with a retained credential is an observable product result. Track and clean up isolated data. Do not invent fixtures or entitlement setters.",
         ].join("\n")
       : backendRequestsConfigured
         ? [
@@ -165,7 +164,7 @@ export class CodexStructuredQaAdapter implements QaAgent {
             "Require authentication and identity proof appropriate to the chosen auth and affected contract. Use login/request statuses and identity assertions when relevant; GET auth/profile is useful for JWT identity checks, not a mandatory check for every task or proof of public API access.",
             "For api-key the tool uses GET user/api-key to reuse an existing key and POST only on confirmed key-not-found for an isolated synthetic account. Shared accounts may only reuse existing keys; missing shared keys or attempted shared key mutations are isolation setup limitations. The tool does not rotate an existing key. Receipts include authScheme (JWT Bearer or API Key) and keyAcquisition with status reused, created, denied, or failed, lookupHttpStatus/createHttpStatus when available, and sanitized response details.",
             'If key creation itself is affected, test it explicitly with {auth:"jwt",method:"POST",path:"user/api-key",email:"qa-<unique>@example.com"} using the isolated account created by this attempt; implicit acquisition is not a substitute for that creation check. Never rotate the shared account key.',
-            "Denied key acquisition is an observable product result with no target request, not proof of the target response. Network or malformed acquisition failures are setup limitations. The HTTP helper does not implement product MCP OAuth; verify affected MCP/OAuth contracts through a supported method or report required verification as blocked.",
+            "Denied key acquisition is an observable product result with no target request, not proof of the target response. Network or malformed acquisition failures are setup limitations.",
             "The factory records sanitized request receipts in diagnostics/backend-network-requests.jsonl. Use these receipts to substantiate direct backend checks; keep browser checks separate.",
             "Never retrieve, print, export, or save passwords, JWTs, API keys, cookies, or login response bodies. A tool authentication error is a setup limitation, not a product entitlement result.",
           ].join("\n")
@@ -187,6 +186,7 @@ export class CodexStructuredQaAdapter implements QaAgent {
             instructions,
             loginBridgeInstructions,
             backendRequestInstructions,
+            "Apply the QA playbook's scope exclusions before selecting HTTP checks. For remaining in-scope contracts, unsupported authentication or request paths are setup limitations: use a supported verification method or report required verification as blocked.",
             ...(playwrightConfigPath
               ? [
                   'Microphone input is synthetic, not a physical microphone. The configured QA browser loops a spoken fixture: "The factory microphone recording works." Exercise recording through visible UI controls and verify the resulting transcription; do not substitute or inject a transcript. Describe this as synthetic-audio coverage, not physical-device coverage.',
@@ -379,7 +379,7 @@ export function createQaPrompt(
     "Perform task-specific checks and evidence collection in this same turn.",
     "The selected runtime is the source of behavioral evidence; reading a diff alone cannot justify QA Passed.",
     "Full QA means both browser and HTTP capabilities are available.",
-    "Required verification that is unavailable blocks the verdict; do not issue a scoped pass for an unverified required contract.",
+    "Required in-scope verification that is unavailable blocks the verdict; do not issue a scoped pass for an unverified required in-scope contract. Apply the QA playbook's explicit exclusions without implying full task verification.",
     "",
     `Task ID: ${task.externalId ?? task.id}`,
     `Factory task ID: ${task.id}`,
@@ -454,7 +454,7 @@ export function createQaPrompt(
     ...(qaMode === "backend" || qaMode === "full"
       ? [
           `- Exercise affected HTTP contracts at ${runtime.api.url} using the configured backend_requests.backend_request tool when supported.`,
-          "- Tool path restrictions are limitations, not task exclusions. If a required contract cannot be exercised through a supported method, report the gap and block rather than replacing it with an unrelated ordinary JWT check.",
+          "- Apply the QA playbook's explicit scope exclusions first. For remaining in-scope contracts, tool path restrictions are limitations, not exclusions: report the gap and block rather than replacing a required contract with an unrelated ordinary JWT check.",
         ]
       : []),
     "",
@@ -471,7 +471,8 @@ export function createQaPrompt(
     '- Immediately after it, append: {"event":"check_completed","checkId":"same-id","recordedAt":"ISO-8601 timestamp","status":"passed|failed|blocked","observed":"what happened","evidence":["relative/path"]}',
     "- Match evidence to the method: browser video and screenshot for browser checks; nonempty sanitized diagnostics/backend-network-requests.jsonl receipts recorded during each HTTP check's open journal interval for HTTP checks. Earlier receipts cannot prove a new check. For browser and HTTP checks, leave the evidence array empty; the factory associates runner captures with checks and assigns stable evidence IDs after the run.",
     "- Command checks may capture nonsecret command output under the attempt diagnostics directory. For command checks, list the relative paths of the nonempty captured output in check_completed.evidence, such as diagnostics/command.log; internal files and browser/network captures are not command proof. Do not use command checks to run ad hoc browser scripts.",
-    "- Keep a logical check open while trying reasonable setup alternatives; record only its final result, not superseded preliminary blockers.",
+    "- Append exactly one check_started and one check_completed per unique checkId. Keep a logical check open while trying reasonable setup alternatives and record only its final result.",
+    "- Once completed, a checkId is closed: after resolving setup, use a new checkId and link the earlier setup check in prose in observed. Distinguish setup checks from task acceptance checks in name and expected; successful setup does not establish acceptance. Never append blocked then passed completions for the same ID.",
     "- Do not create failed or blocked checks for diagnostics deterministically confirmed as unrelated on clean origin/main.",
     "- Do not rewrite or delete earlier journal lines. Do not export, move, rename, or recreate Playwright evidence.",
     "",
