@@ -27,26 +27,44 @@ describe("Slack coordinator admission configuration", () => {
       SLACK_APP_TOKEN: "xapp-synthetic",
       FACTORY_SLACK_WORKSPACE_IDS: "T123",
     },
+    {
+      SLACK_BOT_TOKEN: "xoxb-synthetic",
+      SLACK_APP_TOKEN: "xapp-synthetic",
+      FACTORY_SLACK_WORKSPACE_IDS: "T123",
+      FACTORY_SLACK_CHANNEL_IDS: " , ",
+    },
+    {
+      SLACK_BOT_TOKEN: "xoxb-synthetic",
+      SLACK_APP_TOKEN: "xapp-synthetic",
+      FACTORY_SLACK_CHANNEL_IDS: "*",
+    },
   ])("rejects incomplete credentials or admission allowlists without exposing secrets", (env) => {
     expect(() => createSlackConfig({ ...env, FACTORY_SLACK_ENABLED: "1" })).toThrow(
       "Slack requires bot/app tokens and workspace/channel allowlists",
     );
   });
 
-  it("normalizes configured workspace and channel allowlists", () => {
-    expect(
-      createSlackConfig({
-        FACTORY_SLACK_ENABLED: "1",
-        SLACK_BOT_TOKEN: "xoxb-synthetic",
-        SLACK_APP_TOKEN: "xapp-synthetic",
-        FACTORY_SLACK_WORKSPACE_IDS: " T123, T456,T123 ",
-        FACTORY_SLACK_CHANNEL_IDS: " C123, G456 ",
-      }),
-    ).toEqual({
-      botToken: "xoxb-synthetic",
-      appToken: "xapp-synthetic",
-      workspaceIds: ["T123", "T456"],
-      channelIds: ["C123", "G456"],
-    });
-  });
+  it.each([
+    { channels: " C123, G456 ", expected: ["C123", "G456"] },
+    { channels: " * ", expected: ["*"] },
+    { channels: " C123, *, C123, * ", expected: ["C123", "*"] },
+  ])(
+    "normalizes configured workspace and channel allowlists: $channels",
+    ({ channels, expected }) => {
+      expect(
+        createSlackConfig({
+          FACTORY_SLACK_ENABLED: "1",
+          SLACK_BOT_TOKEN: "xoxb-synthetic",
+          SLACK_APP_TOKEN: "xapp-synthetic",
+          FACTORY_SLACK_WORKSPACE_IDS: " T123, T456,T123 ",
+          FACTORY_SLACK_CHANNEL_IDS: channels,
+        }),
+      ).toEqual({
+        botToken: "xoxb-synthetic",
+        appToken: "xapp-synthetic",
+        workspaceIds: ["T123", "T456"],
+        channelIds: expected,
+      });
+    },
+  );
 });

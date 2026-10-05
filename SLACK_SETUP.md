@@ -40,6 +40,17 @@ Workspace/channel allowlists are comma-separated. Slack remains disabled unless
 `FACTORY_SLACK_ENABLED=1`, even when tokens exist. An enabled but incomplete configuration
 fails before opening the event connection.
 
+Set `FACTORY_SLACK_CHANNEL_IDS='*'` to admit any channel **inside the approved workspace IDs**.
+Explicit channel lists still reject unlisted channels. Empty or missing channel configuration
+still fails closed; there is no workspace wildcard. You can mix the wildcard with existing IDs,
+for example `FACTORY_SLACK_CHANNEL_IDS='C_CHANNEL,*'`: `*` dominates in the current image,
+while the explicit ID remains a compatibility fallback if an older, list-only image is restored.
+
+This admission policy does not discover channels, join them, or grant new access. Invite the bot
+into each channel, including private channels, and keep the scopes and event subscriptions above.
+Accepting a delivered mention does not require `channels:read` or `groups:read` discovery scopes.
+Workspace, bot/self, subtype, DM, deduplication and thread rules remain unchanged.
+
 The coordinator also needs:
 
 - `FACTORY_DATABASE_PATH`: existing coordinator SQLite, containing migration 025.
@@ -152,7 +163,19 @@ turn finish before draining again. Shutdown/restart is not an automatic recovery
 pnpm exec playwright test tests/api/slack-flow.spec.ts tests/api/slack-qa.spec.ts --project=api --workers=1
 ```
 
-The tests exercise saved Codex rollout continuity through synthetic CLI/S3/Slack boundaries,
+For deterministic Socket Mode channel admission proof, run:
+
+```sh
+pnpm exec vitest run src/slack/socket-mode.test.ts src/slack/config.test.ts
+```
+
+These tests deliver synthetic envelopes through the real SDK client's event listener and
+normalization path. They cover explicit and wildcard channel admission, workspace and bot/self
+rejection, ACK timing, deduplication and thread identity. Networking is stubbed; this does not
+prove live Slack membership, scopes, subscriptions or delivery.
+
+The Playwright tests above bypass Socket Mode channel admission. They exercise saved Codex
+rollout continuity through synthetic CLI/S3/Slack boundaries,
 and regular authenticated QA acceptance with independent S3 evidence verification. They attach
 JSON receipts identifying the saved checkpoint and exact accepted report. These are offline
 proofs, not a claim that real Slack event subscriptions, Codex authentication, or public bucket
