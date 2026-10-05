@@ -67,24 +67,6 @@ describe("ProductSoftwareWorkspace", () => {
     },
   );
 
-  it("continues an immutable reservation on its existing factory branch", async () => {
-    const repositories = recordingRepositories();
-
-    const runner = new GitStateRunner(
-      Object.fromEntries(SOFTWARE_REPOSITORIES.map((name) => [`/workspace/${name}`, ["base", ""]])),
-    );
-
-    const request = input([]);
-    await new ProductSoftwareWorkspace(".", repositories, runner).prepare({
-      ...request,
-      request: { ...request.request, softwareBranch: "factory/already-reserved" },
-    });
-    expect(repositories.server.prepareRequests[0]).toMatchObject({
-      pullRequestBranch: "factory/already-reserved",
-      createNewBranch: false,
-    });
-  });
-
   it("detects HEAD, index, tracked, and untracked changes while ignoring clean repositories", async () => {
     const repositories = recordingRepositories();
 

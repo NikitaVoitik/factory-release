@@ -44,6 +44,11 @@ export class ProductSoftwareWorkspace implements SoftwareWorkspace {
 
   async prepare(input: SoftwareAgentInput): Promise<PreparedSoftwareWorkspace> {
     const target = softwareTarget(input.request);
+    const legacyReservation = input.request.softwareBranch?.startsWith("factory/") ?? false;
+
+    const taskBranchName = target.branch.slice(
+      legacyReservation ? "factory/".length : "feat/".length,
+    );
 
     await mkdir(this.path, { recursive: true });
 
@@ -52,10 +57,11 @@ export class ProductSoftwareWorkspace implements SoftwareWorkspace {
         const selected = softwareRepositoryTarget(target, name);
 
         const repository = await this.repositories[name].prepare(
-          target.branch.slice("feat/".length),
-          selected.branch,
+          taskBranchName,
+          // Legacy task branches can continue remotely or start from main in untouched repos.
+          legacyReservation ? null : selected.branch,
           selected.pullRequestUrl,
-          !selected.pullRequestUrl && !input.request.softwareBranch?.startsWith("factory/"),
+          !selected.pullRequestUrl && !legacyReservation,
         );
 
         const head = await this.readGit(repository.path, ["rev-parse", "HEAD"]);
