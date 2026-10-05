@@ -32,6 +32,9 @@ async function fixture(mode = "accepted", threadId = "thread-1", turnId = "turn-
     status: "inProgress",
     turn: turnId,
     pr: false,
+    title: "Repair API access",
+    titleWrites: 0,
+    titleWriteFailure: false,
     actor: "a".repeat(64),
   };
 
@@ -70,6 +73,16 @@ process.stdin.on("end", () => {
     `#!/usr/bin/env node
 const fs = require("node:fs");
 const s = JSON.parse(fs.readFileSync(${JSON.stringify(statePath)}, "utf8"));
+const args = process.argv.slice(2);
+if (args[0] === "pr") {
+  if (args[2] !== "https://github.com/example-org/client/pull/51") process.exit(2);
+  if (args[1] === "view") { console.log(JSON.stringify({title:s.title})); process.exit(0); }
+  if (args[1] !== "edit" || s.titleWriteFailure) process.exit(2);
+  s.title = args[args.indexOf("--title") + 1];
+  s.titleWrites++;
+  fs.writeFileSync(${JSON.stringify(statePath)}, JSON.stringify(s));
+  process.exit(0);
+}
 const repo = process.argv.at(-1).split("/")[2];
 console.log(JSON.stringify([s.pr && repo === "client" ? [{html_url:"https://github.com/example-org/client/pull/51",state:"open",head:{ref:"factory/synthetic-native-task-native",sha:"${"a".repeat(40)}",repo:{full_name:"example-org/client"}},base:{repo:{full_name:"example-org/client"}}}] : []]));
 `,
@@ -89,6 +102,7 @@ console.log(JSON.stringify([s.pr && repo === "client" ? [{html_url:"https://gith
   store.createTask("native", {
     source: "notion",
     sourceId: "11111111-2222-3333-4444-555555555555",
+    externalId: "ECM-3200",
     title: "Synthetic native task",
     description: "Pinned context",
     complexity: "S",
@@ -113,6 +127,11 @@ console.log(JSON.stringify([s.pr && repo === "client" ? [{html_url:"https://gith
       v.parse(
         v.object({ args: v.array(v.string()), prompt: v.string() }),
         JSON.parse(await readFile(logPath, "utf8")),
+      ),
+    github: async () =>
+      v.parse(
+        v.object({ title: v.string(), titleWrites: v.number() }),
+        JSON.parse(await readFile(statePath, "utf8")),
       ),
     reconcile: () => new CodexCloudDispatcher(store, options).reconcile(),
     restart() {
@@ -170,6 +189,7 @@ test("native receipt survives restart and bounded list disappearance; PR remains
     expect(input.prompt).toContain("factory/synthetic-native-task-native");
     expect(input.prompt).toContain(f.attemptId);
     expect(input.prompt).toContain("11111111-2222-3333-4444-555555555555");
+    expect(input.prompt).toContain('"externalId":"ECM-3200"');
     expect(input.prompt).not.toContain("websiteParser");
     f.state.listed = false;
     f.restart();
@@ -183,18 +203,48 @@ test("native receipt survives restart and bounded list disappearance; PR remains
   }
 }, 30_000);
 
-test("native completed turn plus independently verified exact PR prepares task", async () => {
+test.each([
+  ["Repair API access", "[ECM-3200] Repair API access", 1],
+  ["[ECM-3200] Repair API access", "[ECM-3200] Repair API access", 0],
+])(
+  "native publication correlates title %s before preparing task",
+  async (title, expected, writes) => {
+    const f = await fixture();
+
+    try {
+      f.state.status = "completed";
+      f.state.pr = true;
+      f.state.title = title;
+      await f.save();
+      await f.reconcile();
+      expect(await f.github()).toMatchObject({ title: expected, titleWrites: writes });
+      expect(f.store.getTask("native")?.state).toBe("prepped");
+      expect(f.store.getTask("native")?.pullRequests[0]?.url).toBe(
+        "https://github.com/example-org/client/pull/51",
+      );
+    } finally {
+      await f.cleanup();
+    }
+  },
+  30_000,
+);
+
+test("a failed PR title update cannot prepare the task or resubmit software work", async () => {
   const f = await fixture();
 
   try {
     f.state.status = "completed";
     f.state.pr = true;
+    f.state.titleWriteFailure = true;
     await f.save();
     await f.reconcile();
-    expect(f.store.getTask("native")?.state).toBe("prepped");
-    expect(f.store.getTask("native")?.pullRequests[0]?.url).toBe(
-      "https://github.com/example-org/client/pull/51",
-    );
+    expect(f.store.getTask("native")?.state).toBe("implementing");
+    expect(f.store.getTask("native")?.pullRequests).toEqual([]);
+    expect(f.store.getCloudAttempt(f.attemptId)?.status).toBe("quarantined");
+    f.restart();
+    await f.reconcile();
+    expect(f.store.getQueuedEntries()).toEqual([]);
+    expect(await f.github()).toMatchObject({ title: "Repair API access", titleWrites: 0 });
   } finally {
     await f.cleanup();
   }

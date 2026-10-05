@@ -16,6 +16,7 @@ import {
   newCloudStatus,
 } from "./codex-new-cloud-cli.ts";
 import {
+  ensureCloudPublicationTitles,
   verifiedCloudPublications,
   verifiedCloudBranchHeads,
   verifiedCloudBranchPublications,
@@ -345,6 +346,12 @@ export class CodexCloudDispatcher implements Dispatcher {
       return;
     }
 
+    await ensureCloudPublicationTitles(
+      this.options.githubExecutable ?? "gh",
+      publications,
+      snapshot.task,
+    );
+
     const result = this.store.finishVerifiedCloudSoftwareAttempt(cloud.attemptId, publications);
 
     if (!result.accepted) {
@@ -385,6 +392,7 @@ function cloudPrompt(
         version: request.task.version,
         source: request.task.source,
         sourceId: request.task.sourceId,
+        externalId: request.task.externalId,
         title: request.task.title,
         description: request.task.description,
         summary: request.task.summary,
