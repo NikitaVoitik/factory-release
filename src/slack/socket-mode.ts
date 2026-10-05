@@ -155,7 +155,7 @@ export class SlackSocketMode {
 
     if (
       !this.options.workspaceIds.includes(workspaceId) ||
-      !this.options.channelIds.includes(channelId) ||
+      (!this.options.channelIds.includes("*") && !this.options.channelIds.includes(channelId)) ||
       event.bot_id ||
       userId === this.options.botUserId ||
       event.subtype
