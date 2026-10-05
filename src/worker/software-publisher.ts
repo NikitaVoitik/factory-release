@@ -359,8 +359,12 @@ function commitMessage(taskId: string, title: string): string {
   return `${taskId}: ${singleLineTitle}`;
 }
 
-function pullRequestTitle(task: Task): string {
-  const singleLineTitle = task.title.replace(/\s+/gu, " ").trim();
+export function pullRequestTitle(task: Task, title = task.title): string {
+  const singleLineTitle = title
+    .replace(/\s+/gu, " ")
+    .trim()
+    .replace(/^\[ECM-[1-9]\d*\]\s*/u, "");
+
   const taskId = task.externalId ?? task.id;
 
   return `[${taskId}] ${singleLineTitle}`;

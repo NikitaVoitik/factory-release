@@ -7,7 +7,8 @@ import {
 import type { SoftwareAttemptResult } from "../persistence/workflow-store.ts";
 import { readCommand } from "./codex-cloud-cli.ts";
 import type { LaunchRequest } from "./local-dispatcher.ts";
-
+import type { Task } from "../task.ts";
+import { pullRequestTitle } from "../worker/software-publisher.ts";
 import { softwareRepositoryTarget, type SoftwareTarget } from "../worker/software-target.ts";
 
 const PR = v.object({
@@ -35,6 +36,51 @@ export async function verifiedCloudPublications(
     branch: headBranch,
     url,
   }));
+}
+
+/** The factory enforces task correlation even when Cloud supplies the PR title. */
+export async function ensureCloudPublicationTitles(
+  ghExecutable: string,
+  publications: Extract<SoftwareAttemptResult, { outcome: "prepped" }>["publications"],
+  task: Task,
+): Promise<void> {
+  if (!task.externalId) {
+    return;
+  }
+
+  for (const publication of publications) {
+    // eslint-disable-next-line no-await-in-loop -- finish each verified PR before accepting the work order
+    const current = await readCommand(ghExecutable, [
+      "pr",
+      "view",
+      publication.url,
+      "--json",
+      "title",
+    ]);
+
+    const { title } = v.parse(v.object({ title: v.string() }), JSON.parse(current));
+    const expected = pullRequestTitle(task, title);
+
+    if (title === expected) {
+      continue;
+    }
+
+    // eslint-disable-next-line no-await-in-loop -- mutate only the independently verified task PR
+    await readCommand(ghExecutable, ["pr", "edit", publication.url, "--title", expected]);
+
+    // eslint-disable-next-line no-await-in-loop -- require acknowledgement before accepting publication
+    const updated = await readCommand(ghExecutable, [
+      "pr",
+      "view",
+      publication.url,
+      "--json",
+      "title",
+    ]);
+
+    if (v.parse(v.object({ title: v.string() }), JSON.parse(updated)).title !== expected) {
+      throw new Error("Cloud publication task title was not updated");
+    }
+  }
 }
 
 async function readCloudBranchPublications(ghExecutable: string, target: SoftwareTarget) {
