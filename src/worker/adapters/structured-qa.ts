@@ -458,6 +458,12 @@ export function createQaPrompt(
         ]
       : []),
     "",
+    "Setup and startup repair:",
+    "- Actively diagnose and repair setup or startup failures, then continue QA. Reversible repairs in the attempt's private environment and prepared checkouts do not require another permission request. Follow the QA playbook's setup and startup repair policy.",
+    "- You may repair caches, dependency installation, native builds, local configuration and isolated services, and try temporary dependency, lockfile, build or source fixes in prepared checkouts. Preserve the original revision and failure; save sanitized repair commands, logs, diffs and health-check results under the supplied runtime-log or diagnostics directory.",
+    "- Verify the repair and re-run affected checks. Do not stop at the first startup failure or treat --ignore-scripts as a completed native build. Do not disable compiler diagnostics, authentication, entitlement enforcement or required assertions to obtain a pass.",
+    "- Distinguish original-candidate results from checks after temporary product changes. A demonstrated candidate defect remains failed even if your scratch repair works; the software repair loop publishes fixes. Identify unrelated baseline repairs and coverage limits in the report. Block only when reasonable targeted repairs leave a required prerequisite or candidate behavior unverified. Keep the selected runtime and shared staging services unchanged.",
+    "",
     "Check reporting:",
     `- Append exactly one JSON object per line to ${join(input.artifactDirectory, QA_CHECK_JOURNAL_FILENAME)} as each check happens.`,
     '- Before a check, append: {"event":"check_started","checkId":"stable-id","recordedAt":"ISO-8601 timestamp","name":"concise name","method":"browser","expected":"expected behavior"}',

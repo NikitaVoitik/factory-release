@@ -13,6 +13,17 @@ For structured QA, read and use `qa/skills/test-design/SKILL.md` before selectin
 
 When a broad repository check fails, compare it with clean `origin/main` and distinguish identical baseline diagnostics from task-introduced failures.
 
+## Setup and startup repair
+
+In structured QA, actively solve setup and startup problems before deciding that a check is blocked. You may make reversible repairs within the attempt's private environment and prepared checkouts without asking for permission for each repair. Diagnose the actual error, apply a targeted fix, verify it, and continue the planned QA once the selected runtime is healthy.
+
+- Repair writable cache and temporary directories, package-manager configuration, dependency installation, native module builds, local service configuration, and isolated database setup. Use the repository's declared dependency versions and supported runtime. For example, redirect `node-gyp` to a writable cache and rebuild native dependencies after correcting installation failures.
+- If startup requires a repository change, you may make a temporary dependency, lockfile, build, or source repair in the prepared checkout. Preserve the original revision and failure, save a sanitized diff, and record which checks ran before and after the repair. Do not commit, push, or publish the repair yourself.
+- A workaround must leave the required behavior testable. Installing with `--ignore-scripts` alone does not repair native dependencies; complete the required builds and verify startup. Do not disable compiler diagnostics, authentication, entitlement enforcement, or required assertions to make a check pass.
+- Preserve sanitized commands, failure output, repair steps, and health-check results in the supplied runtime-log or diagnostics directory. Reference these artifacts in command checks and summarize remaining setup limitations and temporary repository changes in the report. Keep credentials and user data out of logs and diffs.
+- Re-run affected checks after a repair. A pass on a temporarily modified product does not establish a pass for the original candidate. Report a demonstrated candidate defect as failed even if your temporary repair works; let the software repair loop publish it. For an unrelated baseline repair, identify the altered setup and its coverage limits explicitly. If the required candidate behavior remains unverified, report blocked.
+- Use the selected local or staging runtime. Local repairs do not authorize changing shared staging services or switching targets. Report blocked only after reasonable targeted repair attempts cannot resolve the prerequisite, with the remaining error and the capability or durable fix needed.
+
 ## Account and subscription setup
 
 - Use the shared staging QA account only when account isolation is unnecessary. Create as many isolated accounts as the selected checks require; verify signup succeeded and track their cleanup.

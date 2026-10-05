@@ -236,6 +236,23 @@ async function executeLocked(
           await checkedDirectory(path);
         }
 
+        const packageCaches: Record<string, string> = {};
+
+        if (structured) {
+          const cacheRoot = join(request.workspace, ".factory-cache");
+          await ensureDirectory(cacheRoot, true);
+          packageCaches.npm_config_cache = join(cacheRoot, "npm");
+          packageCaches.XDG_CACHE_HOME = join(cacheRoot, "xdg");
+          packageCaches.npm_config_devdir = join(cacheRoot, "node-gyp");
+
+          for (const path of Object.values(packageCaches)) {
+            // eslint-disable-next-line no-await-in-loop -- Verify each owned private cache before passing it to package lifecycle children.
+            await ensureDirectory(path, true);
+          }
+
+          Object.assign(agentEnvironment, packageCaches);
+        }
+
         const command = new LocalAgentCommand(agentEnvironment, request.workspace, "managed-qa");
         let settings = config.codex;
 
@@ -288,6 +305,11 @@ async function executeLocked(
           // supported config supplies the same code-owned sandbox write roots.
           overrides: [
             ...(request.overrides ?? []),
+            // Codex shell filtering must preserve the same nonsecret cache paths
+            // supplied to the CLI and its other children.
+            ...Object.entries(packageCaches).map(
+              ([key, path]) => `shell_environment_policy.set.${key}=${JSON.stringify(path)}`,
+            ),
             'sandbox_mode="workspace-write"',
             `sandbox_workspace_write.writable_roots=${JSON.stringify(roots)}`,
             `sandbox_workspace_write.network_access=${structured}`,
