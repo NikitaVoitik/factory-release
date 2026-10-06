@@ -98,7 +98,17 @@ async function fail(): Promise<never> {
   throw new Error("failure");
 }
 
-function retryFixture() {
+function receiptPin(input: SlackUserMessage) {
+  return {
+    eventId: input.eventId,
+    ts: input.ts,
+    userId: input.userId,
+    initialMention: input.initialMention,
+    textSha256: createHash("sha256").update(input.text).digest("hex"),
+  };
+}
+
+function retryFixture(followup?: SlackUserMessage) {
   const { database, open } = fixture();
   const store = new SlackThreadStore(database);
   const original = message();
@@ -121,13 +131,13 @@ function retryFixture() {
     claimId: claim.claimId,
     capturedTs: claim.capturedTs,
     issue: "synthetic refresh_token_reused",
-    receipt: {
-      eventId: original.eventId,
-      ts: original.ts,
-      userId: original.userId,
-      textSha256: createHash("sha256").update(original.text).digest("hex"),
-    },
+    receipts: [receiptPin(original)],
   };
+
+  if (followup) {
+    store.admit(followup);
+    pins.receipts.push(receiptPin(followup));
+  }
 
   return { database, open, store, original, pins };
 }
@@ -188,25 +198,25 @@ describe("explicit blocked selection release", () => {
     [
       "wrong event",
       (p) => {
-        p.receipt.eventId = "other";
+        p.receipts[0].eventId = "other";
       },
     ],
     [
       "wrong receipt ts",
       (p) => {
-        p.receipt.ts = "100.000002";
+        p.receipts[0].ts = "100.000002";
       },
     ],
     [
       "wrong author",
       (p) => {
-        p.receipt.userId = "other";
+        p.receipts[0].userId = "other";
       },
     ],
     [
       "wrong content hash",
       (p) => {
-        p.receipt.textSha256 = "0".repeat(64);
+        p.receipts[0].textSha256 = "0".repeat(64);
       },
     ],
     [
@@ -248,31 +258,31 @@ describe("explicit blocked selection release", () => {
     [
       "blank event",
       (p) => {
-        p.receipt.eventId = "";
+        p.receipts[0].eventId = "";
       },
     ],
     [
       "blank author",
       (p) => {
-        p.receipt.userId = " ";
+        p.receipts[0].userId = " ";
       },
     ],
     [
       "malformed receipt timestamp",
       (p) => {
-        p.receipt.ts = "100.1";
+        p.receipts[0].ts = "100.1";
       },
     ],
     [
       "malformed hash",
       (p) => {
-        p.receipt.textSha256 = "x".repeat(64);
+        p.receipts[0].textSha256 = "x".repeat(64);
       },
     ],
     [
-      "missing receipt",
+      "missing receipt set",
       (p) => {
-        Object.assign(p, { receipt: null });
+        Object.assign(p, { receipts: null });
       },
     ],
     [
@@ -345,40 +355,184 @@ describe("explicit blocked selection release", () => {
     expect(rows(database)).toEqual(before);
   });
 
-  it("releases only state/claim/capture and refuses a concurrent connection's stale release", () => {
-    const { database, open, store, pins, original } = retryFixture();
-    const other = new SlackThreadStore(open());
-    const before = rows(database);
-    const binding = store.get(original);
-    expect(store.retryBlockedSelection(pins)).toBe("released");
-    expect(store.get(original)).toEqual({
-      ...binding,
-      state: "idle",
-      claimId: null,
-      capturedTs: null,
-    });
-    const after = rows(database);
-    expect(after.filter(([name]) => name !== "slack_threads")).toEqual(
-      before.filter(([name]) => name !== "slack_threads"),
-    );
-    expect(other.retryBlockedSelection(pins)).toBe("guard-mismatch");
-    expect(rows(database)).toEqual(after);
+  const setCases: [string, (pins: SlackSelectionRetryPins) => void, string?][] = [
+    [
+      "empty set",
+      (p) => {
+        p.receipts = [];
+      },
+    ],
+    [
+      "missing follow-up pin",
+      (p) => {
+        p.receipts.pop();
+      },
+    ],
+    [
+      "missing original pin",
+      (p) => {
+        p.receipts.shift();
+      },
+    ],
+    [
+      "duplicate event pin",
+      (p) => {
+        p.receipts[1].eventId = p.receipts[0].eventId;
+      },
+    ],
+    [
+      "duplicate timestamp pin",
+      (p) => {
+        p.receipts[1].ts = p.receipts[0].ts;
+      },
+    ],
+    [
+      "duplicate complete pin",
+      (p) => {
+        p.receipts.push({ ...p.receipts[1] });
+      },
+    ],
+    [
+      "unmatched follow-up event",
+      (p) => {
+        p.receipts[1].eventId = "unmatched";
+      },
+    ],
+    [
+      "wrong follow-up hash",
+      (p) => {
+        p.receipts[1].textSha256 = "0".repeat(64);
+      },
+    ],
+    [
+      "wrong follow-up author",
+      (p) => {
+        p.receipts[1].userId = "other";
+      },
+    ],
+    [
+      "wrong follow-up mention flag",
+      (p) => {
+        p.receipts[1].initialMention = true;
+      },
+    ],
+    [
+      "missing initial mention pin",
+      (p) => {
+        p.receipts[0].initialMention = false;
+      },
+    ],
+    [
+      "malformed mention flag",
+      (p) => {
+        Object.assign(p.receipts[1], { initialMention: 0 });
+      },
+    ],
+    [
+      "missing admitted follow-up",
+      () => {},
+      "DELETE FROM slack_messages WHERE initial_mention = 0",
+    ],
+    [
+      "incorporated follow-up",
+      () => {},
+      "UPDATE slack_messages SET incorporated = 1 WHERE initial_mention = 0",
+    ],
+    [
+      "follow-up workspace drift",
+      () => {},
+      "UPDATE slack_messages SET workspace_id = 'other' WHERE initial_mention = 0",
+    ],
+    [
+      "follow-up body drift",
+      () => {},
+      "UPDATE slack_messages SET text = 'changed' WHERE initial_mention = 0",
+    ],
+    [
+      "follow-up flag drift",
+      () => {},
+      "UPDATE slack_messages SET initial_mention = 1 WHERE initial_mention = 0",
+    ],
+    [
+      "new unpinned message",
+      () => {},
+      `INSERT INTO slack_messages SELECT thread_id, workspace_id, 'new', '100.000003', user_id, 'new', 0, 0 FROM slack_messages WHERE initial_mention = 1`,
+    ],
+    [
+      "original no longer captured boundary",
+      (p) => {
+        p.receipts[0].ts = "99.999999";
+      },
+      "UPDATE slack_messages SET ts = '99.999999' WHERE initial_mention = 1",
+    ],
+    [
+      "nonoriginal first input",
+      (p) => {
+        p.receipts[1].ts = "99.999999";
+      },
+      "UPDATE slack_messages SET ts = '99.999999' WHERE initial_mention = 0",
+    ],
+  ];
 
-    const fresh = other.claim(original);
+  it.each(setCases)(
+    "refuses %s in the complete receipt set without any writes",
+    (_name, change, sql) => {
+      const { database, store, pins } = retryFixture(message("100.000002"));
+      change(pins);
 
-    if (!fresh) {
-      throw new Error("Released input must acquire fresh selection claim");
-    }
+      if (sql) {
+        database.$client.exec(sql);
+      }
 
-    expect(fresh.claimId).not.toBe(pins.claimId);
-    expect(fresh.binding.state).toBe("selecting");
-    expect(fresh.messages).toEqual([original]);
-    const claimed = rows(database);
-    expect(store.retryBlockedSelection(pins)).toBe("guard-mismatch");
-    expect(rows(database)).toEqual(claimed);
-  });
+      const before = rows(database);
+      expect(store.retryBlockedSelection(pins)).toBe("guard-mismatch");
+      expect(rows(database)).toEqual(before);
+    },
+  );
 
-  it("routes the original synthetic question through fresh selection and posts exactly once after explicit release", async (context) => {
+  it.each([
+    { name: "original only", followup: undefined },
+    { name: "regular follow-up", followup: message("100.000002") },
+    { name: "re-mention follow-up", followup: message("100.000002", { initialMention: true }) },
+  ])(
+    "releases only state/claim/capture for $name and refuses a concurrent stale release",
+    ({ followup }) => {
+      const { database, open, store, pins, original } = retryFixture(followup);
+      // Pins describe a set: caller ordering does not determine execution order.
+      pins.receipts.reverse();
+      const other = new SlackThreadStore(open());
+      const before = rows(database);
+      const binding = store.get(original);
+      expect(store.retryBlockedSelection(pins)).toBe("released");
+      expect(store.get(original)).toEqual({
+        ...binding,
+        state: "idle",
+        claimId: null,
+        capturedTs: null,
+      });
+      const after = rows(database);
+      expect(after.filter(([name]) => name !== "slack_threads")).toEqual(
+        before.filter(([name]) => name !== "slack_threads"),
+      );
+      expect(other.retryBlockedSelection(pins)).toBe("guard-mismatch");
+      expect(rows(database)).toEqual(after);
+
+      const fresh = other.claim(original);
+
+      if (!fresh) {
+        throw new Error("Released input must acquire fresh selection claim");
+      }
+
+      expect(fresh.claimId).not.toBe(pins.claimId);
+      expect(fresh.binding.state).toBe("selecting");
+      expect(fresh.messages).toEqual(followup ? [original, followup] : [original]);
+      const claimed = rows(database);
+      expect(store.retryBlockedSelection(pins)).toBe("guard-mismatch");
+      expect(rows(database)).toEqual(claimed);
+    },
+  );
+
+  it("routes the original synthetic question and pinned follow-up through fresh selection and posts exactly once", async (context) => {
     const { database, open } = fixture();
     const original = message();
     const failed = router(database, { selectAgent: fail });
@@ -388,6 +542,9 @@ describe("explicit blocked selection release", () => {
     failed.instance.stop();
     expect(failed.calls).toEqual([]);
     expect(failed.replies).toEqual([]);
+
+    const followup = message("100.000002", { userId: "follow-up-author" });
+    expect(failed.store.admit(followup)).toBe("accepted");
 
     const blocked = failed.store.get(original);
 
@@ -400,12 +557,7 @@ describe("explicit blocked selection release", () => {
       claimId: blocked.claimId,
       capturedTs: blocked.capturedTs,
       issue: blocked.issue,
-      receipt: {
-        eventId: original.eventId,
-        ts: original.ts,
-        userId: original.userId,
-        textSha256: createHash("sha256").update(original.text).digest("hex"),
-      },
+      receipts: [receiptPin(followup), receiptPin(original)],
     };
 
     const retry = router(open());
@@ -414,16 +566,17 @@ describe("explicit blocked selection release", () => {
     await retry.instance.drain();
     expect(retry.selections).toEqual([original.text]);
     expect(retry.calls).toEqual([
-      { agentName: "jev", sessionRef: null, sourceRef: blocked.id, messages: [original] },
+      { agentName: "jev", sessionRef: null, sourceRef: blocked.id, messages: [original, followup] },
     ]);
     expect(retry.replies).toEqual(["done"]);
     expect(retry.store.get(original)).toMatchObject({
       state: "idle",
       agentName: "jev",
       sessionRef: "existing-session",
-      incorporatedTs: original.ts,
+      incorporatedTs: followup.ts,
     });
     expect(retry.instance.accept(original)).toBe("duplicate");
+    expect(retry.instance.accept(followup)).toBe("duplicate");
     await retry.instance.drain();
     expect(retry.calls).toHaveLength(1);
     expect(retry.replies).toHaveLength(1);
@@ -433,7 +586,7 @@ describe("explicit blocked selection release", () => {
     // independently inspected with --reporter=json --outputFile=<artifact>.
     Object.assign(context.task.meta, {
       selectionRetryReceipt: {
-        receipt: pins.receipt,
+        receipts: pins.receipts,
         sourceRef: blocked.id,
         selected: retry.selections,
         executions: retry.calls.length,

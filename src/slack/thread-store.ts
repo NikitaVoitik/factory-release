@@ -40,12 +40,13 @@ export interface SlackSelectionRetryPins {
   claimId: string;
   capturedTs: string;
   issue: string;
-  receipt: {
+  receipts: {
     eventId: string;
     ts: string;
     userId: string;
+    initialMention: boolean;
     textSha256: string;
-  };
+  }[];
 }
 
 const SELECT = `SELECT id, workspace_id AS workspaceId, channel_id AS channelId,
@@ -69,12 +70,18 @@ const RETRY_PINS = v.object({
   ),
   capturedTs: RETRY_TIMESTAMP,
   issue: RETRY_IDENTIFIER,
-  receipt: v.object({
-    eventId: RETRY_IDENTIFIER,
-    ts: RETRY_TIMESTAMP,
-    userId: RETRY_IDENTIFIER,
-    textSha256: v.pipe(v.string(), v.regex(/^[0-9a-f]{64}$/)),
-  }),
+  receipts: v.pipe(
+    v.array(
+      v.object({
+        eventId: RETRY_IDENTIFIER,
+        ts: RETRY_TIMESTAMP,
+        userId: RETRY_IDENTIFIER,
+        initialMention: v.boolean(),
+        textSha256: v.pipe(v.string(), v.regex(/^[0-9a-f]{64}$/)),
+      }),
+    ),
+    v.minLength(1),
+  ),
 });
 
 // Slack timestamps are decimal strings, not IEEE-754 numbers. The integer part
@@ -110,7 +117,8 @@ export class SlackThreadStore {
   /**
    * Owner-authorized release of an untouched first selection only. This never
    * resumes execution or posts; claim() must acquire a fresh selection claim.
-   * Pins are exact (not trimmed/normalized), and the old issue is diagnostic.
+   * Pins cover the complete admitted receipt set, including later follow-ups.
+   * Their order is irrelevant; values are exact, and the old issue is diagnostic.
    */
   retryBlockedSelection(pins: SlackSelectionRetryPins): "released" | "guard-mismatch" {
     const parsed = v.safeParse(RETRY_PINS, pins);
@@ -176,20 +184,31 @@ export class SlackThreadStore {
           )
           .all(binding.id);
 
-        const original = messages[0];
+        const expected = new Map(pins.receipts.map((receipt) => [receipt.eventId, receipt]));
+        const timestamps = new Set(pins.receipts.map((receipt) => receipt.ts));
+        const original = messages.find((message) => message.ts === binding.capturedTs);
 
         if (
-          messages.length !== 1 ||
+          expected.size !== pins.receipts.length ||
+          timestamps.size !== pins.receipts.length ||
+          messages.length !== pins.receipts.length ||
           !original ||
-          original.incorporated !== 0 ||
           original.initialMention !== 1 ||
-          original.workspaceId !== pins.key.workspaceId ||
-          original.eventId !== pins.receipt.eventId ||
-          original.ts !== pins.receipt.ts ||
-          original.userId !== pins.receipt.userId ||
-          original.ts !== binding.capturedTs ||
           original.text !== binding.initialText ||
-          createHash("sha256").update(original.text).digest("hex") !== pins.receipt.textSha256
+          !messages.every((message) => {
+            const receipt = expected.get(message.eventId);
+
+            return (
+              receipt &&
+              message.workspaceId === pins.key.workspaceId &&
+              message.ts === receipt.ts &&
+              message.userId === receipt.userId &&
+              message.initialMention === Number(receipt.initialMention) &&
+              message.incorporated === 0 &&
+              compareSlackTs(receipt.ts, pins.capturedTs) >= 0 &&
+              createHash("sha256").update(message.text).digest("hex") === receipt.textSha256
+            );
+          })
         ) {
           return "guard-mismatch" as const;
         }
