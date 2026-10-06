@@ -9,7 +9,9 @@ import { CodexCloudDispatcher } from "../dispatcher/codex-cloud-dispatcher.ts";
 import { QaReusableWorkerDispatcher } from "../dispatcher/qa-reusable-worker-dispatcher.ts";
 import { ReusableWorkerStartCoordinator } from "../dispatcher/reusable-worker-start-coordinator.ts";
 import { ReusableWorkerStopCoordinator } from "../dispatcher/reusable-worker-stop-coordinator.ts";
+import { CloudConversationStore } from "../persistence/cloud-conversation-store.ts";
 import { openFactoryDatabase } from "../persistence/database.ts";
+import { attempts, conversationSessions } from "../persistence/schema.ts";
 import { TaskStore } from "../persistence/task-store.ts";
 import { CoordinatorRunner } from "./coordinator-runner.ts";
 import { DeploymentDrain } from "./deployment-drain.ts";
@@ -177,6 +179,142 @@ test("readiness waits for in-flight reconciliation even with zero durable work",
   } finally {
     release.resolve();
     await cycle;
+    await f.close();
+  }
+});
+
+test("drain observes local quiescence without changing blocked Cloud history or bypassing activity", async () => {
+  const f = await createFixture();
+  const cloud = new CloudConversationStore(f.database);
+  const creationId = randomUUID();
+  const acceptedId = randomUUID();
+  const turnId = randomUUID();
+  const pending = barrier();
+  const reconciliationPending = barrier();
+  const calls: string[] = [];
+  let workers: number | null = 0;
+
+  const drain = new DeploymentDrain(
+    f.database,
+    {
+      async dispatchNext() {
+        calls.push("dispatch");
+        await pending.promise;
+
+        return { type: "queue_empty" as const };
+      },
+      async reconcile() {
+        calls.push("reconcile");
+        await reconciliationPending.promise;
+      },
+    },
+    () => workers,
+  );
+
+  const config = JSON.stringify({
+    instructions: "Synthetic drain role",
+    codex: {
+      executable: "codex",
+      model: null,
+      reasoningEffort: null,
+      mcps: { enabled: [], disabled: [] },
+      plugins: { enabled: [], disabled: [] },
+    },
+    workspace: "product-software",
+    invocations: { conversation: { input: "message", completion: "reply" } },
+  });
+
+  // The public status boundary must be read-only, including while not ready.
+  const observe = (expected: Partial<ReturnType<DeploymentDrain["status"]>>) => {
+    const changes = f.database.$client.prepare("SELECT total_changes() AS count").get();
+    const beforeCalls = [...calls];
+    expect(drain.status()).toMatchObject(expected);
+    expect(drain.status()).toMatchObject(expected);
+    expect(f.database.$client.prepare("SELECT total_changes() AS count").get()).toEqual(changes);
+    expect(calls).toEqual(beforeCalls);
+    expect(f.events).toEqual([]);
+  };
+
+  try {
+    cloud.create(creationId, "creation-blocked", "qa", config, "env-synthetic", "a".repeat(64));
+    cloud.block(creationId);
+    const creationBlocked = cloud.get(creationId);
+    expect(creationBlocked).toMatchObject({ status: "blocked", cloudThreadId: null, version: 0 });
+    observe({ draining: false, ready: false, activeConversations: 0 });
+    drain.begin();
+    observe({ ready: true, activeConversations: 0 });
+
+    cloud.create(acceptedId, "accepted-blocked", "qa", config, "env-synthetic", "a".repeat(64));
+    observe({ ready: false, activeConversations: 1 });
+    cloud.created(acceptedId, "accepted-thread");
+    cloud.beginTurn(acceptedId, turnId);
+    cloud.accepted(acceptedId, turnId, "accepted-turn");
+    observe({ ready: false, activeConversations: 1 });
+    cloud.complete(acceptedId, turnId, "Synthetic reply");
+    observe({ ready: true, activeConversations: 0 });
+    const blockedTurnId = randomUUID();
+    cloud.beginTurn(acceptedId, blockedTurnId);
+    cloud.accepted(acceptedId, blockedTurnId, "blocked-turn");
+    cloud.block(acceptedId, blockedTurnId);
+    const acceptedBlocked = cloud.get(acceptedId);
+    const blockedTurn = cloud.getTurn(blockedTurnId);
+    expect(acceptedBlocked).toMatchObject({ status: "blocked", cloudThreadId: "accepted-thread" });
+    expect(blockedTurn).toMatchObject({ status: "blocked", cloudTurnId: "blocked-turn" });
+    observe({ ready: true, activeConversations: 0 });
+
+    f.database
+      .insert(conversationSessions)
+      .values({
+        id: "local",
+        agentName: "qa",
+        threadId: "local-thread",
+        configSnapshot: config,
+        version: 1,
+        status: "running",
+        snapshotKey: "synthetic",
+        snapshotRelativePath: "synthetic",
+        snapshotSha256: "a".repeat(64),
+        snapshotBytes: 1,
+        claimId: "local-claim",
+      })
+      .run();
+    observe({ ready: false, activeConversations: 1 });
+    f.database.update(conversationSessions).set({ status: "idle", claimId: null }).run();
+    observe({ ready: true, activeConversations: 0 });
+
+    f.store.createTask("running-attempt", software);
+    expect(f.store.reserveNextWorkOrder("attempt", "a".repeat(64))).not.toBeNull();
+    observe({ ready: false, activeAttempts: 1 });
+    f.database.update(attempts).set({ status: "failed" }).run();
+    observe({ ready: true, activeAttempts: 0 });
+
+    for (const count of [1, null, 0]) {
+      workers = count;
+      observe({ ready: count === 0, activeWorkers: count });
+    }
+
+    drain.cancel();
+    const launch = drain.dispatchNext();
+    drain.begin();
+    observe({ ready: false, launching: 1, reconciling: 0 });
+    const reconciliation = drain.reconcile();
+    await Promise.resolve();
+    observe({ ready: false, launching: 1, reconciling: 1 });
+    pending.resolve();
+    await launch;
+    observe({ ready: false, launching: 0, reconciling: 1 });
+    reconciliationPending.resolve();
+    await reconciliation;
+    observe({ ready: true, launching: 0, reconciling: 0 });
+    expect(await drain.dispatchNext()).toEqual({ type: "paused" });
+    expect(calls).toEqual(["dispatch", "reconcile"]);
+    expect(cloud.get(creationId)).toEqual(creationBlocked);
+    expect(cloud.get(acceptedId)).toEqual(acceptedBlocked);
+    expect(cloud.getTurn(blockedTurnId)).toEqual(blockedTurn);
+    await receipt("blocked-local-quiescence", { admissions: 1, status: drain.status() });
+  } finally {
+    pending.resolve();
+    reconciliationPending.resolve();
     await f.close();
   }
 });

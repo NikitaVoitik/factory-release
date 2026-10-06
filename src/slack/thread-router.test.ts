@@ -9,7 +9,11 @@ import {
   type SlackUserMessage,
   type SlackSelectionRetryPins,
 } from "./thread-store.ts";
-import { SlackThreadRouter, type ExecuteTurnInput } from "./thread-router.ts";
+import {
+  SlackThreadRouter,
+  type ExecuteTurnInput,
+  type SlackThreadIssue,
+} from "./thread-router.ts";
 
 // Failure inventory: lost selection/execution/post claims must never replay; execution
 // failure must not incorporate input; post failure must not undo saved execution;
@@ -774,7 +778,15 @@ describe("durable Slack thread routing", () => {
     async (phase) => {
       const { database, open } = fixture();
 
-      const overrides: Partial<ConstructorParameters<typeof SlackThreadRouter>[0]> = {};
+      const notices: SlackThreadIssue[] = [];
+      const observed: SlackThreadIssue[] = [];
+      const observe = (issue: SlackThreadIssue) => observed.push(issue);
+      const notify = (issue: SlackThreadIssue) => notices.push(issue);
+
+      const overrides: Partial<ConstructorParameters<typeof SlackThreadRouter>[0]> = {
+        onIssue: observe,
+        onBlocked: notify,
+      };
 
       if (phase === "selection") {
         overrides.selectAgent = fail;
@@ -794,16 +806,73 @@ describe("durable Slack thread routing", () => {
         incorporatedTs: phase === "post" ? "100.000001" : null,
         sessionRef: phase === "post" ? "existing-session" : null,
       });
+      expect(notices).toHaveLength(1);
+      expect(notices[0]?.binding).toEqual(first.store.get(message()));
+      expect(observed).toEqual(notices);
       first.instance.stop();
-      const reopened = router(open());
+      const reopened = router(open(), { onIssue: observe, onBlocked: notify });
       reopened.instance.accept(message("100.000002"));
+      const beforeRestart = rows(database);
       reopened.instance.start();
       await expect(reopened.instance.drain()).rejects.toThrow(/failure/);
+      reopened.instance.stop();
+      reopened.instance.start();
+      await expect(reopened.instance.drain()).rejects.toThrow(/failure/);
+      expect(notices).toHaveLength(1);
+      expect(observed).toHaveLength(2);
+      expect(rows(database)).toEqual(beforeRestart);
       expect(reopened.calls).toEqual([]);
       expect(reopened.selections).toEqual([]);
       reopened.instance.stop();
     },
   );
+
+  it("notifies each fresh blocked claim after explicit release, but not stored failures", async () => {
+    const { database, store, original, pins } = retryFixture();
+    const notices: SlackThreadIssue[] = [];
+    const observed: SlackThreadIssue[] = [];
+
+    const current = router(database, {
+      selectAgent: fail,
+      onIssue: (issue) => observed.push(issue),
+      onBlocked: (issue) => notices.push(issue),
+    });
+
+    current.instance.start();
+    await expect(current.instance.drain()).rejects.toThrow(/synthetic refresh_token_reused/);
+    expect(notices).toEqual([]);
+    expect(observed).toHaveLength(1);
+    current.instance.stop();
+
+    expect(store.retryBlockedSelection(pins)).toBe("released");
+    current.instance.start();
+    await expect(current.instance.drain()).rejects.toThrow(/failure/);
+    expect(notices).toHaveLength(1);
+    const firstFailure = store.get(original);
+
+    if (!firstFailure?.claimId || !firstFailure.capturedTs || !firstFailure.issue) {
+      throw new Error("Fresh failed selection must retain its owned claim");
+    }
+
+    current.instance.stop();
+    expect(
+      store.retryBlockedSelection({
+        ...pins,
+        claimId: firstFailure.claimId,
+        capturedTs: firstFailure.capturedTs,
+        issue: firstFailure.issue,
+      }),
+    ).toBe("released");
+    current.instance.start();
+    await expect(current.instance.drain()).rejects.toThrow(/failure/);
+    expect(notices).toHaveLength(2);
+    expect(notices.map(({ binding }) => binding.issue)).toEqual(["failure", "failure"]);
+    expect(notices[1]?.binding.claimId).not.toBe(firstFailure.claimId);
+    expect(observed).toHaveLength(3);
+    expect(current.calls).toEqual([]);
+    expect(current.replies).toEqual([]);
+    current.instance.stop();
+  });
 
   it("orders timestamps beyond floating point precision and isolates workspace bindings", async () => {
     const { database } = fixture();

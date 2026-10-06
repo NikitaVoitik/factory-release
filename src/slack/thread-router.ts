@@ -29,13 +29,16 @@ export interface SlackThreadRouterOptions {
     threadTs: string;
     agentName: string | null;
   }): Promise<void>;
+  /** Operational observations, including unresolved state rediscovered at startup. */
   onIssue?(issue: SlackThreadIssue): void;
+  /** A newly blocked owned turn, not an unchanged failure found during a scan. */
+  onBlocked?(issue: SlackThreadIssue): void;
 }
 
 export class SlackThreadRouter {
   private running = false;
   private readonly jobs = new Map<string, Promise<void>>();
-  private readonly reported = new Set<string>();
+  private readonly reported = new Map<string, string>();
   private readonly options: SlackThreadRouterOptions;
 
   constructor(options: SlackThreadRouterOptions) {
@@ -153,7 +156,11 @@ export class SlackThreadRouter {
       const binding = this.options.store.get(claim.binding);
 
       if (binding) {
-        this.report(binding);
+        const issue = this.report(binding);
+
+        if (issue) {
+          this.options.onBlocked?.(issue);
+        }
       }
     }
   }
@@ -170,14 +177,18 @@ export class SlackThreadRouter {
     return undefined;
   }
 
-  private report(binding: SlackThreadBinding): void {
+  private report(binding: SlackThreadBinding): SlackThreadIssue | undefined {
     const message = this.issueMessage(binding);
+    const identity = JSON.stringify([binding.claimId, binding.state, binding.issue]);
 
-    if (!message || this.reported.has(binding.id)) {
-      return;
+    if (!message || this.reported.get(binding.id) === identity) {
+      return undefined;
     }
 
-    this.reported.add(binding.id);
-    this.options.onIssue?.({ binding, message });
+    this.reported.set(binding.id, identity);
+    const issue = { binding, message };
+    this.options.onIssue?.(issue);
+
+    return issue;
   }
 }

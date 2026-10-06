@@ -1,5 +1,5 @@
 import { createServer, type Server } from "node:http";
-import { eq, ne, sql } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import type { Dispatcher, DispatchResult } from "../dispatcher/local-dispatcher.ts";
 import type { FactoryDatabase } from "../persistence/database.ts";
 import { attempts, cloudConversations, conversationSessions } from "../persistence/schema.ts";
@@ -83,13 +83,13 @@ export class DeploymentDrain implements Dispatcher {
         .where(eq(conversationSessions.status, "running"))
         .get()?.count ?? 0;
 
-    // Cloud may still be executing after a lost receipt/read. Blocked intent
-    // requires reconciliation, not permission to forget the remote execution.
+    // Drain measures local quiescence: preserve blocked Cloud history without
+    // counting it as activity. This does not prove remote execution has stopped.
     const cloudPending =
       this.database
         .select({ count: sql<number>`count(*)` })
         .from(cloudConversations)
-        .where(ne(cloudConversations.status, "idle"))
+        .where(inArray(cloudConversations.status, ["creating", "running"]))
         .get()?.count ?? 0;
 
     const activeConversations = localConversations + cloudPending;
