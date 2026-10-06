@@ -577,6 +577,8 @@ if (slackConfig && slackThreads && sessionObjects) {
     postReply: (reply) => status.postReply(reply),
     onIssue: (issue) => {
       console.error(issue.message);
+    },
+    onBlocked: (issue) => {
       void status
         .postReply({
           channelId: issue.binding.channelId,
