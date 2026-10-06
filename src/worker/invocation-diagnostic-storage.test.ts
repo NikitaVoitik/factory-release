@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -11,6 +11,15 @@ import { withInvocationDiagnostics } from "./invocation-diagnostic-storage.ts";
 const directories: string[] = [];
 
 const servers: Array<ReturnType<typeof createServer>> = [];
+
+async function privateBundle(prefix: string): Promise<string> {
+  const root = await realpath(await mkdtemp(join(tmpdir(), prefix)));
+  directories.push(root);
+  const directory = join(root, "bundle");
+  await mkdir(directory, { mode: 0o700 });
+
+  return directory;
+}
 
 afterEach(async () => {
   vi.unstubAllEnvs();
@@ -59,8 +68,7 @@ it.each([
 ] as const)(
   "publishes private diagnostics without masking an invocation failure: %s",
   async (scenario) => {
-    const directory = await realpath(await mkdtemp(join(tmpdir(), "invocation-storage-")));
-    directories.push(directory);
+    const directory = await privateBundle("invocation-storage-");
     const referencePath = join(directory, "public-summary.json");
     await writeFile(join(directory, "summary.json"), JSON.stringify(summary), { mode: 0o600 });
     await writeFile(join(directory, "stdout.log"), "internal tool log", { mode: 0o600 });
@@ -194,16 +202,14 @@ it.each([
 );
 
 it("does not change a successful invocation when diagnostic publication is disabled", async () => {
-  const directory = await realpath(await mkdtemp(join(tmpdir(), "invocation-disabled-")));
-  directories.push(directory);
+  const directory = await privateBundle("invocation-disabled-");
   await expect(
     withInvocationDiagnostics({ directory, identity: { kind: "selection" } }, {}, async () => true),
   ).resolves.toBe(true);
 });
 
 it("a replaced FIFO cannot hang finalization or hide the original child result", async () => {
-  const directory = await realpath(await mkdtemp(join(tmpdir(), "invocation-fifo-")));
-  directories.push(directory);
+  const directory = await privateBundle("invocation-fifo-");
   await promisify(execFile)("mkfifo", [join(directory, "summary.json")]);
 
   const run = promisify(execFile)(
@@ -213,7 +219,9 @@ it("a replaced FIFO cannot hang finalization or hide the original child result",
       "-e",
       `import { withInvocationDiagnostics } from ${JSON.stringify(new URL("./invocation-diagnostic-storage.ts", import.meta.url).href)};
 const result = await withInvocationDiagnostics(
-  {directory:${JSON.stringify(directory)},identity:{kind:"selection"}}, {}, async()=>false);
+  {directory:${JSON.stringify(directory)},identity:{kind:"selection"}},
+  {FACTORY_AGENT_SESSION_BUCKET:"fixture-private",FACTORY_AGENT_SESSION_REGION:"us-east-2"},
+  async(context)=>{if(!context) throw new Error("Fixture must reach publication"); return false;});
 if (result !== false) process.exitCode=2;`,
     ],
     { timeout: 2000, env: { ...process.env, NODE_OPTIONS: "" } },
