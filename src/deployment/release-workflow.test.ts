@@ -15,10 +15,8 @@ it("publishes trusted main images independently without weakening the validation
 
   const publisher = jobs.get("publish");
   expect(publisher).toBeDefined();
-  expect(publisher).toContain("docker build --platform linux/amd64");
   expect(publisher).toContain('docker push "$image"');
   expect(publisher).toContain("id-token: write");
-  expect(publisher).toContain('--label "org.opencontainers.image.revision=$GITHUB_SHA"');
   expect(publisher).toContain("REVISION: ${{ github.sha }}");
   expect(publisher).toContain("RUN_ID: ${{ github.run_id }}");
   expect(publisher).toContain("RUN_ATTEMPT: ${{ github.run_attempt }}");
@@ -64,11 +62,49 @@ it("publishes trusted main images independently without weakening the validation
     expect(runInNewContext(guard ?? "", { github: { event_name, ref, repository } })).toBe(allowed);
   }
 
-  const validation = jobs.get("container");
-  expect(validation).toContain("pnpm check");
+  // Both required gates run independently; publishing never substitutes for either.
+  const checks = jobs.get("checks");
+  expect(checks).toContain("pnpm check");
+  expect(checks).not.toMatch(/^\s+needs:/m);
+  expect(checks).not.toContain("id-token: write");
+  expect(checks).not.toContain("docker push");
+
+  const validation = jobs.get("container-validation");
+  expect(validation).not.toContain("pnpm check");
+  expect(validation).not.toMatch(/^\s+needs:/m);
   expect(validation).toContain("tests/api/coordinator-deploy.spec.ts");
   expect(validation).toContain("tests/api/worker-https.spec.ts");
   expect(validation).toContain("--workers=1 --retries=0");
   expect(validation).not.toContain("id-token: write");
   expect(validation).not.toContain("docker push");
+
+  // Preserve the existing required check even if either parallel job fails or is skipped.
+  const gate = jobs.get("container");
+  expect(gate).toContain("needs: [checks, container-validation]");
+  expect(gate).toContain("if: always()");
+  expect(gate).toContain("${{ needs.checks.result }}");
+  expect(gate).toContain("${{ needs.container-validation.result }}");
+  expect(gate).toContain('[[ "$CHECKS_RESULT" == success && "$VALIDATION_RESULT" == success ]]');
+
+  for (const [jobName, cacheScope] of [
+    ["publish", "coordinator-publish"],
+    ["container-validation", "coordinator-container"],
+  ]) {
+    const job = jobs.get(jobName);
+    expect(job).toMatch(/uses: docker\/setup-buildx-action@[0-9a-f]{40}/);
+
+    const build = job
+      ?.split(/^      - /m)
+      .find((step) => step.startsWith("name: Build coordinator image\n"));
+
+    expect(build).toMatch(/uses: docker\/build-push-action@[0-9a-f]{40}/);
+    expect(build).toContain("context: .");
+    expect(build).toContain("platforms: linux/amd64");
+    expect(build).toContain("load: true");
+    expect(build).toContain("push: false");
+    expect(build).toContain("tags: factory-coordinator:${{ github.sha }}");
+    expect(build).toContain("labels: org.opencontainers.image.revision=${{ github.sha }}");
+    expect(build).toContain(`cache-from: type=gha,scope=${cacheScope}`);
+    expect(build).toContain(`cache-to: type=gha,mode=max,scope=${cacheScope}`);
+  }
 });
