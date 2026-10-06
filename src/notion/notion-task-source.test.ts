@@ -74,6 +74,7 @@ describe("NotionApiTaskSource", () => {
       complexity: "S+",
       taskTypes: ["Bug", "Improvement"],
       pullRequests: [],
+      manualQa: false,
     });
     expect(requests).toHaveLength(4);
 

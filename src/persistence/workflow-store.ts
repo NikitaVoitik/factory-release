@@ -133,6 +133,7 @@ export interface NotionTriggerEventRecord {
 export type NotionTriggerResult =
   | { readonly outcome: "accepted"; readonly task: Task }
   | { readonly outcome: "duplicate" }
+  | { readonly outcome: "rejected_manual_qa" }
   | { readonly outcome: "rejected_active"; readonly task: Task };
 
 export interface QaReportRecord {
@@ -398,6 +399,12 @@ export class TaskStore {
   ): NotionTriggerResult {
     if (input.source !== "notion" || !input.sourceId) {
       throw new Error("A Notion trigger requires a Notion task with a source ID");
+    }
+
+    // Gate fresh snapshots at the shared admission boundary, not just polling.
+    // Do not persist an observation: unchecking must permit normal admission.
+    if (status === "In QA" && input.manualQa === true) {
+      return { outcome: "rejected_manual_qa" };
     }
 
     const pageId = input.sourceId;

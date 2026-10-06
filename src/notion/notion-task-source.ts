@@ -29,6 +29,7 @@ const PAGE_PROPERTY_SCHEMA = v.object({
   relation: v.optional(v.array(v.object({ id: v.string() }))),
   date: v.optional(v.nullable(v.object({ start: v.string() }))),
   url: v.optional(v.nullable(v.string())),
+  checkbox: v.optional(v.boolean()),
   unique_id: v.optional(
     v.object({
       prefix: v.nullable(v.string()),
@@ -251,6 +252,9 @@ export class NotionApiTaskSource implements NotionTaskSource {
       complexity: selected(page, "Complexity"),
       taskTypes: multiSelected(page, "Type of task "),
       pullRequests,
+      manualQa:
+        page.properties["Manual QA"]?.type === "checkbox" &&
+        page.properties["Manual QA"].checkbox === true,
     };
 
     return v.parse(TASK_INPUT_SCHEMA, input);
