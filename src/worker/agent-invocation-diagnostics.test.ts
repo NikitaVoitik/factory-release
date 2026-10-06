@@ -24,6 +24,31 @@ it("accepts a complete code-owned summary for publication", () => {
   expect(parseInvocationDiagnosticMetadata(JSON.stringify(validMetadata))).toEqual(validMetadata);
 });
 
+it.each(["stdout", "stderr"] as const)(
+  "enforces the 20 MiB persisted contract for %s",
+  (stream) => {
+    const atLimit = {
+      ...validMetadata,
+      [stream]: {
+        file: `${stream}.log`,
+        bytes: 30 * 1024 * 1024,
+        storedBytes: 20 * 1024 * 1024,
+        truncated: true,
+      },
+    };
+
+    expect(parseInvocationDiagnosticMetadata(JSON.stringify(atLimit))).toEqual(atLimit);
+    expect(() =>
+      parseInvocationDiagnosticMetadata(
+        JSON.stringify({
+          ...atLimit,
+          [stream]: { ...atLimit[stream], storedBytes: 20 * 1024 * 1024 + 1 },
+        }),
+      ),
+    ).toThrow("Invalid invocation diagnostic metadata");
+  },
+);
+
 it.each([
   JSON.stringify({ ...validMetadata, invocationId: "../../escape" }),
   JSON.stringify({ ...validMetadata, privateOutput: "do not echo this" }),

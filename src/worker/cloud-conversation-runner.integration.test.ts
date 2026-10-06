@@ -1,4 +1,15 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { createServer } from "node:http";
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
@@ -12,7 +23,7 @@ import { parseAgentConfigSnapshot, type AgentConfig } from "./agent-config.ts";
 // Failures: model edits change existing pins; saved role prose hides current
 // guidance on resume; Cloud sees host paths instead of skill/reference contents.
 test("Cloud keeps model pins but refreshes guidance on every conversation turn", async () => {
-  const root = await mkdtemp(join(tmpdir(), "cloud-model-pins-"));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "cloud-model-pins-")));
   const database = openFactoryDatabase(join(root, "factory.sqlite"));
   const store = new CloudConversationStore(database);
   const configRoot = join(root, "agents");
@@ -51,6 +62,10 @@ test("Cloud keeps model pins but refreshes guidance on every conversation turn",
       "CLOUD_REFERENCE_CONTENT",
     );
     vi.stubEnv("FACTORY_GUIDANCE_ROOT", guidance);
+    vi.stubEnv("FACTORY_AGENT_RUN_ROOT", root);
+    vi.stubEnv("FACTORY_AGENT_SESSION_BUCKET", "");
+    vi.stubEnv("FACTORY_AGENT_SESSION_REGION", "");
+    vi.stubEnv("CODEX_HOME", join(root, "absent-credentials"));
     await writeFile(join(configRoot, "software/config.json"), JSON.stringify(config));
     await writeFile(
       cli,
@@ -190,3 +205,251 @@ else if (args[0]==="conversation-create") {
     await rm(root, { recursive: true, force: true });
   }
 }, 30_000);
+
+// Failure inventory before implementation: child exit/signal/spawn/timeout/limit;
+// JSON/schema/identity/result validation; provider terminal failure/deadline;
+// accepted/complete/block persistence; auxiliary allocation/redaction/publication.
+// This owner workflow proves result-reading and finalization using real children,
+// real SQLite triggers and the real private publisher, not a diagnostic mock.
+/* eslint-disable vitest/no-conditional-expect -- each real workflow mode has a distinct public result */
+test.each([
+  "exit",
+  "malformed",
+  "identity",
+  "provider",
+  "complete-db",
+  "block-db",
+  "success",
+] as const)(
+  "Cloud result diagnostics retain exact identity without resubmission: %s",
+  async (scenario) => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "cloud-result-diagnostics-")));
+    const database = openFactoryDatabase(join(root, "factory.sqlite"));
+    const store = new CloudConversationStore(database);
+    const id = randomUUID();
+    const cli = join(root, "cloud");
+    const callsPath = join(root, "calls.jsonl");
+    const secret = "synthetic-cloud-credential-79241";
+
+    const config: AgentConfig = {
+      instructions: "Synthetic role",
+      codex: {
+        executable: "codex",
+        model: null,
+        reasoningEffort: null,
+        mcps: { enabled: [], disabled: [] },
+        plugins: { enabled: [], disabled: [] },
+      },
+      workspace: "product-software",
+      invocations: { conversation: { input: "message", completion: "reply" } },
+    };
+
+    const objects: Buffer[] = [];
+    const operations: string[] = [];
+
+    const server = createServer((request, response) => {
+      void (async () => {
+        const url = new URL(request.url ?? "/", "http://fixture");
+        operations.push(`${request.method} ${url.search}`);
+
+        if (url.searchParams.has("publicAccessBlock")) {
+          response.end(
+            "<PublicAccessBlockConfiguration><BlockPublicAcls>true</BlockPublicAcls><IgnorePublicAcls>true</IgnorePublicAcls><BlockPublicPolicy>true</BlockPublicPolicy><RestrictPublicBuckets>true</RestrictPublicBuckets></PublicAccessBlockConfiguration>",
+          );
+        } else if (url.searchParams.has("encryption")) {
+          response.end(
+            "<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>",
+          );
+        } else if (request.method === "PUT") {
+          const chunks: Buffer[] = [];
+
+          for await (const chunk of request) {
+            if (!Buffer.isBuffer(chunk)) {
+              throw new Error("Invalid fixture request");
+            }
+
+            chunks.push(chunk);
+          }
+
+          objects.push(Buffer.concat(chunks));
+          response.writeHead(200, { etag: '"fixture"' }).end();
+        } else {
+          response.writeHead(200).end(objects[0]);
+        }
+      })().catch(() => response.writeHead(500).end());
+    });
+
+    try {
+      await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+      const address = server.address();
+
+      if (!address || !(address instanceof Object)) {
+        throw new Error("Missing fixture address");
+      }
+
+      vi.stubEnv("AWS_ENDPOINT_URL_S3", `http://127.0.0.1:${address.port}`);
+      vi.stubEnv("AWS_ACCESS_KEY_ID", "synthetic-access");
+      vi.stubEnv("AWS_SECRET_ACCESS_KEY", secret);
+      vi.stubEnv("AWS_EC2_METADATA_DISABLED", "true");
+      vi.stubEnv("FACTORY_AGENT_SESSION_BUCKET", "private-sessions");
+      vi.stubEnv("FACTORY_AGENT_SESSION_REGION", "us-east-2");
+      vi.stubEnv("FACTORY_AGENT_RUN_ROOT", root);
+      vi.stubEnv("CODEX_HOME", join(root, "absent-credentials"));
+      store.create(
+        id,
+        "synthetic-source",
+        "software",
+        JSON.stringify(config),
+        "synthetic-env",
+        "a".repeat(64),
+      );
+      store.created(id, "remote-thread");
+
+      if (scenario === "complete-db") {
+        database.$client.exec(
+          "CREATE TRIGGER fail_complete BEFORE UPDATE OF status ON cloud_conversation_turns WHEN NEW.status = 'completed' BEGIN SELECT RAISE(ABORT, 'synthetic database failure'); END;",
+        );
+      }
+
+      if (scenario === "block-db") {
+        database.$client.exec(
+          "CREATE TRIGGER fail_block BEFORE UPDATE OF status ON cloud_conversations WHEN NEW.status = 'blocked' BEGIN SELECT RAISE(ABORT, 'synthetic block failure'); END;",
+        );
+      }
+
+      await writeFile(
+        cli,
+        `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify(args[0])+"\\n");
+const receipt = {id:"remote-thread",url:"https://chatgpt.com/c/remote-thread",auth_actor:"${"a".repeat(64)}",environment_id:"synthetic-env"};
+if (args[0]==="envs") console.log(JSON.stringify([{id:"synthetic-env",name:"synthetic",auth_actor:receipt.auth_actor}]));
+else if(args[0]==="conversation-continue") { process.stdin.resume(); process.stdin.on("end",()=>console.log(JSON.stringify({...receipt,turn_id:"remote-turn",status:"inProgress"}))); }
+else if(args[0]==="conversation-turn") {
+  console.error("ordinary-result-marker ${secret}");
+  const scenario = ${JSON.stringify(scenario)};
+  if(scenario==="exit" || scenario==="block-db") process.exit(7);
+  else if(scenario==="malformed") console.log("{invalid");
+  else console.log(JSON.stringify({...receipt,turn_id:scenario==="identity" ? "wrong-turn":"remote-turn",status:scenario==="provider" ? "failed":"completed",reply:scenario==="provider" ? null:"Synthetic final reply"}));
+} else process.exit(2);
+`,
+      );
+      await chmod(cli, 0o700);
+
+      const run = new CloudConversationRunner(store, {
+        environmentId: "synthetic-env",
+        baseBranch: "main",
+        executable: cli,
+      }).continue(`cloud:${id}`, "Synthetic request", "software", "synthetic-source");
+
+      if (scenario === "success") {
+        await expect(run).resolves.toEqual({
+          conversationId: `cloud:${id}`,
+          reply: "Synthetic final reply",
+        });
+      } else {
+        await expect(run).rejects.toThrow(
+          scenario === "block-db"
+            ? "synthetic block failure"
+            : `Cloud software conversation ${id} blocked; inspect its saved receipts before any further submission`,
+        );
+      }
+
+      const calls = (await readFile(callsPath, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => v.parse(v.string(), JSON.parse(line)));
+
+      expect(calls.filter((call) => call === "conversation-continue")).toHaveLength(1);
+      expect(calls.filter((call) => call === "conversation-turn")).toHaveLength(1);
+      expect(store.get(id)?.status).toBe(
+        scenario === "success" ? "idle" : scenario === "block-db" ? "running" : "blocked",
+      );
+      expect(objects).toHaveLength(1);
+
+      const bundle = v.parse(
+        v.object({
+          cloudTrace: v.object({
+            identity: v.object({
+              factoryConversationId: v.string(),
+              factoryTurnId: v.string(),
+              remoteThreadId: v.string(),
+              remoteTurnId: v.nullable(v.string()),
+            }),
+            stages: v.array(v.object({ stage: v.string(), category: v.nullable(v.string()) })),
+            providerStatus: v.nullable(v.string()),
+            outcome: v.string(),
+          }),
+          stderr: v.string(),
+        }),
+        JSON.parse(objects[0].toString()),
+      );
+
+      expect(bundle.cloudTrace.identity).toMatchObject({
+        factoryConversationId: id,
+        remoteThreadId: "remote-thread",
+        remoteTurnId: "remote-turn",
+      });
+      expect(store.getTurn(bundle.cloudTrace.identity.factoryTurnId)?.cloudTurnId).toBe(
+        "remote-turn",
+      );
+      expect(bundle.stderr).toContain("ordinary-result-marker");
+      expect(objects[0].toString()).not.toContain(secret);
+
+      const category = {
+        exit: "cli-nonzero",
+        malformed: "json",
+        identity: "identity",
+        provider: "provider-terminal",
+        "complete-db": "database",
+        "block-db": "database",
+        success: null,
+      }[scenario];
+
+      expect(bundle.cloudTrace.stages).toContainEqual(
+        expect.objectContaining({
+          stage:
+            scenario === "complete-db"
+              ? "complete"
+              : scenario === "block-db"
+                ? "block"
+                : scenario === "provider"
+                  ? "wait"
+                  : "read",
+          category,
+        }),
+      );
+      expect(bundle.cloudTrace.providerStatus).toBe(
+        ["success", "complete-db"].includes(scenario)
+          ? "completed"
+          : scenario === "provider"
+            ? "failed"
+            : null,
+      );
+      expect(bundle.cloudTrace.outcome).toBe(scenario === "success" ? "completed" : "failed");
+      expect(operations.filter((operation) => operation.startsWith("PUT"))).toHaveLength(1);
+      const diagnosticDirectories = await readdir(join(root, "invocation-diagnostics"));
+
+      const publication = await readFile(
+        join(root, "invocation-diagnostics", diagnosticDirectories[0], "publication.json"),
+        "utf8",
+      );
+
+      expect(publication).not.toContain("ordinary-result-marker");
+      expect(publication).not.toContain(secret);
+      const artifacts = join(process.cwd(), "test-results", "cloud-result-diagnostics");
+      await mkdir(artifacts, { recursive: true });
+      await writeFile(
+        join(artifacts, `${scenario}.json`),
+        JSON.stringify({ scenario, trace: bundle.cloudTrace, calls, operations }, null, 2),
+      );
+    } finally {
+      vi.unstubAllEnvs();
+      await new Promise<void>((done) => server.close(() => done()));
+      database.$client.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);

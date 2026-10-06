@@ -10,9 +10,13 @@ export const INVOCATION_DIAGNOSTIC_FILES = {
   stderr: "stderr.log",
 } as const;
 
-export const MAX_INVOCATION_STREAM_BYTES = 1024 * 1024;
+export const MAX_INVOCATION_STREAM_BYTES = 20 * 1024 * 1024;
 
 const MAX_AUTH_BYTES = 64 * 1024;
+
+const HALF_STREAM_BYTES = MAX_INVOCATION_STREAM_BYTES / 2;
+
+const OMITTED = "\n[... output omitted ...]\n";
 
 const uuid = v.pipe(v.string(), v.uuid());
 
@@ -127,37 +131,175 @@ export function parseInvocationDiagnosticMetadata(text: string): InvocationDiagn
   }
 }
 
+/** Framing at a byte boundary: nesting depth plus bounded delimiter lookbehind. */
+class PrivateKeyFraming {
+  private depth = 0;
+  private pending = "";
+
+  add(chunk: Buffer): void {
+    const text = this.pending + chunk.toString("latin1");
+
+    for (const match of text.matchAll(/-----(BEGIN|END) [^-\r\n]*PRIVATE KEY-----/gu)) {
+      if (match.index + match[0].length <= this.pending.length) {
+        continue;
+      }
+
+      this.depth = match[1] === "BEGIN" ? this.depth + 1 : Math.max(0, this.depth - 1);
+    }
+
+    this.pending = text.slice(-128);
+  }
+
+  redact(chunk: Buffer, skip = 0): string {
+    const text = this.pending + chunk.toString("latin1");
+    const pieces: Buffer[] = [];
+    let depth = this.depth;
+    let from = skip;
+
+    if (depth > 0) {
+      pieces.push(Buffer.from("[REDACTED]"));
+    }
+
+    for (const match of text.matchAll(/-----(BEGIN|END) [^-\r\n]*PRIVATE KEY-----/gu)) {
+      const end = match.index + match[0].length - this.pending.length;
+
+      if (end <= 0) {
+        continue;
+      }
+
+      if (match[1] === "BEGIN") {
+        if (depth === 0) {
+          const start = Math.max(from, match.index - this.pending.length);
+          pieces.push(chunk.subarray(from, start), Buffer.from("[REDACTED]"));
+        }
+
+        depth += 1;
+      } else if (depth > 0) {
+        depth -= 1;
+
+        if (depth === 0) {
+          from = Math.max(skip, end);
+        }
+      }
+    }
+
+    if (depth === 0) {
+      pieces.push(chunk.subarray(from));
+    }
+
+    return Buffer.concat(pieces).toString("utf8");
+  }
+}
+
 class Capture {
   bytes = 0;
-  retained = 0;
   incomplete = false;
-  private readonly chunks: Buffer[] = [];
+  private headBytes = 0;
+  private readonly head: Buffer[] = [];
+  private tail: Buffer | undefined;
+  private tailBytes = 0;
+  private tailOffset = 0;
+  private readonly tailFraming = new PrivateKeyFraming();
 
   add(chunk: Buffer): void {
     this.bytes += chunk.length;
-    const keep = Math.min(chunk.length, MAX_INVOCATION_STREAM_BYTES - this.retained);
+    const keep = Math.min(chunk.length, HALF_STREAM_BYTES - this.headBytes);
 
     if (keep > 0) {
-      this.chunks.push(Buffer.from(chunk.subarray(0, keep)));
-      this.retained += keep;
+      this.head.push(Buffer.from(chunk.subarray(0, keep)));
+      this.headBytes += keep;
+      this.tailFraming.add(chunk.subarray(0, keep));
     }
+
+    const rest = chunk.subarray(keep);
+
+    if (rest.length === 0) {
+      return;
+    }
+
+    this.tail ??= Buffer.alloc(HALF_STREAM_BYTES);
+    // Advance framing over exactly the discarded prefix BEFORE overwriting it.
+    // No event history or key bodies are retained alongside the circular bytes.
+    const discard = Math.max(0, this.tailBytes + rest.length - HALF_STREAM_BYTES);
+    const oldDiscard = Math.min(discard, this.tailBytes);
+    const oldStart = this.tailBytes === HALF_STREAM_BYTES ? this.tailOffset : 0;
+    const oldFirst = Math.min(oldDiscard, HALF_STREAM_BYTES - oldStart);
+    this.tailFraming.add(this.tail.subarray(oldStart, oldStart + oldFirst));
+    this.tailFraming.add(this.tail.subarray(0, oldDiscard - oldFirst));
+    this.tailFraming.add(rest.subarray(0, discard - oldDiscard));
+    // Circular storage copies each incoming byte at most once, irrespective of
+    // how long the invocation runs. Oversized chunks need only their final half.
+    const source = rest.subarray(Math.max(0, rest.length - HALF_STREAM_BYTES));
+    const first = Math.min(source.length, HALF_STREAM_BYTES - this.tailOffset);
+    source.copy(this.tail, this.tailOffset, 0, first);
+    source.copy(this.tail, 0, first);
+    this.tailOffset = (this.tailOffset + source.length) % HALF_STREAM_BYTES;
+    this.tailBytes = Math.min(HALF_STREAM_BYTES, this.tailBytes + source.length);
   }
 
   get truncated(): boolean {
-    return this.incomplete || this.bytes > this.retained;
+    return this.incomplete || this.bytes > MAX_INVOCATION_STREAM_BYTES;
   }
 
-  text(): string {
-    let text = Buffer.concat(this.chunks).toString("utf8");
+  texts(): string[] {
+    let head = Buffer.concat(this.head, this.headBytes);
 
-    // Never persist a cut credential, including a token crossing the capture limit
-    // or an inherited pipe closed at the direct child's exit.
-    if (this.truncated) {
-      text = text.slice(0, text.lastIndexOf("\n") + 1);
+    let tail = this.tail
+      ? this.tailBytes < HALF_STREAM_BYTES
+        ? this.tail.subarray(0, this.tailBytes)
+        : Buffer.concat([
+            this.tail.subarray(this.tailOffset),
+            this.tail.subarray(0, this.tailOffset),
+          ])
+      : Buffer.alloc(0);
+
+    if (this.bytes <= MAX_INVOCATION_STREAM_BYTES) {
+      const whole = Buffer.concat([head, tail]);
+
+      return [
+        (this.incomplete ? whole.subarray(0, whole.lastIndexOf(10) + 1) : whole).toString("utf8"),
+      ];
     }
 
-    return text;
+    // Drop whole cut lines BEFORE decoding at both ends: no partial UTF-8,
+    // encoded token, or partial physical line of a multiline credential escapes.
+    head = head.subarray(0, head.lastIndexOf(10) + 1);
+    const skip = tail.indexOf(10) < 0 ? tail.length : tail.indexOf(10) + 1;
+
+    if (this.incomplete) {
+      tail = tail.subarray(0, tail.lastIndexOf(10) + 1);
+    }
+
+    return [head.toString("utf8"), this.tailFraming.redact(tail, skip)];
   }
+}
+
+/** Size enforcement happens after redaction, including its expansion and marker. */
+function retainedText(parts: string[], truncated: boolean): string {
+  const whole = parts[0] ?? "";
+
+  if (parts.length === 1) {
+    const text = whole + (truncated ? OMITTED : "");
+
+    if (Buffer.byteLength(text) <= MAX_INVOCATION_STREAM_BYTES) {
+      return text;
+    }
+  }
+
+  const head = Buffer.from(parts[0] ?? "");
+  const tail = Buffer.from(parts.at(-1) ?? "");
+  const budget = Math.floor((MAX_INVOCATION_STREAM_BYTES - Buffer.byteLength(OMITTED)) / 2);
+  const beginning = head.subarray(0, budget);
+  const ending = tail.subarray(Math.max(0, tail.length - budget));
+
+  return (
+    beginning.subarray(0, beginning.lastIndexOf(10) + 1).toString("utf8") +
+    OMITTED +
+    (ending.length < tail.length
+      ? ending.subarray(ending.indexOf(10) < 0 ? ending.length : ending.indexOf(10) + 1)
+      : ending
+    ).toString("utf8")
+  );
 }
 
 export interface InvocationOutcome {
@@ -321,11 +463,11 @@ export class AgentInvocationDiagnostics {
       text = text.split(secret).join("[REDACTED]");
     }
 
+    if (text.includes("-----BEGIN ")) {
+      text = new PrivateKeyFraming().redact(Buffer.from(text));
+    }
+
     return text
-      .replace(
-        /-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/gu,
-        "[REDACTED]",
-      )
       .replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9+/_.=-]+/giu, "[REDACTED]")
       .replace(
         /\b(?:sk-[A-Za-z0-9_-]+|gh[pousr]_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+|xox[baprs]-[A-Za-z0-9-]+|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b/gu,
@@ -414,15 +556,14 @@ export class AgentInvocationDiagnostics {
       await Promise.all(
         (["stdout", "stderr"] as const).map(async (name) => {
           try {
-            let text = this.sanitize(this[name].text());
+            const parts = this[name].texts().map((text) => this.sanitize(text));
+            metadata[name].truncated ||= parts.some(
+              (text) => Buffer.byteLength(text) > MAX_INVOCATION_STREAM_BYTES,
+            );
 
-            // Replacement of very short secrets can grow text. Cut only at a line
-            // boundary after sanitizing, never through a credential.
-            if (Buffer.byteLength(text) > MAX_INVOCATION_STREAM_BYTES) {
-              text = Buffer.from(text).subarray(0, MAX_INVOCATION_STREAM_BYTES).toString("utf8");
-              text = text.slice(0, text.lastIndexOf("\n") + 1);
-              metadata[name].truncated = true;
-            }
+            const text = this.redactionAvailable
+              ? retainedText(parts, metadata[name].truncated)
+              : "";
 
             await privateWrite(join(target, INVOCATION_DIAGNOSTIC_FILES[name]), text);
             metadata[name].storedBytes = Buffer.byteLength(text);

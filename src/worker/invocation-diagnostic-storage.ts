@@ -11,6 +11,13 @@ import {
 } from "@aws-sdk/client-s3";
 import { digestStream } from "../stream-integrity.ts";
 import {
+  CLOUD_TRACE_FILE,
+  MAX_CLOUD_TRACE_BYTES,
+  parseCloudDiagnosticTrace,
+  type CloudDiagnosticIdentity,
+  type CloudDiagnosticTrace,
+} from "./cloud-diagnostic-schema.ts";
+import {
   INVOCATION_DIAGNOSTIC_FILES,
   MAX_INVOCATION_STREAM_BYTES,
   parseInvocationDiagnosticMetadata,
@@ -24,18 +31,23 @@ interface DiagnosticPublication {
   readonly reference?: { storage: "agent-session"; key: string; sha256: string };
 }
 
+export interface InvocationDiagnosticPublicationContext extends InvocationDiagnosticContext {
+  /** Cloud's fixed private sidecar is admitted only against the exact turn identity. */
+  readonly cloudTrace?: CloudDiagnosticIdentity;
+}
+
 /**
  * Diagnostics are auxiliary: never substitute an upload failure for the actual
  * child result, and never retry an uncertain write. Only the metadata/reference
  * may be copied into the normal QA package; stream text stays in private S3.
  */
 export async function withInvocationDiagnostics<Result>(
-  context: InvocationDiagnosticContext,
+  context: InvocationDiagnosticPublicationContext,
   environment: NodeJS.ProcessEnv,
-  run: (context: InvocationDiagnosticContext | undefined) => Promise<Result>,
+  run: (context: InvocationDiagnosticPublicationContext | undefined) => Promise<Result>,
   summaryPath?: string,
 ): Promise<Result> {
-  let prepared: InvocationDiagnosticContext | undefined;
+  let prepared: InvocationDiagnosticPublicationContext | undefined;
 
   try {
     prepared = {
@@ -87,10 +99,11 @@ async function prepareDirectory(path: string): Promise<string> {
 }
 
 async function publish(
-  context: InvocationDiagnosticContext,
+  context: InvocationDiagnosticPublicationContext,
   environment: NodeJS.ProcessEnv,
 ): Promise<DiagnosticPublication> {
   let summary: InvocationDiagnosticMetadata | undefined;
+  let cloudTrace: CloudDiagnosticTrace | undefined;
   const bucket = environment.FACTORY_AGENT_SESSION_BUCKET;
   const region = environment.FACTORY_AGENT_SESSION_REGION;
 
@@ -108,6 +121,25 @@ async function publish(
       summary.identity.conversationId !== context.identity.conversationId
     ) {
       throw new Error("Diagnostic identity mismatch");
+    }
+
+    if (context.cloudTrace) {
+      cloudTrace = parseCloudDiagnosticTrace(
+        (
+          await readPrivate(join(context.directory, CLOUD_TRACE_FILE), MAX_CLOUD_TRACE_BYTES)
+        ).toString("utf8"),
+      );
+
+      if (
+        summary.identity.kind !== "conversation" ||
+        cloudTrace.identity.factoryConversationId !== summary.identity.conversationId ||
+        cloudTrace.identity.factoryConversationId !== context.cloudTrace.factoryConversationId ||
+        cloudTrace.identity.factoryTurnId !== context.cloudTrace.factoryTurnId ||
+        cloudTrace.identity.remoteThreadId !== context.cloudTrace.remoteThreadId ||
+        cloudTrace.identity.remoteTurnId !== context.cloudTrace.remoteTurnId
+      ) {
+        throw new Error("Cloud diagnostic identity mismatch");
+      }
     }
   } catch {
     return { status: bucket && region ? "unavailable" : "disabled" };
@@ -168,7 +200,12 @@ async function publish(
     }
 
     const bytes = Buffer.from(
-      JSON.stringify({ summary, stdout: stdout.toString("utf8"), stderr: stderr.toString("utf8") }),
+      JSON.stringify({
+        summary,
+        stdout: stdout.toString("utf8"),
+        stderr: stderr.toString("utf8"),
+        cloudTrace,
+      }),
     );
 
     const sha256 = createHash("sha256").update(bytes).digest("hex");
@@ -228,6 +265,8 @@ async function publish(
       },
     };
 
+    // The bound is the encoded bundle, not raw stream limits: JSON escaping can
+    // expand both bounded streams, and Cloud contributes bounded trace metadata.
     const received = await digestStream(chunks, bytes.length);
 
     if (received.bytes !== bytes.length || received.sha256 !== sha256) {

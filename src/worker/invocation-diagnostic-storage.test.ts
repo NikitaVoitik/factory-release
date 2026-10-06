@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { afterEach, expect, it, vi } from "vitest";
 import * as v from "valibot";
 import { withInvocationDiagnostics } from "./invocation-diagnostic-storage.ts";
+import { MAX_INVOCATION_STREAM_BYTES } from "./agent-invocation-diagnostics.ts";
 
 const directories: string[] = [];
 
@@ -81,7 +82,10 @@ it.each([
     }
 
     if (scenario === "oversized") {
-      await writeFile(join(directory, "stderr.log"), Buffer.alloc(1024 * 1024 + 1, 65));
+      await writeFile(
+        join(directory, "stderr.log"),
+        Buffer.alloc(MAX_INVOCATION_STREAM_BYTES + 1, 65),
+      );
     }
 
     if (scenario === "missing") {

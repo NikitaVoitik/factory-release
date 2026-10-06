@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { resolve as resolvePath } from "node:path";
+import { mkdir } from "node:fs/promises";
+import { join, resolve as resolvePath } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   continueCloudConversation,
   createCloudConversation,
@@ -10,7 +12,10 @@ import {
   requireNewCloudEnvironment,
 } from "../dispatcher/codex-new-cloud-cli.ts";
 import { CONVERSATION_TEXT_BYTES } from "../payload-limits.ts";
-import type { CloudConversationStore } from "../persistence/cloud-conversation-store.ts";
+import type {
+  CloudConversationRecord,
+  CloudConversationStore,
+} from "../persistence/cloud-conversation-store.ts";
 import { SOFTWARE_REPOSITORIES } from "../tasks/repositories.ts";
 import {
   loadAgentConfig,
@@ -19,6 +24,13 @@ import {
   type AgentConfig,
 } from "./agent-config.ts";
 import { prepareAgentGuidance } from "./agent-guidance.ts";
+import { CloudInvocationDiagnostics } from "./cloud-invocation-diagnostics.ts";
+import type {
+  CloudDiagnosticIdentity,
+  CloudDiagnosticStage,
+  CloudFailureCategory,
+} from "./cloud-diagnostic-schema.ts";
+import { withInvocationDiagnostics } from "./invocation-diagnostic-storage.ts";
 
 const SESSION_REF =
   /^cloud:([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/iu;
@@ -187,45 +199,128 @@ export class CloudConversationRunner {
     }
 
     const turnId = randomUUID();
-    // Outside the catch: a rejected/stale claim must not block someone else's turn.
-    this.store.beginTurn(id, turnId);
+    const environment = process.env;
+
+    const root = resolvePath(
+      environment.FACTORY_AGENT_RUN_ROOT ||
+        fileURLToPath(new URL("../../.factory-runs/", import.meta.url)),
+    );
 
     try {
-      const accepted = await continueCloudConversation(
-        this.options.executable,
-        conversation.cloudThreadId,
-        conversation.environmentId,
-        conversation.authActor,
-        prompt,
-        settings,
+      await mkdir(root, { recursive: true, mode: 0o700 });
+    } catch {
+      /* diagnostics are auxiliary */
+    }
+
+    const identity: CloudDiagnosticIdentity = {
+      factoryConversationId: id,
+      factoryTurnId: turnId,
+      remoteThreadId: conversation.cloudThreadId,
+      remoteTurnId: null,
+    };
+
+    return withInvocationDiagnostics(
+      {
+        directory: join(root, "invocation-diagnostics", `cloud-${turnId}`),
+        identity: { kind: "conversation", conversationId: id },
+        credentialHome:
+          environment.CODEX_HOME ??
+          (environment.HOME ? join(environment.HOME, ".codex") : undefined),
+        cloudTrace: identity,
+      },
+      environment,
+      async (context) => {
+        const diagnostics = context
+          ? await CloudInvocationDiagnostics.create(context, identity, environment).catch(
+              () => undefined,
+            )
+          : undefined;
+
+        let outcome: "completed" | "failed" = "failed";
+
+        try {
+          const result = await this.runObservedTurn(
+            { ...conversation, cloudThreadId: identity.remoteThreadId },
+            turnId,
+            prompt,
+            settings,
+            diagnostics,
+          );
+
+          outcome = "completed";
+
+          return result;
+        } finally {
+          await diagnostics?.finish(outcome).catch(() => undefined);
+        }
+      },
+    );
+  }
+
+  private async runObservedTurn(
+    conversation: CloudConversationRecord & { cloudThreadId: string },
+    turnId: string,
+    prompt: string,
+    settings: AgentConfig["codex"],
+    diagnostics?: CloudInvocationDiagnostics,
+  ) {
+    const id = conversation.id;
+    // Outside the catch: a rejected/stale claim must not block someone else's turn.
+    await cloudStage(diagnostics, "claim", "database", () => this.store.beginTurn(id, turnId));
+
+    try {
+      const accepted = await cloudStage(diagnostics, "accept", "unknown", () =>
+        continueCloudConversation(
+          this.options.executable,
+          conversation.cloudThreadId,
+          conversation.environmentId,
+          conversation.authActor,
+          prompt,
+          settings,
+          diagnostics,
+        ),
       );
 
-      this.store.accepted(id, turnId, accepted.turnId);
+      await cloudStage(diagnostics, "accepted", "database", () =>
+        this.store.accepted(id, turnId, accepted.turnId),
+      );
 
       if (accepted.environmentId !== conversation.environmentId) {
-        throw new Error("Cloud conversation environment changed");
+        await cloudStage(diagnostics, "accepted", "identity", () => {
+          throw new Error("Cloud conversation environment changed");
+        });
       }
 
       const deadline = Date.now() + TURN_WAIT_MS;
 
       while (Date.now() < deadline) {
         // eslint-disable-next-line no-await-in-loop -- observe only the exact accepted turn
-        const result = await readCloudConversationTurn(
-          this.options.executable,
-          conversation.cloudThreadId,
-          accepted.turnId,
-          conversation.environmentId,
-          conversation.authActor,
+        const result = await cloudStage(diagnostics, "read", "unknown", () =>
+          readCloudConversationTurn(
+            this.options.executable,
+            conversation.cloudThreadId,
+            accepted.turnId,
+            conversation.environmentId,
+            conversation.authActor,
+            diagnostics,
+          ),
         );
 
         if (result.status === "completed" && result.reply !== null) {
-          this.store.complete(id, turnId, result.reply);
+          const reply = result.reply;
+          // eslint-disable-next-line no-await-in-loop -- finalize the exact accepted result before delivery
+          await cloudStage(diagnostics, "complete", "database", () =>
+            this.store.complete(id, turnId, reply),
+          );
 
           return { conversationId: `cloud:${id}`, reply: result.reply };
         }
 
         if (result.status === "failed" || result.status === "interrupted") {
-          throw new Error("Cloud conversation turn ended without a final reply");
+          // eslint-disable-next-line no-await-in-loop -- record terminal observation before blocking this turn
+          await cloudStage(diagnostics, "wait", "provider-terminal", () => {
+            throw new Error("Cloud conversation turn ended without a final reply");
+          });
         }
 
         // A notVisible read is propagation, not permission to submit another turn.
@@ -233,12 +328,23 @@ export class CloudConversationRunner {
         await new Promise((resolve) => setTimeout(resolve, 1_000));
       }
 
-      throw new Error("Cloud conversation turn completion deadline exceeded");
+      return await cloudStage(diagnostics, "wait", "wait-deadline", () => {
+        throw new Error("Cloud conversation turn completion deadline exceeded");
+      });
     } catch {
-      this.store.block(id, turnId);
+      await cloudStage(diagnostics, "block", "database", () => this.store.block(id, turnId));
       throw blocked(id);
     }
   }
+}
+
+function cloudStage<Result>(
+  diagnostics: CloudInvocationDiagnostics | undefined,
+  stage: CloudDiagnosticStage,
+  category: CloudFailureCategory,
+  run: () => Promise<Result> | Result,
+): Promise<Result> {
+  return diagnostics ? diagnostics.step(stage, category, run) : Promise.resolve().then(run);
 }
 
 function requireSource(sourceRef: string | undefined): asserts sourceRef is string {

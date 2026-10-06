@@ -79,7 +79,13 @@ process.stdout.write("tool output\\n" + secret.slice(0, 12));
 setImmediate(() => {
   process.stdout.write(secret.slice(12) + "\\n" + Buffer.from(secret).toString("base64") + "\\n");
   process.stderr.write(${JSON.stringify(authSecret)} + "\\n");
-  ${scenario === "overflow" ? 'process.stdout.write("x".repeat(2 * 1024 * 1024));' : ""}
+  ${
+    scenario === "overflow"
+      ? `const block = ("x".repeat(1023) + "\\n").repeat(26 * 1024);
+  process.stdout.write(block + "actual stdout ending\\n");
+  process.stderr.write("stderr beginning\\n" + block + "actual stderr ending\\n");`
+      : ""
+  }
   ${scenario === "timeout" ? "setInterval(() => {}, 1000);" : scenario === "signal" ? 'process.kill(process.pid, "SIGTERM");' : `process.exitCode = ${scenario === "nonzero" ? 7 : 0};`}
 });`;
 
@@ -134,7 +140,28 @@ setImmediate(() => {
           stdout.includes(Buffer.from(secret).toString("base64")) ||
           stderr.includes(authSecret),
       ).toBe(false);
-      expect(stdout.length <= 1024 * 1024).toBe(true);
+
+      for (const [name, text] of [
+        ["stdout", stdout],
+        ["stderr", stderr],
+      ] as const) {
+        expect(Buffer.byteLength(text) <= 20 * 1024 * 1024).toBe(true);
+        expect(summary[name].storedBytes).toBe(Buffer.byteLength(text));
+
+        if (scenario === "overflow") {
+          // eslint-disable-next-line vitest/no-conditional-expect -- overflow row owns head/tail retention
+          expect(summary[name].bytes).toBeGreaterThan(26 * 1024 * 1024);
+          // eslint-disable-next-line vitest/no-conditional-expect -- overflow row owns head/tail retention
+          expect(summary[name].truncated).toBe(true);
+          // eslint-disable-next-line vitest/no-conditional-expect -- overflow row owns head/tail retention
+          expect(text).toMatch(/omitted|truncated/u);
+          // eslint-disable-next-line vitest/no-conditional-expect -- overflow row owns head/tail retention
+          expect(text.endsWith(`actual ${name} ending\n`)).toBe(true);
+        }
+      }
+
+      expect(stdout.startsWith("tool output\n")).toBe(scenario !== "spawn");
+      expect(stderr.includes("stderr beginning\n")).toBe(scenario === "overflow");
       expect((await stat(directory)).mode & 0o777).toBe(0o700);
       expect((await stat(join(directory, "stdout.log"))).mode & 0o777).toBe(0o600);
     } finally {
@@ -237,37 +264,117 @@ it.each(["missing", "empty", "unsafe-auth", "managed-auth", "existing-log", "rea
   },
 );
 
-it("redacts multiline credentials crossing the retained byte boundary", async () => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "agent-diagnostics-test-")));
-  const secret = ["synthetic-part-one", "synthetic-part-two"].join("\n");
+it.each([
+  "multiline",
+  "encoded",
+  "expansion",
+  "pem-complete",
+  "pem-open",
+  "pem-nested-open",
+  "pem-nested-closed",
+  "pem-contained",
+])(
+  "retains a late failure without credential fragments or oversized persistence: %s",
+  async (scenario) => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "agent-diagnostics-test-")));
 
-  try {
-    const command = new LocalAgentCommand(
-      { CODEX_HOME: root, API_TOKEN: secret },
-      undefined,
-      "managed-qa",
-      { directory: join(root, "bundle"), identity: { kind: "qa" } },
-    );
+    const secret =
+      scenario === "expansion" ? "q" : ["synthetic-part-one", "synthetic-part-two"].join("\n");
 
-    expect(
-      await command.run(
-        process.execPath,
-        [
-          "-e",
-          `
-const prefix = "x".repeat(1048576 - 25) + "\\n";
-process.stdout.write(prefix + process.env.API_TOKEN + "\\n");
+    try {
+      const command = new LocalAgentCommand(
+        { CODEX_HOME: root, API_TOKEN: secret },
+        undefined,
+        "managed-qa",
+        { directory: join(root, "bundle"), identity: { kind: "qa" } },
+      );
+
+      expect(
+        await command.run(
+          process.execPath,
+          [
+            "-e",
+            `
+const secret = process.env.API_TOKEN;
+const variant = ${scenario === "encoded" ? 'Buffer.from(secret).toString("base64")' : "secret"};
+const size = ${scenario === "expansion" ? 3 : 26} * 1024 * 1024;
+const output = Buffer.alloc(size, ${scenario === "expansion" ? '"q"' : '"x"'});
+for (let i = 63; i < size; i += 64) output[i] = 10;
+${
+  scenario === "expansion"
+    ? ""
+    : `for (const cut of [
+  10 * 1024 * 1024 - Buffer.byteLength("safe beginning\\n"),
+  size - 10 * 1024 * 1024 + Buffer.byteLength("late failure marker 🙂\\n"),
+]) {
+  output.write(variant + "\\n", cut - 8);
+  output.write("🙂\\n", cut - 65);
+}`
+}
+${
+  scenario.startsWith("pem-")
+    ? `const tailCut = size - 10 * 1024 * 1024 + Buffer.byteLength("late failure marker 🙂\\n");
+const begin = tailCut ${scenario === "pem-contained" ? "+ 256" : "- 80"};
+const header = "-----BEGIN PRIVATE KEY-----\\n";
+output.write(header, begin);
+const bodyStart = begin + Buffer.byteLength(header);
+const bodyEnd = ${scenario === "pem-open" || scenario === "pem-nested-open" ? "size" : "begin + 256"};
+for (let at = bodyStart; at < bodyEnd; at += 17) {
+  output.write("private-key-body\\n", at, Math.min(17, bodyEnd - at));
+}
+${
+  scenario.includes("nested")
+    ? `output.write("\\n" + header, tailCut + 48);
+output.write("\\n-----END PRIVATE KEY-----\\n", tailCut + 112);`
+    : ""
+}
+${scenario === "pem-open" || scenario === "pem-nested-open" ? "" : 'output.write("\\n-----END PRIVATE KEY-----\\n", bodyEnd);'}
+${scenario === "pem-contained" ? 'output.write("\\nsafe tail before key\\n", tailCut + 64);' : ""}`
+    : ""
+}
+process.stdout.write("safe beginning\\n");
+process.stdout.write(output);
+process.stdout.write("late failure marker 🙂\\n");
+process.exitCode = 7;
 `,
-        ],
-        "",
-      ),
-    ).toBe(true);
-    const stdout = await readFile(join(root, "bundle", "stdout.log"), "utf8");
-    expect(stdout.includes(secret.split("\n")[0])).toBe(false);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
+          ],
+          "",
+        ),
+      ).toBe(false);
+      const stdout = await readFile(join(root, "bundle", "stdout.log"), "utf8");
+
+      const summary = parseInvocationDiagnosticMetadata(
+        await readFile(join(root, "bundle", "summary.json"), "utf8"),
+      );
+
+      expect(stdout.startsWith("safe beginning\n")).toBe(true);
+      // An unterminated unknown PEM makes all subsequent text sensitive, including
+      // the final marker. Fail closed rather than treating that marker as framing.
+      expect(stdout.endsWith("late failure marker 🙂\n")).toBe(!scenario.endsWith("open"));
+      expect(stdout.includes("safe tail before key\n")).toBe(scenario === "pem-contained");
+      expect(stdout).toMatch(/omitted|truncated/u);
+      expect(stdout.includes("\uFFFD")).toBe(false);
+      expect(
+        stdout
+          .replace(/^safe beginning\n/u, "")
+          .replace(/late failure marker 🙂\n$/u, "")
+          .replace(/safe tail before key\n/u, "")
+          .replace(/\[REDACTED\]|\[[^\n]*(?:omitted|truncated)[^\n]*\]|[x\n🙂]/gu, "").length,
+      ).toBe(0);
+      expect(Buffer.byteLength(stdout) <= 20 * 1024 * 1024).toBe(true);
+      expect(summary.stdout.storedBytes).toBe(Buffer.byteLength(stdout));
+      expect(summary.stdout.bytes).toBe(
+        (scenario === "expansion" ? 3 : 26) * 1024 * 1024 +
+          Buffer.byteLength("safe beginning\nlate failure marker 🙂\n"),
+      );
+      expect(summary.stdout.truncated).toBe(true);
+      expect(summary.exitCode).toBe(7);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  10_000,
+);
 
 it("redacts escaped and encoded credential variants before private persistence", async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "agent-diagnostics-test-")));
@@ -594,8 +701,8 @@ function finish(settled, errorMessage) {
     leaderAlive: alive(leaderPid), descendantAlive: alive(descendantPid),
   });
   for (const socket of sockets) socket.destroy();
-  server.close();
-  process.exit(0);
+  // Keep the listening server (and owned group anchor) alive after reporting.
+  // The parent owns group cleanup and awaits this fixture's exit.
 }
 const guard = setTimeout(() => finish(false), 4000);
 new LocalAgentCommand(process.env, undefined, "managed-qa")

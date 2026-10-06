@@ -1,8 +1,9 @@
 # Private agent invocation diagnostics
 
 Local Codex invocations retain bounded stdout/stderr and a completion summary for internal
-debugging. Internal agent and tool text is permitted here; credentials are redacted before
-disk persistence. These are not public QA evidence or an alternative verdict.
+debugging. Cloud conversation result handling also retains lifecycle diagnostics and the output
+of its existing CLI calls. Internal agent and tool text is permitted here; credentials are redacted
+before disk persistence. These are not public QA evidence or an alternative verdict.
 
 ## Storage and access
 
@@ -31,9 +32,12 @@ creates a delete marker. Both actions are asynchronous: this is short retention,
 seven-day physical deletion deadline. Session, guidance, and ordinary QA evidence retention are
 unchanged.
 
-Local bundles use private directories and files. Each stream is bounded to 1 MiB; metadata reports
-observed and retained bytes and truncation. Local files are not covered by S3 lifecycle, including
-files retained when upload fails. Do not confuse S3 expiration with cleanup of host files.
+Local bundles use private directories and files. Each stream is bounded to 20 MiB; overflow keeps
+the beginning and end rather than only the first bytes. Incomplete cut lines are omitted before
+decoding/redaction, and persisted-size budgeting includes the omission marker and redaction
+expansion. Metadata reports observed and retained bytes and truncation. Local files are not covered
+by S3 lifecycle, including files retained when upload fails. Do not confuse S3 expiration with
+cleanup of host files.
 
 ## What a summary establishes
 
@@ -44,6 +48,12 @@ and final-reply presence. It does not record argv, environment, or stdin.
 An exit code is not itself a provider diagnosis. A missing reply is distinct from a nonzero exit.
 A successful upload is not a successful agent run, product pass, or cleanup acknowledgment.
 
+Cloud lifecycle diagnostics distinguish turn admission/submission, result reading and validation,
+provider status, waiting deadlines, and local database finalization. They retain bounded stage
+events, timestamps, remote identities, and safe failure categories alongside aggregate CLI output.
+The CLI outcome summary describes the last command, not the remote task's verdict. Successful
+polls do not cause individual uploads; the bundle is published once after the logical invocation.
+
 Logs can explain a failed invocation without another model call. They cannot recover output
 discarded by older releases. No automatic retry, task replay, scheduling change, or quarantine
 bypass is introduced.
@@ -51,8 +61,9 @@ bypass is introduced.
 ## Limits and rollout
 
 - This covers Jev selection, named-agent messages, local conversation start/resume, and resident
-  QA invocations. It does not cover arbitrary host logs, CLI discovery, legacy structured
-  adapters using the generic command runner, or remote Cloud provider internals.
+  QA invocations, plus Cloud conversation turn result handling. It does not cover arbitrary host
+  logs, CLI discovery, legacy structured adapters using the generic command runner, initial Cloud
+  environment/thread creation, or full remote Cloud tool/session transcripts.
 - Redaction covers supplied sensitive environment values and bounded installed Codex auth
   credentials, including common encoded forms. Unsafe credential-source access suppresses text
   rather than assuming it safe. It is not a guarantee against every novel generated secret format.

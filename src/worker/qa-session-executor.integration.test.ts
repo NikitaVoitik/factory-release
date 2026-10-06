@@ -8,6 +8,7 @@ import { text } from "node:stream/consumers";
 import { pathToFileURL } from "node:url";
 import { expect, test } from "vitest";
 import * as v from "valibot";
+import { NotionApiTaskSource } from "../notion/notion-task-source.ts";
 import { openFactoryDatabase } from "../persistence/database.ts";
 import { TaskStore } from "../persistence/task-store.ts";
 import { digestAttemptCredential } from "../attempt-credential.ts";
@@ -412,12 +413,13 @@ test.each([
 );
 
 test.each(["explicit", "home-fallback"])(
-  "structured QA captures failure with %s credentials and derives worker-owned artifacts",
+  "structured QA receives Notion context and captures failure with %s credentials",
   async (credentialSource) => {
     const f = await fixture([]);
     const database = openFactoryDatabase(":memory:");
     const store = new TaskStore(database);
     const environment: NodeJS.ProcessEnv = {};
+    let conversation = f.work;
 
     try {
       if (credentialSource === "home-fallback") {
@@ -432,16 +434,70 @@ test.each(["explicit", "home-fallback"])(
           JSON.stringify({ registry: [], failure: false }),
         );
         environment.CODEX_HOME = undefined;
+        const previous = await f.run(f.work, environment);
+
+        if (previous.code !== 0 || !previous.output.result) {
+          throw new Error("Expected saved conversation before structured QA");
+        }
+
+        conversation = {
+          ...f.work,
+          version: 1,
+          threadId: previous.output.result.threadId,
+          snapshot: previous.output.result.snapshot,
+        };
       }
 
-      const { task: admitted } = store.createTask("task/startup", {
-        source: "agent",
-        sourceId: "synthetic",
-        title: "Synthetic startup",
-        description: "No model or remote repository calls.",
-        complexity: "S",
-        taskTypes: [],
+      const source = new NotionApiTaskSource("synthetic-token", async (input) => {
+        const url = new URL(new Request(input).url);
+
+        if (url.pathname.startsWith("/v1/pages/")) {
+          return Response.json({
+            id: CONVERSATION,
+            properties: {
+              "Task ID": { type: "unique_id", unique_id: { prefix: "ECM", number: 42 } },
+              Task: { type: "title", title: [{ plain_text: "Synthetic startup" }] },
+              Summary: { type: "rich_text", rich_text: [] },
+              Complexity: { type: "select", select: { name: "S" } },
+              "Type of task ": { type: "multi_select", multi_select: [] },
+              "GitHub Pull Requests": { type: "relation", relation: [] },
+            },
+          });
+        }
+
+        return Response.json({
+          results:
+            url.pathname === "/v1/comments"
+              ? [
+                  {
+                    id: "synthetic-owner-comment",
+                    discussion_id: "synthetic-discussion",
+                    created_time: "2026-05-01T10:00:00Z",
+                    last_edited_time: "2026-05-01T11:00:00Z",
+                    created_by: { id: "synthetic-owner" },
+                    display_name: { resolved_name: "Synthetic owner" },
+                    rich_text: [
+                      { plain_text: "Skip downgrade checks; verify Pro and Agency access." },
+                    ],
+                  },
+                ]
+              : [],
+          has_more: false,
+          next_cursor: null,
+        });
       });
+
+      const input = await source.fetchTask(
+        `https://www.notion.so/${CONVERSATION.replaceAll("-", "")}`,
+      );
+
+      const admission = store.acceptNotionTrigger(input, "Prepped", "2026-05-01T12:00:00Z");
+
+      if (admission.outcome !== "accepted") {
+        throw new Error("Expected Notion QA task admission");
+      }
+
+      const admitted = admission.task;
 
       const request = store.reserveNextWorkOrder(
         "attempt/startup",
@@ -452,7 +508,7 @@ test.each(["explicit", "home-fallback"])(
         throw new Error("Expected QA request");
       }
 
-      const { message: _message, ...common } = f.work;
+      const { message: _message, ...common } = conversation;
 
       const completed = await f.run(
         {
@@ -471,6 +527,13 @@ test.each(["explicit", "home-fallback"])(
         },
         environment,
       );
+
+      const deliveredPrompt = await readFile(join(f.sessionDirectory, "last-prompt.txt"), "utf8");
+      expect(deliveredPrompt).toContain("synthetic-owner-comment");
+      expect(deliveredPrompt).toContain("Skip downgrade checks; verify Pro and Agency access.");
+      expect(deliveredPrompt).toContain("Synthetic owner");
+      expect(deliveredPrompt).toContain("2026-05-01T11:00:00Z");
+      expect(request.task.description).toBe(input.description);
 
       // The synthetic CLI refuses a model turn and no evidence bucket is configured:
       // execution must finalize locally and deliver an unavailable-evidence block,
@@ -554,11 +617,16 @@ test.each(["explicit", "home-fallback"])(
           (artifact) => artifact.path === "diagnostics/invocation-summary.json",
         ),
       ).toBe(true);
-      expect(f.objects.size).toBe(1);
       const trace = await f.trace();
-      expect(trace).toHaveLength(1);
-      const invocation = trace[0];
+      expect(trace).toHaveLength(credentialSource === "home-fallback" ? 3 : 1);
+      const invocation = trace.at(-1);
+
+      if (!invocation) {
+        throw new Error("Expected structured CLI invocation");
+      }
+
       expect(invocation.args[0]).toBe("exec");
+      expect(invocation.args.includes("resume")).toBe(credentialSource === "home-fallback");
       expect(invocation.args).toContain("sandbox_workspace_write.network_access=true");
       expect(invocation.args).toContain('sandbox_mode="workspace-write"');
       expect(invocation.args).toContain('approval_policy="never"');
@@ -617,10 +685,30 @@ test.each(["explicit", "home-fallback"])(
         ) + "\n",
         { mode: 0o600 },
       );
+      const contextProof = join(process.cwd(), "test-results", "notion-qa-context");
+      await mkdir(contextProof, { recursive: true, mode: 0o700 });
+      await writeFile(
+        join(contextProof, `${credentialSource}.json`),
+        JSON.stringify({
+          scenario: "Notion import through persisted structured QA to native CLI",
+          invocation: credentialSource === "home-fallback" ? "resume" : "start",
+          commentId: "synthetic-owner-comment",
+          snapshotSha256: createHash("sha256").update(request.task.description).digest("hex"),
+          ownerTextDelivered: deliveredPrompt.includes(
+            "Skip downgrade checks; verify Pro and Agency access.",
+          ),
+          authorAndEditTimeDelivered: true,
+          providerCalls: 0,
+        }) + "\n",
+        { mode: 0o600 },
+      );
       expect(invocation.args).not.toContain("--dangerously-bypass-approvals-and-sandbox");
     } finally {
       database.$client.close();
       await f.cleanup();
     }
   },
+  // The HOME-only case now exercises start, checkpoint restoration and resume,
+  // like the native guidance workflow above, rather than one isolated turn.
+  30_000,
 );
