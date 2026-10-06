@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, writeFile, readFile, rm, readdir } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, realpath, rm, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as v from "valibot";
@@ -6,7 +6,7 @@ import { expect, it } from "vitest";
 import { JevSelector } from "./jev-selector.ts";
 
 it("selects only text-capable agents including QA using isolated Codex CLI and strict output", async () => {
-  const root = await mkdtemp(join(tmpdir(), "jev-test-"));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "jev-test-")));
 
   try {
     const configs = join(root, "agents");
@@ -20,6 +20,12 @@ it("selects only text-capable agents including QA using isolated Codex CLI and s
       ),
     );
     await mkdir(runs);
+    await mkdir(join(root, ".codex"));
+    await writeFile(
+      join(root, ".codex/auth.json"),
+      JSON.stringify({ tokens: { access_token: "synthetic-installed-auth-token" } }),
+      { mode: 0o600 },
+    );
     await writeFile(
       executable,
       `#!${process.execPath}
@@ -29,6 +35,9 @@ process.stdin.setEncoding("utf8");
 process.stdin.on("data", chunk => prompt += chunk);
 process.stdin.on("end", () => {
   const args = process.argv.slice(2);
+  console.log("selection-private-stdout");
+  console.error("selection-private-stderr");
+  console.error("synthetic-installed-auth-token");
   const schema = JSON.parse(fs.readFileSync(args[args.indexOf("--output-schema") + 1], "utf8"));
   fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({args, prompt, schema, environment: process.env}));
   fs.writeFileSync(args[args.indexOf("--output-last-message") + 1], fs.readFileSync(${JSON.stringify(join(root, "response"))}));
@@ -104,6 +113,29 @@ process.stdin.on("end", () => {
     });
 
     expect(await selector.select("Verify the release")).toBe("qa");
+    const diagnosticsRoot = join(runs, "invocation-diagnostics");
+    const firstBundles = await readdir(diagnosticsRoot);
+    expect(firstBundles).toHaveLength(1);
+
+    const publication = await readFile(
+      join(diagnosticsRoot, firstBundles[0], "publication.json"),
+      "utf8",
+    );
+
+    expect(JSON.parse(publication)).toMatchObject({
+      status: "disabled",
+      summary: { identity: { kind: "selection" }, exitCode: 0 },
+    });
+    expect(publication).not.toContain("selection-private-stdout");
+    expect(publication).not.toContain("selection-private-stderr");
+    expect(publication).not.toContain("synthetic-private");
+    const firstDirectory = join(diagnosticsRoot, firstBundles[0]);
+    expect(await readFile(join(firstDirectory, "stdout.log"), "utf8")).toContain(
+      "selection-private-stdout",
+    );
+    const firstStderr = await readFile(join(firstDirectory, "stderr.log"), "utf8");
+    expect(firstStderr).toContain("selection-private-stderr");
+    expect(firstStderr).not.toContain("synthetic-installed-auth-token");
 
     const captured = v.parse(
       v.object({
@@ -184,9 +216,47 @@ process.stdin.on("end", () => {
 
     await writeFile(join(root, "response"), '{"agent":"specialist"}');
     await writeFile(join(root, "exit"), "1");
-    await expect(selector.select("Research")).rejects.toThrow(/Jev.*failed/i);
+    const beforeFailure = await readdir(diagnosticsRoot);
+    await expect(selector.select("Research")).rejects.toMatchObject({
+      message: "Jev Codex invocation failed",
+    });
+
+    const failedBundles = (await readdir(diagnosticsRoot)).filter(
+      (entry) => !beforeFailure.includes(entry),
+    );
+
+    expect(failedBundles).toHaveLength(1);
+
+    const failedPublication = await readFile(
+      join(diagnosticsRoot, failedBundles[0], "publication.json"),
+      "utf8",
+    );
+
+    expect(JSON.parse(failedPublication)).toMatchObject({
+      status: "disabled",
+      summary: { identity: { kind: "selection" }, exitCode: 1 },
+    });
+    expect(failedPublication).not.toContain("selection-private-stderr");
     await expect(selector.select(" ")).rejects.toThrow(/blank/i);
-    expect(await readdir(runs)).toEqual([]);
+
+    const unavailableRoot = join(root, "runs-with-unavailable-diagnostics");
+    await mkdir(unavailableRoot);
+    await writeFile(join(unavailableRoot, "invocation-diagnostics"), "not a directory");
+    await writeFile(join(root, "response"), '{"agent":"specialist"}');
+    await writeFile(join(root, "exit"), "0");
+
+    const withoutDiagnostics = new JevSelector({
+      agentConfigRoot: configs,
+      codex,
+      environment: {
+        PATH: process.env.PATH,
+        HOME: root,
+        FACTORY_AGENT_RUN_ROOT: unavailableRoot,
+      },
+    });
+
+    await expect(withoutDiagnostics.select("Research")).resolves.toBe("specialist");
+    expect(await readdir(runs)).toEqual(["invocation-diagnostics"]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

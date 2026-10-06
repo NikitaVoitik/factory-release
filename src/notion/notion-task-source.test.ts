@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import * as v from "valibot";
 import type { PullRequestBranchSource } from "../github/pull-request-branch-source.ts";
 import { NotionApiTaskSource, notionPageId } from "./notion-task-source.ts";
 
@@ -60,6 +61,10 @@ describe("NotionApiTaskSource", () => {
         });
       }
 
+      if (new URL(request.url).pathname === "/v1/comments") {
+        return jsonResponse({ results: [], has_more: false, next_cursor: null });
+      }
+
       return new Response(null, { status: 404 });
     });
 
@@ -76,12 +81,192 @@ describe("NotionApiTaskSource", () => {
       pullRequests: [],
       manualQa: false,
     });
-    expect(requests).toHaveLength(4);
+    expect(
+      requests.filter((request) => new URL(request.url).pathname !== "/v1/comments"),
+    ).toHaveLength(4);
 
     for (const request of requests) {
       expect(request.headers.get("authorization")).toBe("Bearer secret-token");
       expect(request.headers.get("notion-version")).toBe("2025-09-03");
     }
+  });
+
+  it("imports complete page and nested-block discussions again on every task refresh", async () => {
+    let refreshed = false;
+    const queriedBlocks: string[] = [];
+    const pageComment = taskComment("owner-note", "Skip downgrade checks.", "2026-05-01T10:00:00Z");
+
+    const factoryComment = taskComment(
+      "factory-note",
+      "Previous QA was blocked.",
+      "2026-05-01T09:00:00Z",
+    );
+
+    const inlineComment = {
+      ...taskComment("inline-note", "Use the selected PR.", "2026-05-01T11:00:00Z"),
+      rich_text: [
+        { plain_text: "Use the selected PR.", href: "https://github.com/example-org/server/pull/733" },
+      ],
+      attachments: [
+        {
+          category: "image",
+          file: { url: "https://example.test/reference.png", expiry_time: "2026-05-02T00:00:00Z" },
+        },
+      ],
+    };
+
+    const latestComment = taskComment(
+      "new-owner-note",
+      "Check Pro and Agency separately.",
+      "2026-05-01T12:00:00Z",
+    );
+
+    const source = new NotionApiTaskSource("secret-token", async (input) => {
+      const url = new URL(new Request(input).url);
+
+      if (url.pathname === `/v1/pages/${PAGE_ID}`) {
+        return jsonResponse(taskPage([]));
+      }
+
+      if (url.pathname === `/v1/blocks/${PAGE_ID}/children`) {
+        return jsonResponse({
+          results: [block("paragraph", "paragraph", "Task body", true)],
+          has_more: false,
+          next_cursor: null,
+        });
+      }
+
+      if (url.pathname === "/v1/blocks/paragraph/children") {
+        return jsonResponse({
+          results: [block("unsupported-child", "divider", "")],
+          has_more: false,
+          next_cursor: null,
+        });
+      }
+
+      if (url.pathname === "/v1/comments") {
+        const blockId = url.searchParams.get("block_id") ?? "";
+        queriedBlocks.push(blockId);
+
+        if (blockId === PAGE_ID) {
+          if (!url.searchParams.has("start_cursor")) {
+            return jsonResponse({
+              results: [pageComment],
+              has_more: true,
+              next_cursor: "next page",
+            });
+          }
+
+          if (url.searchParams.get("start_cursor") !== "next page") {
+            return new Response(null, { status: 400 });
+          }
+
+          return jsonResponse({
+            results: refreshed ? [factoryComment, latestComment] : [factoryComment],
+            has_more: false,
+            next_cursor: null,
+          });
+        }
+
+        return jsonResponse({
+          results: blockId === "unsupported-child" ? [inlineComment] : [],
+          has_more: false,
+          next_cursor: null,
+        });
+      }
+
+      return new Response(null, { status: 404 });
+    });
+
+    const first = await source.fetchTask(PAGE_URL);
+    expect(first.description).toContain("Task body");
+    expect(first.description).toContain("Notion comments");
+    expect(first.description).toContain("unresolved");
+    expect(first.description).toContain("resolved discussions are not exposed");
+    expect(commentContext(first.description)).toEqual([
+      { block_id: PAGE_ID, ...factoryComment },
+      { block_id: PAGE_ID, ...pageComment },
+      { block_id: "unsupported-child", ...inlineComment },
+    ]);
+    expect(queriedBlocks).toEqual([PAGE_ID, PAGE_ID, "paragraph", "unsupported-child"]);
+
+    refreshed = true;
+    const second = await source.fetchTask(PAGE_URL);
+    expect(commentContext(second.description)).toEqual([
+      { block_id: PAGE_ID, ...factoryComment },
+      { block_id: PAGE_ID, ...pageComment },
+      { block_id: "unsupported-child", ...inlineComment },
+      { block_id: PAGE_ID, ...latestComment },
+    ]);
+  });
+
+  // Failed/malformed/partial reads must not authorize QA with missing task
+  // discussion. Exercise the importer, not a private pagination predicate.
+  it.each([
+    ["forbidden", "Notion returned 403"],
+    ["malformed", "Invalid"],
+    ["missing cursor", "Notion task comment pagination has no advancing cursor"],
+    ["repeated cursor", "Notion task comment pagination has no advancing cursor"],
+    ["page limit", "Notion task comments exceeded 10 pages"],
+    ["incomplete results", "Notion task comments are incomplete"],
+  ])("refuses incomplete task context: %s", async (scenario, expected) => {
+    const source = new NotionApiTaskSource("secret-token", async (input) => {
+      const url = new URL(new Request(input).url);
+
+      if (url.pathname === `/v1/pages/${PAGE_ID}`) {
+        return jsonResponse(taskPage([]));
+      }
+
+      if (url.pathname === `/v1/blocks/${PAGE_ID}/children`) {
+        return jsonResponse({
+          results: [block("paragraph", "paragraph", "Task body")],
+          has_more: false,
+          next_cursor: null,
+        });
+      }
+
+      if (url.pathname === "/v1/comments") {
+        if (url.searchParams.get("block_id") === PAGE_ID) {
+          return jsonResponse({
+            results: [
+              taskComment("page-note", "Do not lose this context.", "2026-05-01T10:00:00Z"),
+            ],
+            has_more: false,
+            next_cursor: null,
+          });
+        }
+
+        if (scenario === "forbidden") {
+          return new Response("PRIVATE_NOTION_COMMENT", { status: 403 });
+        }
+
+        if (scenario === "malformed") {
+          return jsonResponse({
+            results: [{ id: "bad-comment" }],
+            has_more: false,
+            next_cursor: null,
+          });
+        }
+
+        return jsonResponse({
+          results: [],
+          has_more: scenario !== "incomplete results",
+          next_cursor:
+            scenario === "missing cursor"
+              ? null
+              : scenario === "page limit"
+                ? `${url.searchParams.get("start_cursor") ?? ""}next`
+                : "same cursor",
+          request_status: {
+            type: scenario === "incomplete results" ? "incomplete" : "complete",
+          },
+        });
+      }
+
+      return new Response(null, { status: 404 });
+    });
+
+    await expect(source.fetchTask(PAGE_URL)).rejects.toThrow(expected);
   });
 
   it("paginates a bounded data-source query filtered to exact QA trigger statuses", async () => {
@@ -197,6 +382,33 @@ describe("NotionApiTaskSource", () => {
     expect(requests).toBe(2);
   });
 
+  it("paces concurrent Notion requests instead of flooding comment-bearing pages", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime("2026-05-01T10:00:00Z");
+    const sentAt: number[] = [];
+
+    const source = new NotionApiTaskSource("secret-token", async () => {
+      sentAt.push(Date.now());
+
+      return jsonResponse({});
+    });
+
+    try {
+      const operations = ["one", "two", "three", "four"].map((pageId) =>
+        source.updateStatus(pageId, "Prepped"),
+      );
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sentAt.length).toBeLessThanOrEqual(3);
+      await vi.advanceTimersByTimeAsync(2000);
+      await Promise.all(operations);
+      expect(sentAt).toHaveLength(4);
+      expect(sentAt[3] - sentAt[0]).toBeGreaterThanOrEqual(333);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("honors an HTTP-date Retry-After and falls back conservatively when it is absent", async () => {
     const now = Date.parse("2026-05-01T10:00:00.000Z");
     const retryAt = "Fri, 01 May 2026 10:00:20 GMT";
@@ -271,7 +483,9 @@ describe("NotionApiTaskSource", () => {
         }
 
         return jsonResponse({
-          results: [block("paragraph", "paragraph", "Description")],
+          results: url.includes("/v1/comments?")
+            ? []
+            : [block("paragraph", "paragraph", "Description")],
           has_more: false,
           next_cursor: null,
         });
@@ -361,7 +575,9 @@ describe("NotionApiTaskSource", () => {
         }
 
         return jsonResponse({
-          results: [block("paragraph", "paragraph", "Description")],
+          results: url.includes("/v1/comments?")
+            ? []
+            : [block("paragraph", "paragraph", "Description")],
           has_more: false,
           next_cursor: null,
         });
@@ -421,7 +637,7 @@ describe("NotionApiTaskSource", () => {
             }),
           )
         : jsonResponse({
-            results: [block("unsupported", "unsupported", "")],
+            results: url.includes("/v1/comments?") ? [] : [block("unsupported", "unsupported", "")],
             has_more: false,
             next_cursor: null,
           });
@@ -449,7 +665,7 @@ describe("NotionApiTaskSource", () => {
       }
 
       return jsonResponse({
-        results: [block("unsupported-child", "divider", "")],
+        results: url.includes("/v1/comments?") ? [] : [block("unsupported-child", "divider", "")],
         has_more: false,
         next_cursor: null,
       });
@@ -532,6 +748,28 @@ describe("notionPageId", () => {
     ).toThrow("Notion task URL does not contain a page ID");
   });
 });
+
+function taskComment(id: string, content: string, created: string) {
+  return {
+    id,
+    discussion_id: `${id}-discussion`,
+    created_time: created,
+    last_edited_time: created,
+    created_by: { id: id === "factory-note" ? "factory-user" : "owner-user" },
+    display_name: { resolved_name: id === "factory-note" ? "Factory" : "Owner" },
+    rich_text: [{ plain_text: content }],
+  };
+}
+
+function commentContext(description: string) {
+  const match = description.match(/\n<notion-comments>\n([\s\S]*)\n<\/notion-comments>$/u);
+  expect(match).not.toBeNull();
+
+  return v.parse(
+    v.array(v.objectWithRest({ id: v.string() }, v.unknown())),
+    JSON.parse(match?.[1] ?? "null"),
+  );
+}
 
 function taskPage(pullRequests: readonly { readonly id: string }[]) {
   return {
@@ -632,7 +870,9 @@ function sourceForPage(page: JsonFixture): NotionApiTaskSource {
     return url.includes("/v1/pages/")
       ? jsonResponse(page)
       : jsonResponse({
-          results: [block("paragraph", "paragraph", "Description")],
+          results: url.includes("/v1/comments?")
+            ? []
+            : [block("paragraph", "paragraph", "Description")],
           has_more: false,
           next_cursor: null,
         });

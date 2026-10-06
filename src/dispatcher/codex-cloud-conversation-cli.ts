@@ -2,6 +2,7 @@ import { fileURLToPath } from "node:url";
 import * as v from "valibot";
 import { CONVERSATION_BODY_BYTES, CONVERSATION_TEXT_BYTES } from "../payload-limits.ts";
 import type { CodexRuntimeSettings } from "../worker/codex-runtime.ts";
+import type { CloudInvocationDiagnostics } from "../worker/cloud-invocation-diagnostics.ts";
 import { readCommand } from "./codex-cloud-cli.ts";
 
 const ID = v.pipe(v.string(), v.regex(/^(?!-)(?!\.{1,2}$)[A-Za-z0-9_.~-]{1,512}$/u));
@@ -28,7 +29,12 @@ const RESULT = v.object({
   reply: v.nullable(v.string()),
 });
 
-async function command(executable: string | undefined, args: string[], input = "") {
+async function command(
+  executable: string | undefined,
+  args: string[],
+  input = "",
+  diagnostics?: CloudInvocationDiagnostics,
+) {
   try {
     return await readCommand(
       executable ?? process.execPath,
@@ -37,6 +43,8 @@ async function command(executable: string | undefined, args: string[], input = "
         : [fileURLToPath(new URL("./codex-native-cli.ts", import.meta.url)), ...args],
       input,
       CONVERSATION_BODY_BYTES,
+      120_000,
+      diagnostics,
     );
   } catch {
     // Neither CLI/provider errors nor parser excerpts may reach Slack or logs.
@@ -44,12 +52,18 @@ async function command(executable: string | undefined, args: string[], input = "
   }
 }
 
-function identity(receipt: v.InferOutput<typeof RECEIPT>, actor: string, threadId?: string) {
+function identity(
+  receipt: v.InferOutput<typeof RECEIPT>,
+  actor: string,
+  threadId?: string,
+  diagnostics?: CloudInvocationDiagnostics,
+) {
   if (
     receipt.auth_actor !== actor ||
     receipt.url !== `https://chatgpt.com/c/${receipt.id}` ||
     (threadId !== undefined && receipt.id !== threadId)
   ) {
+    diagnostics?.failure("identity");
     throw new Error("Cloud conversation receipt identity changed");
   }
 
@@ -94,30 +108,34 @@ export async function continueCloudConversation(
   authActor: string,
   prompt: string,
   settings: Pick<CodexRuntimeSettings, "model" | "reasoningEffort"> = {},
+  diagnostics?: CloudInvocationDiagnostics,
 ) {
   try {
-    const receipt = v.parse(
+    const receipt = parseOutput(
       ACCEPTED,
-      JSON.parse(
-        await command(
-          executable,
-          [
-            "conversation-continue",
-            threadId,
-            "--env",
-            environmentId,
-            "--auth-actor",
-            authActor,
-            ...(settings.model ? ["--model", settings.model] : []),
-            ...(settings.reasoningEffort ? ["--reasoning-effort", settings.reasoningEffort] : []),
-            "-",
-          ],
-          prompt,
-        ),
+      await command(
+        executable,
+        [
+          "conversation-continue",
+          threadId,
+          "--env",
+          environmentId,
+          "--auth-actor",
+          authActor,
+          ...(settings.model ? ["--model", settings.model] : []),
+          ...(settings.reasoningEffort ? ["--reasoning-effort", settings.reasoningEffort] : []),
+          "-",
+        ],
+        prompt,
+        diagnostics,
       ),
+      diagnostics,
     );
 
-    return { ...identity(receipt, authActor, threadId), turnId: receipt.turn_id };
+    const checked = identity(receipt, authActor, threadId, diagnostics);
+    diagnostics?.accepted(receipt.turn_id);
+
+    return { ...checked, turnId: receipt.turn_id };
   } catch {
     throw new Error("Cloud conversation turn acceptance is uncertain; do not resubmit");
   }
@@ -129,37 +147,62 @@ export async function readCloudConversationTurn(
   turnId: string,
   environmentId: string,
   authActor: string,
+  diagnostics?: CloudInvocationDiagnostics,
 ) {
   try {
-    const result = v.parse(
+    const result = parseOutput(
       RESULT,
-      JSON.parse(
-        await command(executable, [
-          "conversation-turn",
-          threadId,
-          turnId,
-          "--env",
-          environmentId,
-          "--auth-actor",
-          authActor,
-        ]),
+      await command(
+        executable,
+        ["conversation-turn", threadId, turnId, "--env", environmentId, "--auth-actor", authActor],
+        "",
+        diagnostics,
       ),
+      diagnostics,
     );
 
-    const receipt = identity(result, authActor, threadId);
+    const receipt = identity(result, authActor, threadId, diagnostics);
+
+    if (result.turn_id !== turnId || receipt.environmentId !== environmentId) {
+      diagnostics?.failure("identity");
+      throw new Error("Cloud conversation turn result is invalid");
+    }
+
+    diagnostics?.observed(result.status);
 
     if (
-      result.turn_id !== turnId ||
-      receipt.environmentId !== environmentId ||
-      (result.status === "completed"
+      result.status === "completed"
         ? !result.reply?.trim() || Buffer.byteLength(result.reply) > CONVERSATION_TEXT_BYTES
-        : result.reply !== null)
+        : result.reply !== null
     ) {
+      diagnostics?.failure("result");
       throw new Error("Cloud conversation turn result is invalid");
     }
 
     return { ...receipt, turnId: result.turn_id, status: result.status, reply: result.reply };
   } catch {
     throw new Error("Cloud conversation turn could not be read safely");
+  }
+}
+
+function parseOutput<Schema extends v.GenericSchema>(
+  schema: Schema,
+  text: string,
+  diagnostics?: CloudInvocationDiagnostics,
+): v.InferOutput<Schema> {
+  let value: unknown;
+
+  try {
+    value = JSON.parse(text);
+  } catch {
+    diagnostics?.failure("json");
+    throw new Error("Cloud conversation JSON is invalid");
+  }
+
+  try {
+    return v.parse(schema, value);
+  } catch {
+    diagnostics?.failure("schema");
+    throw new Error("Cloud conversation schema is invalid");
   }
 }

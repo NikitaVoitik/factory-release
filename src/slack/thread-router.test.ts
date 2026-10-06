@@ -1,9 +1,14 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { openFactoryDatabase, type FactoryDatabase } from "../persistence/database.ts";
-import { SlackThreadStore, type SlackUserMessage } from "./thread-store.ts";
+import {
+  SlackThreadStore,
+  type SlackUserMessage,
+  type SlackSelectionRetryPins,
+} from "./thread-store.ts";
 import { SlackThreadRouter, type ExecuteTurnInput } from "./thread-router.ts";
 
 // Failure inventory: lost selection/execution/post claims must never replay; execution
@@ -92,6 +97,505 @@ function router(
 async function fail(): Promise<never> {
   throw new Error("failure");
 }
+
+function receiptPin(input: SlackUserMessage) {
+  return {
+    eventId: input.eventId,
+    ts: input.ts,
+    userId: input.userId,
+    initialMention: input.initialMention,
+    textSha256: createHash("sha256").update(input.text).digest("hex"),
+  };
+}
+
+function retryFixture(followup?: SlackUserMessage) {
+  const { database, open } = fixture();
+  const store = new SlackThreadStore(database);
+  const original = message();
+  store.admit(original);
+
+  const claim = store.claim(original);
+
+  if (!claim) {
+    throw new Error("Fixture must acquire selection claim");
+  }
+
+  store.block(claim, "synthetic refresh_token_reused");
+
+  const pins: SlackSelectionRetryPins = {
+    key: {
+      workspaceId: original.workspaceId,
+      channelId: original.channelId,
+      threadTs: original.threadTs,
+    },
+    claimId: claim.claimId,
+    capturedTs: claim.capturedTs,
+    issue: "synthetic refresh_token_reused",
+    receipts: [receiptPin(original)],
+  };
+
+  if (followup) {
+    store.admit(followup);
+    pins.receipts.push(receiptPin(followup));
+  }
+
+  return { database, open, store, original, pins };
+}
+
+// Snapshot every application table, not just the binding: a refusal must not
+// consume input, rewrite history, or alter unrelated execution/session records.
+function rows(database: FactoryDatabase) {
+  const tables = database.$client
+    .prepare<[], { name: string }>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )
+    .all();
+
+  return tables.map(({ name }) => [
+    name,
+    database.$client.prepare(`SELECT * FROM "${name}" ORDER BY rowid`).all(),
+  ]);
+}
+
+describe("explicit blocked selection release", () => {
+  const pinCases: [string, (pins: SlackSelectionRetryPins) => void][] = [
+    [
+      "wrong workspace",
+      (p) => {
+        p.key.workspaceId = "other";
+      },
+    ],
+    [
+      "wrong channel",
+      (p) => {
+        p.key.channelId = "other";
+      },
+    ],
+    [
+      "wrong thread",
+      (p) => {
+        p.key.threadTs = "200.000001";
+      },
+    ],
+    [
+      "stale claim",
+      (p) => {
+        p.claimId = "11111111-1111-4111-8111-111111111111";
+      },
+    ],
+    [
+      "stale capture",
+      (p) => {
+        p.capturedTs = "100.000002";
+      },
+    ],
+    [
+      "wrong issue",
+      (p) => {
+        p.issue = "other";
+      },
+    ],
+    [
+      "wrong event",
+      (p) => {
+        p.receipts[0].eventId = "other";
+      },
+    ],
+    [
+      "wrong receipt ts",
+      (p) => {
+        p.receipts[0].ts = "100.000002";
+      },
+    ],
+    [
+      "wrong author",
+      (p) => {
+        p.receipts[0].userId = "other";
+      },
+    ],
+    [
+      "wrong content hash",
+      (p) => {
+        p.receipts[0].textSha256 = "0".repeat(64);
+      },
+    ],
+    [
+      "malformed claim",
+      (p) => {
+        p.claimId = "";
+      },
+    ],
+    [
+      "malformed capture",
+      (p) => {
+        p.capturedTs = "1e2";
+      },
+    ],
+    [
+      "malformed key timestamp",
+      (p) => {
+        p.key.threadTs = "100.1";
+      },
+    ],
+    [
+      "blank workspace",
+      (p) => {
+        p.key.workspaceId = " ";
+      },
+    ],
+    [
+      "blank channel",
+      (p) => {
+        p.key.channelId = "";
+      },
+    ],
+    [
+      "blank issue",
+      (p) => {
+        p.issue = " ";
+      },
+    ],
+    [
+      "blank event",
+      (p) => {
+        p.receipts[0].eventId = "";
+      },
+    ],
+    [
+      "blank author",
+      (p) => {
+        p.receipts[0].userId = " ";
+      },
+    ],
+    [
+      "malformed receipt timestamp",
+      (p) => {
+        p.receipts[0].ts = "100.1";
+      },
+    ],
+    [
+      "malformed hash",
+      (p) => {
+        p.receipts[0].textSha256 = "x".repeat(64);
+      },
+    ],
+    [
+      "missing receipt set",
+      (p) => {
+        Object.assign(p, { receipts: null });
+      },
+    ],
+    [
+      "missing key",
+      (p) => {
+        Object.assign(p, { key: null });
+      },
+    ],
+    [
+      "nonstring pin",
+      (p) => {
+        Object.assign(p, { issue: 42 });
+      },
+    ],
+  ];
+
+  it.each(pinCases)("refuses %s without changing any row", (_name, change) => {
+    const { database, store, pins } = retryFixture();
+    change(pins);
+    const before = rows(database);
+    expect(store.retryBlockedSelection(pins)).toBe("guard-mismatch");
+    expect(rows(database)).toEqual(before);
+  });
+
+  const driftCases: [string, string][] = [
+    ["missing original input", "DELETE FROM slack_messages"],
+    ["incorporated input", "UPDATE slack_messages SET incorporated = 1"],
+    ["changed content", "UPDATE slack_messages SET text = 'changed'"],
+    ["noninitial input", "UPDATE slack_messages SET initial_mention = 0"],
+    ["receipt workspace drift", "UPDATE slack_messages SET workspace_id = 'other'"],
+    ["initial text drift", "UPDATE slack_threads SET initial_text = 'changed'"],
+    ["selected agent", "UPDATE slack_threads SET agent_name = 'software'"],
+    ["saved session", "UPDATE slack_threads SET session_ref = 'saved'"],
+    ["incorporated watermark", "UPDATE slack_threads SET incorporated_ts = '100.000001'"],
+    ["selecting state", "UPDATE slack_threads SET state = 'selecting'"],
+    ["executing state", "UPDATE slack_threads SET state = 'executing'"],
+    ["posting state", "UPDATE slack_threads SET state = 'posting'"],
+    ["idle state", "UPDATE slack_threads SET state = 'idle', claim_id = NULL, captured_ts = NULL"],
+    ["missing claim", "UPDATE slack_threads SET claim_id = NULL"],
+    ["missing capture", "UPDATE slack_threads SET captured_ts = NULL"],
+    ["missing binding", "DELETE FROM slack_messages; DELETE FROM slack_threads"],
+    [
+      "additional unincorporated input",
+      `INSERT INTO slack_messages SELECT thread_id, workspace_id, 'extra', '100.000002', user_id, 'extra', 0, 0 FROM slack_messages`,
+    ],
+    [
+      "additional incorporated history",
+      `INSERT INTO slack_messages SELECT thread_id, workspace_id, 'extra', '99.000001', user_id, '', 0, 1 FROM slack_messages`,
+    ],
+    [
+      "pending input",
+      `INSERT INTO slack_pending_receipts SELECT thread_id, workspace_id, 'pending', '100.000002', user_id, 'extra', 0, 0 FROM slack_messages`,
+    ],
+    [
+      "Cloud binding without turn",
+      `INSERT INTO cloud_conversations SELECT '11111111-1111-4111-8111-111111111111', id, 'software', '{}', 'env', '${"a".repeat(64)}', NULL, 'creating', 0 FROM slack_threads`,
+    ],
+    [
+      "Cloud binding with turn",
+      `INSERT INTO cloud_conversations SELECT '11111111-1111-4111-8111-111111111111', id, 'software', '{}', 'env', '${"a".repeat(64)}', 'remote', 'running', 1 FROM slack_threads;
+      INSERT INTO cloud_conversation_turns VALUES ('22222222-2222-4222-8222-222222222222', '11111111-1111-4111-8111-111111111111', 1, 'submitting', NULL, NULL)`,
+    ],
+  ];
+
+  it.each(driftCases)("refuses %s at the SQLite owner boundary", (_name, sql) => {
+    const { database, store, pins } = retryFixture();
+    database.$client.exec(sql);
+    const before = rows(database);
+    expect(store.retryBlockedSelection(pins)).toBe("guard-mismatch");
+    expect(rows(database)).toEqual(before);
+  });
+
+  const setCases: [string, (pins: SlackSelectionRetryPins) => void, string?][] = [
+    [
+      "empty set",
+      (p) => {
+        p.receipts = [];
+      },
+    ],
+    [
+      "missing follow-up pin",
+      (p) => {
+        p.receipts.pop();
+      },
+    ],
+    [
+      "missing original pin",
+      (p) => {
+        p.receipts.shift();
+      },
+    ],
+    [
+      "duplicate event pin",
+      (p) => {
+        p.receipts[1].eventId = p.receipts[0].eventId;
+      },
+    ],
+    [
+      "duplicate timestamp pin",
+      (p) => {
+        p.receipts[1].ts = p.receipts[0].ts;
+      },
+    ],
+    [
+      "duplicate complete pin",
+      (p) => {
+        p.receipts.push({ ...p.receipts[1] });
+      },
+    ],
+    [
+      "unmatched follow-up event",
+      (p) => {
+        p.receipts[1].eventId = "unmatched";
+      },
+    ],
+    [
+      "wrong follow-up hash",
+      (p) => {
+        p.receipts[1].textSha256 = "0".repeat(64);
+      },
+    ],
+    [
+      "wrong follow-up author",
+      (p) => {
+        p.receipts[1].userId = "other";
+      },
+    ],
+    [
+      "wrong follow-up mention flag",
+      (p) => {
+        p.receipts[1].initialMention = true;
+      },
+    ],
+    [
+      "missing initial mention pin",
+      (p) => {
+        p.receipts[0].initialMention = false;
+      },
+    ],
+    [
+      "malformed mention flag",
+      (p) => {
+        Object.assign(p.receipts[1], { initialMention: 0 });
+      },
+    ],
+    [
+      "missing admitted follow-up",
+      () => {},
+      "DELETE FROM slack_messages WHERE initial_mention = 0",
+    ],
+    [
+      "incorporated follow-up",
+      () => {},
+      "UPDATE slack_messages SET incorporated = 1 WHERE initial_mention = 0",
+    ],
+    [
+      "follow-up workspace drift",
+      () => {},
+      "UPDATE slack_messages SET workspace_id = 'other' WHERE initial_mention = 0",
+    ],
+    [
+      "follow-up body drift",
+      () => {},
+      "UPDATE slack_messages SET text = 'changed' WHERE initial_mention = 0",
+    ],
+    [
+      "follow-up flag drift",
+      () => {},
+      "UPDATE slack_messages SET initial_mention = 1 WHERE initial_mention = 0",
+    ],
+    [
+      "new unpinned message",
+      () => {},
+      `INSERT INTO slack_messages SELECT thread_id, workspace_id, 'new', '100.000003', user_id, 'new', 0, 0 FROM slack_messages WHERE initial_mention = 1`,
+    ],
+    [
+      "original no longer captured boundary",
+      (p) => {
+        p.receipts[0].ts = "99.999999";
+      },
+      "UPDATE slack_messages SET ts = '99.999999' WHERE initial_mention = 1",
+    ],
+    [
+      "nonoriginal first input",
+      (p) => {
+        p.receipts[1].ts = "99.999999";
+      },
+      "UPDATE slack_messages SET ts = '99.999999' WHERE initial_mention = 0",
+    ],
+  ];
+
+  it.each(setCases)(
+    "refuses %s in the complete receipt set without any writes",
+    (_name, change, sql) => {
+      const { database, store, pins } = retryFixture(message("100.000002"));
+      change(pins);
+
+      if (sql) {
+        database.$client.exec(sql);
+      }
+
+      const before = rows(database);
+      expect(store.retryBlockedSelection(pins)).toBe("guard-mismatch");
+      expect(rows(database)).toEqual(before);
+    },
+  );
+
+  it.each([
+    { name: "original only", followup: undefined },
+    { name: "regular follow-up", followup: message("100.000002") },
+    { name: "re-mention follow-up", followup: message("100.000002", { initialMention: true }) },
+  ])(
+    "releases only state/claim/capture for $name and refuses a concurrent stale release",
+    ({ followup }) => {
+      const { database, open, store, pins, original } = retryFixture(followup);
+      // Pins describe a set: caller ordering does not determine execution order.
+      pins.receipts.reverse();
+      const other = new SlackThreadStore(open());
+      const before = rows(database);
+      const binding = store.get(original);
+      expect(store.retryBlockedSelection(pins)).toBe("released");
+      expect(store.get(original)).toEqual({
+        ...binding,
+        state: "idle",
+        claimId: null,
+        capturedTs: null,
+      });
+      const after = rows(database);
+      expect(after.filter(([name]) => name !== "slack_threads")).toEqual(
+        before.filter(([name]) => name !== "slack_threads"),
+      );
+      expect(other.retryBlockedSelection(pins)).toBe("guard-mismatch");
+      expect(rows(database)).toEqual(after);
+
+      const fresh = other.claim(original);
+
+      if (!fresh) {
+        throw new Error("Released input must acquire fresh selection claim");
+      }
+
+      expect(fresh.claimId).not.toBe(pins.claimId);
+      expect(fresh.binding.state).toBe("selecting");
+      expect(fresh.messages).toEqual(followup ? [original, followup] : [original]);
+      const claimed = rows(database);
+      expect(store.retryBlockedSelection(pins)).toBe("guard-mismatch");
+      expect(rows(database)).toEqual(claimed);
+    },
+  );
+
+  it("routes the original synthetic question and pinned follow-up through fresh selection and posts exactly once", async (context) => {
+    const { database, open } = fixture();
+    const original = message();
+    const failed = router(database, { selectAgent: fail });
+    failed.instance.accept(original);
+    failed.instance.start();
+    await expect(failed.instance.drain()).rejects.toThrow("failure");
+    failed.instance.stop();
+    expect(failed.calls).toEqual([]);
+    expect(failed.replies).toEqual([]);
+
+    const followup = message("100.000002", { userId: "follow-up-author" });
+    expect(failed.store.admit(followup)).toBe("accepted");
+
+    const blocked = failed.store.get(original);
+
+    if (!blocked?.claimId || !blocked.capturedTs || !blocked.issue) {
+      throw new Error("Selector failure must retain exact blocked claim pins");
+    }
+
+    const pins: SlackSelectionRetryPins = {
+      key: original,
+      claimId: blocked.claimId,
+      capturedTs: blocked.capturedTs,
+      issue: blocked.issue,
+      receipts: [receiptPin(followup), receiptPin(original)],
+    };
+
+    const retry = router(open());
+    expect(retry.store.retryBlockedSelection(pins)).toBe("released");
+    retry.instance.start();
+    await retry.instance.drain();
+    expect(retry.selections).toEqual([original.text]);
+    expect(retry.calls).toEqual([
+      { agentName: "jev", sessionRef: null, sourceRef: blocked.id, messages: [original, followup] },
+    ]);
+    expect(retry.replies).toEqual(["done"]);
+    expect(retry.store.get(original)).toMatchObject({
+      state: "idle",
+      agentName: "jev",
+      sessionRef: "existing-session",
+      incorporatedTs: followup.ts,
+    });
+    expect(retry.instance.accept(original)).toBe("duplicate");
+    expect(retry.instance.accept(followup)).toBe("duplicate");
+    await retry.instance.drain();
+    expect(retry.calls).toHaveLength(1);
+    expect(retry.replies).toHaveLength(1);
+    expect(retry.store.retryBlockedSelection(pins)).toBe("guard-mismatch");
+    retry.instance.stop();
+    // Vitest's JSON reporter retains meta, so the synthetic receipt can be
+    // independently inspected with --reporter=json --outputFile=<artifact>.
+    Object.assign(context.task.meta, {
+      selectionRetryReceipt: {
+        receipts: pins.receipts,
+        sourceRef: blocked.id,
+        selected: retry.selections,
+        executions: retry.calls.length,
+        posts: retry.replies.length,
+        finalBinding: retry.store.get(original),
+      },
+    });
+  });
+});
 
 describe("durable Slack thread routing", () => {
   it("captures a boundary, batches pending authors in exact ts order, and binds once", async () => {

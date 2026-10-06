@@ -802,8 +802,18 @@ test.each([
         bucket: "synthetic-evidence",
       });
 
-      await delivery.sync();
-      await delivery.sync();
+      // The provider is entirely synthetic here. Advance the real request
+      // pacing policy with a fake clock, rather than raising the test deadline
+      // for the two bounded ten-page traversals.
+      vi.useFakeTimers();
+      const firstDelivery = delivery.sync();
+
+      await vi.runAllTimersAsync();
+      await firstDelivery;
+      const secondDelivery = delivery.sync();
+
+      await vi.runAllTimersAsync();
+      await secondDelivery;
       expect(posts.filter((page) => page === "good-page")).toHaveLength(1);
 
       const expectedBadPosts = {
@@ -820,6 +830,7 @@ test.each([
       expect(store.getQaEvidenceComment(ids[2], "attempt-2")).toBeNull();
       expect(reads).toBeLessThanOrEqual(20);
     } finally {
+      vi.useRealTimers();
       database.$client.close();
     }
   },

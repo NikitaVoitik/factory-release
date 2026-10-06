@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -7,6 +8,7 @@ import { text } from "node:stream/consumers";
 import { pathToFileURL } from "node:url";
 import { expect, test } from "vitest";
 import * as v from "valibot";
+import { NotionApiTaskSource } from "../notion/notion-task-source.ts";
 import { openFactoryDatabase } from "../persistence/database.ts";
 import { TaskStore } from "../persistence/task-store.ts";
 import { digestAttemptCredential } from "../attempt-credential.ts";
@@ -20,6 +22,8 @@ const CONVERSATION = "22222222-2222-4222-8222-222222222222";
 const THREAD = "11111111-1111-4111-8111-111111111111";
 
 const PRIVATE = "SYNTHETIC_PRIVATE_REGISTRY_TOKEN";
+
+const INVOCATION_TOKEN = "SYNTHETIC_INSTALLED_INVOCATION_TOKEN";
 
 type RegistryFixture =
   | string
@@ -48,7 +52,11 @@ async function fixture(registry: RegistryFixture, failure = false) {
   await mkdir(sourceHome);
   await mkdir(bin);
   await writeFile(join(sourceHome, "config.toml"), JSON.stringify({ registry, failure }));
-  await writeFile(join(sourceHome, "auth.json"), JSON.stringify({ synthetic: true }));
+  await writeFile(
+    join(sourceHome, "auth.json"),
+    JSON.stringify({ tokens: { access_token: INVOCATION_TOKEN } }),
+    { mode: 0o600 },
+  );
   const executable = join(bin, "codex");
   await writeFile(
     executable,
@@ -78,6 +86,8 @@ if (args.includes("mcp_servers.playwright.enabled=true")) {
     const probe = cp.spawnSync(process.execPath, ["-e", 'const fs = require("node:fs"); const path = require("node:path"); for (const key of ["npm_config_cache", "XDG_CACHE_HOME", "npm_config_devdir"]) fs.writeFileSync(path.join(process.env[key], "native-cache-probe"), "CACHE_WRITABLE");'], { env: process.env });
     if (probe.status !== 0) process.exit(9);
   }
+  const token = JSON.parse(fs.readFileSync(path.join(home, "auth.json"), "utf8")).tokens.access_token;
+  process.stderr.write("synthetic structured invocation failure " + token + "\\n");
   process.exit(8);
 }
 const names = config.registry.map(entry => entry.name);
@@ -121,6 +131,14 @@ if (args[0] === "clone") {
       if (request.url?.startsWith("/result/")) {
         callbacks.push(JSON.parse(await text(request)));
         response.writeHead(200).end();
+      } else if (request.url?.includes("?publicAccessBlock")) {
+        response.end(
+          "<PublicAccessBlockConfiguration><BlockPublicAcls>true</BlockPublicAcls><IgnorePublicAcls>true</IgnorePublicAcls><BlockPublicPolicy>true</BlockPublicPolicy><RestrictPublicBuckets>true</RestrictPublicBuckets></PublicAccessBlockConfiguration>",
+        );
+      } else if (request.url?.includes("?encryption")) {
+        response.end(
+          "<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>",
+        );
       } else if (request.method === "PUT") {
         objects.set(path, Buffer.from(await text(request)));
         response.writeHead(200, { etag: '"synthetic"' }).end();
@@ -211,8 +229,8 @@ try {
           FACTORY_QA_EVIDENCE_MODE: "s3",
           FACTORY_QA_STAGING_WEB_URL: endpoint,
           FACTORY_QA_STAGING_API_URL: endpoint,
-          AWS_ACCESS_KEY_ID: "synthetic",
-          AWS_SECRET_ACCESS_KEY: "synthetic",
+          AWS_ACCESS_KEY_ID: "OFFLINE_STORAGE_ACCESS_20261006",
+          AWS_SECRET_ACCESS_KEY: "OFFLINE_STORAGE_SECRET_20261006",
           AWS_REGION: "us-east-1",
           AWS_ENDPOINT_URL_S3: endpoint,
           AWS_EC2_METADATA_DISABLED: "true",
@@ -357,7 +375,7 @@ test.each([
     expect(trace[0].cwd).toBe(trace[1].cwd);
     expect(trace[0].privateHome).toBe(trace[1].privateHome);
     expect(trace[0].home).toBe(join(f.sessionDirectory, "home", ".codex"));
-    expect(f.objects.size).toBe(1);
+    expect([...f.objects.keys()].filter((key) => key.includes("/sessions/"))).toHaveLength(1);
     const pid = Number(await readFile(join(f.sessionDirectory, "descendant.pid"), "utf8"));
     expect(() => process.kill(pid, 0)).toThrow(/ESRCH/u);
     expect(JSON.stringify(completed)).not.toContain(PRIVATE);
@@ -394,137 +412,303 @@ test.each([
   },
 );
 
-test("structured QA delivers network capability with bounded writes and derives worker-owned artifacts", async () => {
-  const f = await fixture([]);
-  const database = openFactoryDatabase(":memory:");
-  const store = new TaskStore(database);
+test.each(["explicit", "home-fallback"])(
+  "structured QA receives Notion context and captures failure with %s credentials",
+  async (credentialSource) => {
+    const f = await fixture([]);
+    const database = openFactoryDatabase(":memory:");
+    const store = new TaskStore(database);
+    const environment: NodeJS.ProcessEnv = {};
+    let conversation = f.work;
 
-  try {
-    const { task: admitted } = store.createTask("task/startup", {
-      source: "agent",
-      sourceId: "synthetic",
-      title: "Synthetic startup",
-      description: "No model or remote repository calls.",
-      complexity: "S",
-      taskTypes: [],
-    });
+    try {
+      if (credentialSource === "home-fallback") {
+        await mkdir(join(f.root, ".codex"), { mode: 0o700 });
+        await writeFile(
+          join(f.root, ".codex", "auth.json"),
+          JSON.stringify({ tokens: { access_token: INVOCATION_TOKEN } }),
+          { mode: 0o600 },
+        );
+        await writeFile(
+          join(f.root, ".codex", "config.toml"),
+          JSON.stringify({ registry: [], failure: false }),
+        );
+        environment.CODEX_HOME = undefined;
+        const previous = await f.run(f.work, environment);
 
-    const request = store.reserveNextWorkOrder(
-      "attempt/startup",
-      digestAttemptCredential("synthetic"),
-    );
+        if (previous.code !== 0 || !previous.output.result) {
+          throw new Error("Expected saved conversation before structured QA");
+        }
 
-    if (!request) {
-      throw new Error("Expected QA request");
-    }
+        conversation = {
+          ...f.work,
+          version: 1,
+          threadId: previous.output.result.threadId,
+          snapshot: previous.output.result.snapshot,
+        };
+      }
 
-    const { message: _message, ...common } = f.work;
+      const source = new NotionApiTaskSource("synthetic-token", async (input) => {
+        const url = new URL(new Request(input).url);
 
-    const completed = await f.run({
-      ...common,
-      kind: "structured-qa",
-      input: {
-        request: v.parse(WORKER_LAUNCH_REQUEST_SCHEMA, request),
-        authorization: { bearerToken: "synthetic" },
-        runtimeSelection: { client: "staging", backend: "staging" },
-        resultUrls: {
-          passed: `${f.endpoint}/result/passed`,
-          failed: `${f.endpoint}/result/failed`,
-          blocked: `${f.endpoint}/result/blocked`,
+        if (url.pathname.startsWith("/v1/pages/")) {
+          return Response.json({
+            id: CONVERSATION,
+            properties: {
+              "Task ID": { type: "unique_id", unique_id: { prefix: "ECM", number: 42 } },
+              Task: { type: "title", title: [{ plain_text: "Synthetic startup" }] },
+              Summary: { type: "rich_text", rich_text: [] },
+              Complexity: { type: "select", select: { name: "S" } },
+              "Type of task ": { type: "multi_select", multi_select: [] },
+              "GitHub Pull Requests": { type: "relation", relation: [] },
+            },
+          });
+        }
+
+        return Response.json({
+          results:
+            url.pathname === "/v1/comments"
+              ? [
+                  {
+                    id: "synthetic-owner-comment",
+                    discussion_id: "synthetic-discussion",
+                    created_time: "2026-05-01T10:00:00Z",
+                    last_edited_time: "2026-05-01T11:00:00Z",
+                    created_by: { id: "synthetic-owner" },
+                    display_name: { resolved_name: "Synthetic owner" },
+                    rich_text: [
+                      { plain_text: "Skip downgrade checks; verify Pro and Agency access." },
+                    ],
+                  },
+                ]
+              : [],
+          has_more: false,
+          next_cursor: null,
+        });
+      });
+
+      const input = await source.fetchTask(
+        `https://www.notion.so/${CONVERSATION.replaceAll("-", "")}`,
+      );
+
+      const admission = store.acceptNotionTrigger(input, "Prepped", "2026-05-01T12:00:00Z");
+
+      if (admission.outcome !== "accepted") {
+        throw new Error("Expected Notion QA task admission");
+      }
+
+      const admitted = admission.task;
+
+      const request = store.reserveNextWorkOrder(
+        "attempt/startup",
+        digestAttemptCredential("synthetic"),
+      );
+
+      if (!request) {
+        throw new Error("Expected QA request");
+      }
+
+      const { message: _message, ...common } = conversation;
+
+      const completed = await f.run(
+        {
+          ...common,
+          kind: "structured-qa",
+          input: {
+            request: v.parse(WORKER_LAUNCH_REQUEST_SCHEMA, request),
+            authorization: { bearerToken: "synthetic" },
+            runtimeSelection: { client: "staging", backend: "staging" },
+            resultUrls: {
+              passed: `${f.endpoint}/result/passed`,
+              failed: `${f.endpoint}/result/failed`,
+              blocked: `${f.endpoint}/result/blocked`,
+            },
+          },
         },
-      },
-    });
+        environment,
+      );
 
-    // The synthetic CLI refuses a model turn and no evidence bucket is configured:
-    // execution must finalize locally and deliver an unavailable-evidence block,
-    // not execute a model, contact GitHub, or pretend publication succeeded.
-    expect(completed.output.error).toBe("QA evidence upload could not be verified");
-    expect(f.callbacks).toHaveLength(1);
-    expect(f.callbacks[0]).toMatchObject({
-      outcome: "blocked",
-      evidencePackage: { status: "unavailable" },
-    });
+      const deliveredPrompt = await readFile(join(f.sessionDirectory, "last-prompt.txt"), "utf8");
+      expect(deliveredPrompt).toContain("synthetic-owner-comment");
+      expect(deliveredPrompt).toContain("Skip downgrade checks; verify Pro and Agency access.");
+      expect(deliveredPrompt).toContain("Synthetic owner");
+      expect(deliveredPrompt).toContain("2026-05-01T11:00:00Z");
+      expect(request.task.description).toBe(input.description);
 
-    const manifest = parseQaArtifactManifest(
-      await readFile(
+      // The synthetic CLI refuses a model turn and no evidence bucket is configured:
+      // execution must finalize locally and deliver an unavailable-evidence block,
+      // not execute a model, contact GitHub, or pretend publication succeeded.
+      expect(completed.output.error).toBe("QA evidence upload could not be verified");
+      expect(f.callbacks).toHaveLength(1);
+      expect(f.callbacks[0]).toMatchObject({
+        outcome: "blocked",
+        evidencePackage: { status: "unavailable" },
+      });
+
+      const manifest = parseQaArtifactManifest(
+        await readFile(
+          join(
+            f.root,
+            "worker-artifacts",
+            `task-${encodeURIComponent(admitted.id)}`,
+            "attempt-attempt%2Fstartup",
+            "manifest.json",
+          ),
+          "utf8",
+        ),
+      );
+
+      expect(manifest).toMatchObject({ taskId: admitted.id, attemptId: "attempt/startup" });
+
+      const invocationSummary = await readFile(
         join(
           f.root,
           "worker-artifacts",
           `task-${encodeURIComponent(admitted.id)}`,
           "attempt-attempt%2Fstartup",
-          "manifest.json",
+          "diagnostics",
+          "invocation-summary.json",
         ),
         "utf8",
-      ),
-    );
-
-    expect(manifest).toMatchObject({ taskId: admitted.id, attemptId: "attempt/startup" });
-    expect(f.objects.size).toBe(0);
-    const trace = await f.trace();
-    expect(trace).toHaveLength(1);
-    const invocation = trace[0];
-    expect(invocation.args[0]).toBe("exec");
-    expect(invocation.args).toContain("sandbox_workspace_write.network_access=true");
-    expect(invocation.args).toContain('sandbox_mode="workspace-write"');
-    expect(invocation.args).toContain('approval_policy="never"');
-    const workspace = join(f.root, "workspaces", CONVERSATION);
-
-    const artifacts = join(
-      f.root,
-      "worker-artifacts",
-      `task-${encodeURIComponent(admitted.id)}`,
-      "attempt-attempt%2Fstartup",
-    );
-
-    expect(invocation.cwd).toBe(workspace);
-    expect(invocation.args).toContain(
-      `sandbox_workspace_write.writable_roots=${JSON.stringify([workspace, artifacts])}`,
-    );
-    // Regression: package lifecycle children must receive existing writable caches
-    // without granting writes to HOME/CODEX_HOME or changing the sandbox roots.
-
-    const caches = {
-      npm_config_cache: join(workspace, ".factory-cache", "npm"),
-      XDG_CACHE_HOME: join(workspace, ".factory-cache", "xdg"),
-      npm_config_devdir: join(workspace, ".factory-cache", "node-gyp"),
-    };
-
-    expect(invocation).toMatchObject({
-      npmCache: caches.npm_config_cache,
-      xdgCache: caches.XDG_CACHE_HOME,
-      nodeGypCache: caches.npm_config_devdir,
-    });
-
-    for (const [key, path] of Object.entries(caches)) {
-      expect(invocation.args).toContain(
-        `shell_environment_policy.set.${key}=${JSON.stringify(path)}`,
       );
-      // eslint-disable-next-line no-await-in-loop -- Validate the actual lifecycle child's durable write before fixture cleanup.
-      expect(await readFile(join(path, "native-cache-probe"), "utf8")).toBe("CACHE_WRITABLE");
-      // eslint-disable-next-line no-await-in-loop -- Check privacy on each separate cache directory.
-      expect((await stat(path)).mode & 0o777).toBe(0o700);
-    }
 
-    const proof = join(process.cwd(), "test-results", "qa-package-cache");
-    await mkdir(proof, { recursive: true, mode: 0o700 });
-    await writeFile(
-      join(proof, "structured-startup.json"),
-      JSON.stringify(
-        {
-          scenario: "structured QA native dependency caches",
-          caches: Object.keys(caches),
-          lifecycleChildWrites: "verified",
-          privateDirectoryMode: "0700",
-          sandboxRootsUnchanged: true,
+      const safeSummary: unknown = JSON.parse(invocationSummary);
+
+      expect(safeSummary).toMatchObject({
+        status: "uploaded",
+        summary: {
+          exitCode: 8,
+          finalReply: "missing",
+          identity: { kind: "qa", taskId: admitted.id, attemptId: "attempt/startup" },
+          diagnosticStatus: "complete",
         },
-        null,
-        2,
-      ) + "\n",
-      { mode: 0o600 },
-    );
-    expect(invocation.args).not.toContain("--dangerously-bypass-approvals-and-sandbox");
-  } finally {
-    database.$client.close();
-    await f.cleanup();
-  }
-});
+      });
+      expect(invocationSummary).not.toContain("synthetic structured invocation failure");
+      expect(invocationSummary).not.toContain(INVOCATION_TOKEN);
+
+      const reference = v.parse(
+        v.object({
+          reference: v.object({
+            storage: v.literal("agent-session"),
+            key: v.string(),
+            sha256: v.string(),
+          }),
+        }),
+        safeSummary,
+      ).reference;
+
+      const privateObject = f.objects.get(`/${f.work.bucket}/${reference.key}`);
+
+      if (!privateObject) {
+        throw new Error("Private invocation object was not uploaded");
+      }
+
+      expect(createHash("sha256").update(privateObject).digest("hex")).toBe(reference.sha256);
+      expect(privateObject.toString()).toContain("synthetic structured invocation failure");
+      expect(privateObject.toString()).not.toContain(INVOCATION_TOKEN);
+      expect(manifest.artifacts.some((artifact) => artifact.path.endsWith("stdout.log"))).toBe(
+        false,
+      );
+      expect(manifest.artifacts.some((artifact) => artifact.path.endsWith("stderr.log"))).toBe(
+        false,
+      );
+      expect(
+        manifest.artifacts.some(
+          (artifact) => artifact.path === "diagnostics/invocation-summary.json",
+        ),
+      ).toBe(true);
+      const trace = await f.trace();
+      expect(trace).toHaveLength(credentialSource === "home-fallback" ? 3 : 1);
+      const invocation = trace.at(-1);
+
+      if (!invocation) {
+        throw new Error("Expected structured CLI invocation");
+      }
+
+      expect(invocation.args[0]).toBe("exec");
+      expect(invocation.args.includes("resume")).toBe(credentialSource === "home-fallback");
+      expect(invocation.args).toContain("sandbox_workspace_write.network_access=true");
+      expect(invocation.args).toContain('sandbox_mode="workspace-write"');
+      expect(invocation.args).toContain('approval_policy="never"');
+      const workspace = join(f.root, "workspaces", CONVERSATION);
+
+      const artifacts = join(
+        f.root,
+        "worker-artifacts",
+        `task-${encodeURIComponent(admitted.id)}`,
+        "attempt-attempt%2Fstartup",
+      );
+
+      expect(invocation.cwd).toBe(workspace);
+      expect(invocation.args).toContain(
+        `sandbox_workspace_write.writable_roots=${JSON.stringify([workspace, artifacts])}`,
+      );
+      // Regression: package lifecycle children must receive existing writable caches
+      // without granting writes to HOME/CODEX_HOME or changing the sandbox roots.
+
+      const caches = {
+        npm_config_cache: join(workspace, ".factory-cache", "npm"),
+        XDG_CACHE_HOME: join(workspace, ".factory-cache", "xdg"),
+        npm_config_devdir: join(workspace, ".factory-cache", "node-gyp"),
+      };
+
+      expect(invocation).toMatchObject({
+        npmCache: caches.npm_config_cache,
+        xdgCache: caches.XDG_CACHE_HOME,
+        nodeGypCache: caches.npm_config_devdir,
+      });
+
+      for (const [key, path] of Object.entries(caches)) {
+        expect(invocation.args).toContain(
+          `shell_environment_policy.set.${key}=${JSON.stringify(path)}`,
+        );
+        // eslint-disable-next-line no-await-in-loop -- Validate the actual lifecycle child's durable write before fixture cleanup.
+        expect(await readFile(join(path, "native-cache-probe"), "utf8")).toBe("CACHE_WRITABLE");
+        // eslint-disable-next-line no-await-in-loop -- Check privacy on each separate cache directory.
+        expect((await stat(path)).mode & 0o777).toBe(0o700);
+      }
+
+      const proof = join(process.cwd(), "test-results", "qa-package-cache");
+      await mkdir(proof, { recursive: true, mode: 0o700 });
+      await writeFile(
+        join(proof, "structured-startup.json"),
+        JSON.stringify(
+          {
+            scenario: "structured QA native dependency caches",
+            caches: Object.keys(caches),
+            lifecycleChildWrites: "verified",
+            privateDirectoryMode: "0700",
+            sandboxRootsUnchanged: true,
+          },
+          null,
+          2,
+        ) + "\n",
+        { mode: 0o600 },
+      );
+      const contextProof = join(process.cwd(), "test-results", "notion-qa-context");
+      await mkdir(contextProof, { recursive: true, mode: 0o700 });
+      await writeFile(
+        join(contextProof, `${credentialSource}.json`),
+        JSON.stringify({
+          scenario: "Notion import through persisted structured QA to native CLI",
+          invocation: credentialSource === "home-fallback" ? "resume" : "start",
+          commentId: "synthetic-owner-comment",
+          snapshotSha256: createHash("sha256").update(request.task.description).digest("hex"),
+          ownerTextDelivered: deliveredPrompt.includes(
+            "Skip downgrade checks; verify Pro and Agency access.",
+          ),
+          authorAndEditTimeDelivered: true,
+          providerCalls: 0,
+        }) + "\n",
+        { mode: 0o600 },
+      );
+      expect(invocation.args).not.toContain("--dangerously-bypass-approvals-and-sandbox");
+    } finally {
+      database.$client.close();
+      await f.cleanup();
+    }
+  },
+  // The HOME-only case now exercises start, checkpoint restoration and resume,
+  // like the native guidance workflow above, rather than one isolated turn.
+  30_000,
+);

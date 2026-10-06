@@ -35,6 +35,8 @@ import { codexPluginOverrides } from "./codex-plugin.ts";
 import { CodexRuntime, type CodexExecutionRequest } from "./codex-runtime.ts";
 import { LocalAgentCommand, withLocalAgentEnvironment } from "./local-agent-command.ts";
 import { finalizeQaArtifacts } from "./qa-artifacts.ts";
+import { withInvocationDiagnostics } from "./invocation-diagnostic-storage.ts";
+import type { InvocationDiagnosticContext } from "./agent-invocation-diagnostics.ts";
 import { stopQaProcessGroupMembers } from "./qa-process-cleanup.ts";
 import {
   QA_SESSION_RESULT_SCHEMA,
@@ -211,6 +213,7 @@ async function executeLocked(
   const replyPath = join(invocation, "reply.txt");
   await writeCache(cachePath, { ...expected, ready: false });
   let executed = false;
+  let structuredArtifactDirectory: string | undefined;
 
   const invoke = (request: CodexExecutionRequest, structured: boolean): Promise<string> =>
     withLocalAgentEnvironment(
@@ -253,7 +256,31 @@ async function executeLocked(
           Object.assign(agentEnvironment, packageCaches);
         }
 
-        const command = new LocalAgentCommand(agentEnvironment, request.workspace, "managed-qa");
+        const diagnostics: InvocationDiagnosticContext = {
+          directory: join(invocation, "invocation-diagnostics"),
+          credentialHome:
+            environment.CODEX_HOME ??
+            (environment.HOME ? join(environment.HOME, ".codex") : undefined),
+          redactionEnvironment: environment,
+          outputLastMessage: replyPath,
+          identity: {
+            kind: structured ? ("qa" as const) : ("conversation" as const),
+            conversationId: work.conversationId,
+          },
+        };
+
+        if (work.kind === "structured-qa") {
+          diagnostics.identity.taskId = work.input.request.task.id;
+          diagnostics.identity.attemptId = work.input.request.attemptId;
+        }
+
+        const command = new LocalAgentCommand(
+          agentEnvironment,
+          request.workspace,
+          "managed-qa",
+          diagnostics,
+        );
+
         let settings = config.codex;
 
         if (!structured) {
@@ -316,17 +343,28 @@ async function executeLocked(
           ],
         };
 
-        let completed: boolean;
-
-        try {
-          completed = work.threadId
-            ? await codex.runResume(work.threadId, prepared)
-            : await codex.run(prepared);
-        } finally {
-          // Even failed/timed-out turns must not leave writers or orphan services.
-          // The runner never signals this invocation's group itself.
-          await stopQaProcessGroupMembers(environment);
-        }
+        const completed = await withInvocationDiagnostics(
+          diagnostics,
+          {
+            ...environment,
+            FACTORY_AGENT_SESSION_BUCKET: work.bucket,
+            FACTORY_AGENT_SESSION_REGION: work.region,
+          },
+          async () => {
+            try {
+              return work.threadId
+                ? await codex.runResume(work.threadId, prepared)
+                : await codex.run(prepared);
+            } finally {
+              // Even failed/timed-out turns must not leave writers or orphan services.
+              // The runner never signals this invocation's group itself.
+              await stopQaProcessGroupMembers(environment);
+            }
+          },
+          structuredArtifactDirectory
+            ? join(structuredArtifactDirectory, "diagnostics", "invocation-summary.json")
+            : join(invocation, "invocation-summary.json"),
+        );
 
         if (!completed) {
           throw new Error("QA Codex execution did not complete");
@@ -390,6 +428,7 @@ async function executeLocked(
     };
 
     await ensureDirectory(input.artifactDirectory);
+    structuredArtifactDirectory = input.artifactDirectory;
 
     const adapter = new CodexStructuredQaAdapter(
       createProductWorkspaceResolver(qaWorkspace),

@@ -61,7 +61,7 @@ test.each([
       return Response.json(
         request.url.endsWith("/query")
           ? { results: [page], has_more: false, next_cursor: null }
-          : request.url.includes("/blocks/")
+          : request.url.includes("/blocks/") || new URL(request.url).pathname === "/v1/comments"
             ? { results: [], has_more: false, next_cursor: null }
             : page,
       );

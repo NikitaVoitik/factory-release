@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { mkdir, mkdtemp, open, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -8,6 +9,7 @@ import { prepareAgentGuidance } from "./agent-guidance.ts";
 import { createProductWorkspaceResolver } from "./product-workspace-resolver.ts";
 import { codexPluginOverrides } from "./codex-plugin.ts";
 import { CodexRuntime } from "./codex-runtime.ts";
+import { withInvocationDiagnostics } from "./invocation-diagnostic-storage.ts";
 import { withLocalAgentEnvironment, LocalAgentCommand } from "./local-agent-command.ts";
 
 const DEFAULT_RUN_ROOT = fileURLToPath(new URL("../../.factory-runs/", import.meta.url));
@@ -65,25 +67,39 @@ export async function runNamedAgent(
     const completed = await withLocalAgentEnvironment(
       environment,
       runDirectory,
-      (agentEnvironment) =>
-        new CodexRuntime(config.codex, new LocalAgentCommand(agentEnvironment)).run({
-          workspace,
-          prompt: [
-            instructions,
-            "",
-            "Respond to this local message using the prepared workspace:",
-            "<message>",
-            message.trim(),
-            "</message>",
-            "",
-            "Factory-specific boundaries:",
-            "- Do not commit, push, merge, open pull requests, or update Notion.",
-            "- Leave any changes in this run's private workspace and describe the outcome in the reply.",
-          ].join("\n"),
+      async (agentEnvironment) => {
+        const diagnosticsRoot = join(root, "invocation-diagnostics");
+
+        const context = {
+          directory: join(diagnosticsRoot, `named-agent-${randomUUID()}`),
+          identity: { kind: "named-agent" as const },
           outputLastMessage: artifactPath,
-          ephemeral: true,
-          overrides: codexPluginOverrides(config.codex.plugins),
-        }),
+        };
+
+        return withInvocationDiagnostics(context, environment, (diagnostics) =>
+          new CodexRuntime(
+            config.codex,
+            new LocalAgentCommand(agentEnvironment, undefined, "standalone", diagnostics),
+          ).run({
+            workspace,
+            prompt: [
+              instructions,
+              "",
+              "Respond to this local message using the prepared workspace:",
+              "<message>",
+              message.trim(),
+              "</message>",
+              "",
+              "Factory-specific boundaries:",
+              "- Do not commit, push, merge, open pull requests, or update Notion.",
+              "- Leave any changes in this run's private workspace and describe the outcome in the reply.",
+            ].join("\n"),
+            outputLastMessage: artifactPath,
+            ephemeral: true,
+            overrides: codexPluginOverrides(config.codex.plugins),
+          }),
+        );
+      },
     );
 
     if (!completed) {
