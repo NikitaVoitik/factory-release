@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import * as v from "valibot";
 import type { FactoryDatabase } from "../persistence/database.ts";
 
 export interface SlackThreadKey {
@@ -34,10 +35,47 @@ export interface SlackTurnClaim {
   messages: SlackUserMessage[];
 }
 
+export interface SlackSelectionRetryPins {
+  key: SlackThreadKey;
+  claimId: string;
+  capturedTs: string;
+  issue: string;
+  receipt: {
+    eventId: string;
+    ts: string;
+    userId: string;
+    textSha256: string;
+  };
+}
+
 const SELECT = `SELECT id, workspace_id AS workspaceId, channel_id AS channelId,
   thread_ts AS threadTs, initial_text AS initialText, agent_name AS agentName,
   session_ref AS sessionRef, incorporated_ts AS incorporatedTs, state,
   claim_id AS claimId, captured_ts AS capturedTs, issue FROM slack_threads`;
+
+const RETRY_IDENTIFIER = v.pipe(v.string(), v.regex(/\S/u));
+
+const RETRY_TIMESTAMP = v.pipe(v.string(), v.regex(/^(0|[1-9]\d*)\.\d{6}$/));
+
+const RETRY_PINS = v.object({
+  key: v.object({
+    workspaceId: RETRY_IDENTIFIER,
+    channelId: RETRY_IDENTIFIER,
+    threadTs: RETRY_TIMESTAMP,
+  }),
+  claimId: v.pipe(
+    v.string(),
+    v.regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/),
+  ),
+  capturedTs: RETRY_TIMESTAMP,
+  issue: RETRY_IDENTIFIER,
+  receipt: v.object({
+    eventId: RETRY_IDENTIFIER,
+    ts: RETRY_TIMESTAMP,
+    userId: RETRY_IDENTIFIER,
+    textSha256: v.pipe(v.string(), v.regex(/^[0-9a-f]{64}$/)),
+  }),
+});
 
 // Slack timestamps are decimal strings, not IEEE-754 numbers. The integer part
 // can grow without changing ordering and the six fractional digits are exact.
@@ -67,6 +105,104 @@ export class SlackThreadStore {
 
   list(): SlackThreadBinding[] {
     return this.database.$client.prepare<[], SlackThreadBinding>(SELECT).all();
+  }
+
+  /**
+   * Owner-authorized release of an untouched first selection only. This never
+   * resumes execution or posts; claim() must acquire a fresh selection claim.
+   * Pins are exact (not trimmed/normalized), and the old issue is diagnostic.
+   */
+  retryBlockedSelection(pins: SlackSelectionRetryPins): "released" | "guard-mismatch" {
+    const parsed = v.safeParse(RETRY_PINS, pins);
+
+    if (!parsed.success) {
+      return "guard-mismatch";
+    }
+
+    pins = parsed.output;
+
+    return this.database.$client
+      .transaction(() => {
+        const binding = this.get(pins.key);
+
+        if (
+          !binding ||
+          binding.state !== "blocked" ||
+          binding.workspaceId !== pins.key.workspaceId ||
+          binding.channelId !== pins.key.channelId ||
+          binding.threadTs !== pins.key.threadTs ||
+          binding.claimId !== pins.claimId ||
+          binding.capturedTs !== pins.capturedTs ||
+          binding.issue !== pins.issue ||
+          binding.agentName !== null ||
+          binding.sessionRef !== null ||
+          binding.incorporatedTs !== null
+        ) {
+          return "guard-mismatch" as const;
+        }
+
+        // Router -> SlackTurnExecutor -> AgentTurnRunner passes binding.id unchanged
+        // as Cloud source_ref. Every Cloud turn has a parent binding, so rejecting
+        // the binding also excludes all associated turns, even creation uncertainty.
+        // Local sessions have Codex thread UUIDs, not source identities; their normal
+        // execution is excluded above by the persisted selected-agent boundary.
+        if (
+          this.database.$client
+            .prepare("SELECT 1 FROM cloud_conversations WHERE source_ref = ?")
+            .get(binding.id) ||
+          this.database.$client
+            .prepare("SELECT 1 FROM slack_pending_receipts WHERE thread_id = ?")
+            .get(binding.id)
+        ) {
+          return "guard-mismatch" as const;
+        }
+
+        const messages = this.database.$client
+          .prepare<
+            [string],
+            {
+              workspaceId: string;
+              eventId: string;
+              ts: string;
+              userId: string;
+              text: string;
+              initialMention: number;
+              incorporated: number;
+            }
+          >(
+            `SELECT workspace_id AS workspaceId, event_id AS eventId, ts,
+        user_id AS userId, text, initial_mention AS initialMention, incorporated
+        FROM slack_messages WHERE thread_id = ?`,
+          )
+          .all(binding.id);
+
+        const original = messages[0];
+
+        if (
+          messages.length !== 1 ||
+          !original ||
+          original.incorporated !== 0 ||
+          original.initialMention !== 1 ||
+          original.workspaceId !== pins.key.workspaceId ||
+          original.eventId !== pins.receipt.eventId ||
+          original.ts !== pins.receipt.ts ||
+          original.userId !== pins.receipt.userId ||
+          original.ts !== binding.capturedTs ||
+          original.text !== binding.initialText ||
+          createHash("sha256").update(original.text).digest("hex") !== pins.receipt.textSha256
+        ) {
+          return "guard-mismatch" as const;
+        }
+
+        this.database.$client
+          .prepare(
+            "UPDATE slack_threads SET state = 'idle', claim_id = NULL, captured_ts = NULL WHERE id = ?",
+          )
+          .run(binding.id);
+
+        return "released" as const;
+      })
+      .immediate();
   }
 
   admit(message: SlackUserMessage): "accepted" | "duplicate" | "staged" {
