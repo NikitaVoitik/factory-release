@@ -79,6 +79,7 @@ describe("NotionApiTaskSource", () => {
       complexity: "S+",
       taskTypes: ["Bug", "Improvement"],
       pullRequests: [],
+      manualQa: false,
     });
     expect(
       requests.filter((request) => new URL(request.url).pathname !== "/v1/comments"),
