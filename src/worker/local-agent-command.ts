@@ -1,7 +1,13 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { isCoordinatorOnlyEnvironmentVariable } from "../dispatcher/worker-environment.ts";
+import {
+  AgentInvocationDiagnostics,
+  invocationSpawnErrorCode,
+  type InvocationDiagnosticContext,
+  type InvocationOutcome,
+} from "./agent-invocation-diagnostics.ts";
 import type { CommandRunner } from "./command-runner.ts";
 
 const DEFAULT_RUN_MS = 2 * 60 * 60_000;
@@ -16,15 +22,18 @@ export class LocalAgentCommand implements CommandRunner {
   private readonly environment: NodeJS.ProcessEnv;
   private readonly cwd: string | undefined;
   private readonly ownership: "standalone" | "managed-qa";
+  private readonly diagnosticContext: InvocationDiagnosticContext | undefined;
 
   constructor(
     environment: NodeJS.ProcessEnv,
     cwd?: string,
     ownership: "standalone" | "managed-qa" = "standalone",
+    diagnosticContext?: InvocationDiagnosticContext,
   ) {
     this.environment = environment;
     this.cwd = cwd;
     this.ownership = ownership;
+    this.diagnosticContext = diagnosticContext;
   }
 
   async run(executable: string, args: readonly string[], input: string): Promise<boolean> {
@@ -34,7 +43,11 @@ export class LocalAgentCommand implements CommandRunner {
       throw new Error("FACTORY_AGENT_RUN_TIMEOUT_MS must be a positive timer-safe integer");
     }
 
-    return (await this.execute(executable, args, input, timeoutMs)).success;
+    const diagnostics = this.diagnosticContext
+      ? await AgentInvocationDiagnostics.create(this.diagnosticContext, this.environment)
+      : undefined;
+
+    return (await this.execute(executable, args, input, timeoutMs, undefined, diagnostics)).success;
   }
 
   /** Read-only CLI discovery; private command output never enters error diagnostics. */
@@ -73,6 +86,7 @@ export class LocalAgentCommand implements CommandRunner {
     input: string,
     timeoutMs: number,
     maxBytes?: number,
+    diagnostics?: AgentInvocationDiagnostics,
   ): Promise<{ readonly success: boolean; readonly output: string }> {
     if (process.platform === "win32") {
       throw new Error("Local agent runs require a POSIX operating system");
@@ -80,13 +94,35 @@ export class LocalAgentCommand implements CommandRunner {
 
     const standalone = this.ownership === "standalone";
 
-    const child = spawn(executable, args, {
-      // Managed QA's supervisor owns the invocation group and descendants.
-      detached: standalone,
-      env: this.environment,
-      cwd: this.cwd,
-      stdio: ["pipe", maxBytes === undefined ? "ignore" : "pipe", "ignore"],
-    });
+    const outcome: InvocationOutcome = {
+      exitCode: null,
+      signal: null,
+      spawnError: null,
+      stdinError: false,
+      timedOut: false,
+      interrupted: false,
+    };
+
+    let child: ChildProcess;
+
+    try {
+      child = spawn(executable, args, {
+        // Managed QA's supervisor owns the invocation group and descendants.
+        detached: standalone,
+        env: this.environment,
+        cwd: this.cwd,
+        stdio: [
+          "pipe",
+          maxBytes === undefined && !diagnostics ? "ignore" : "pipe",
+          diagnostics ? "pipe" : "ignore",
+        ],
+      });
+    } catch (error) {
+      outcome.spawnError = error;
+      await diagnostics?.finish(outcome);
+      // eslint-disable-next-line preserve-caught-error -- native error causes carry executable arguments
+      throw new Error(`Local command could not start (${invocationSpawnErrorCode(error)})`);
+    }
 
     let timedOut = false;
     let interrupted = false;
@@ -95,11 +131,46 @@ export class LocalAgentCommand implements CommandRunner {
     let bytes = 0;
     const chunks: Buffer[] = [];
     let forceStop: NodeJS.Timeout | undefined;
+    let pipeDeadline: NodeJS.Timeout | undefined;
+
+    const releaseDiagnosticPipes = () => {
+      if (!diagnostics) {
+        return;
+      }
+
+      for (const name of ["stdout", "stderr"] as const) {
+        const stream = child[name];
+
+        if (stream && !stream.readableEnded) {
+          diagnostics[name].incomplete = true;
+        }
+
+        stream?.destroy();
+      }
+    };
+
+    child.once("exit", (code, signal) => {
+      outcome.exitCode = code;
+      outcome.signal = signal;
+
+      // Drain normal pipe EOF, but a descendant may retain the inherited
+      // descriptors forever. Managed callers still own descendant cleanup.
+      if (diagnostics) {
+        // The execution deadline belongs to the direct child, not inherited
+        // diagnostic pipes. A completed run must not become a timeout.
+        clearTimeout(timer);
+        pipeDeadline = setTimeout(releaseDiagnosticPipes, STOP_GRACE_MS);
+      }
+    });
 
     const terminate = () => {
       // A descendant may retain the pipe after the direct child exits.
       // Release our reader so bounded reads can reach caller-owned cleanup.
-      child.stdout?.destroy();
+      if (diagnostics) {
+        releaseDiagnosticPipes();
+      } else {
+        child.stdout?.destroy();
+      }
 
       if (!standalone && (child.exitCode !== null || child.signalCode !== null)) {
         return;
@@ -115,6 +186,12 @@ export class LocalAgentCommand implements CommandRunner {
     };
 
     child.stdout?.on("data", (chunk: Buffer) => {
+      if (diagnostics) {
+        diagnostics.stdout.add(chunk);
+
+        return;
+      }
+
       bytes += chunk.length;
 
       if (maxBytes !== undefined && bytes > maxBytes) {
@@ -124,6 +201,7 @@ export class LocalAgentCommand implements CommandRunner {
         chunks.push(chunk);
       }
     });
+    child.stderr?.on("data", (chunk: Buffer) => diagnostics?.stderr.add(chunk));
 
     const interrupt = () => {
       interrupted = true;
@@ -140,7 +218,12 @@ export class LocalAgentCommand implements CommandRunner {
 
     try {
       const completed = new Promise<boolean>((resolve, reject) => {
-        child.once("error", reject);
+        child.once("error", (error) => {
+          outcome.spawnError = error;
+          // Node spawn errors carry executable arguments on the Error object.
+          // Only an allowlisted code may leave this private boundary.
+          reject(new Error(`Local command could not start (${invocationSpawnErrorCode(error)})`));
+        });
         child.once("close", (code, signal) => resolve(code === 0 && signal === null));
       });
 
@@ -168,11 +251,19 @@ export class LocalAgentCommand implements CommandRunner {
     } finally {
       clearTimeout(timer);
       clearTimeout(forceStop);
+      clearTimeout(pipeDeadline);
       process.removeListener("SIGINT", interrupt);
       process.removeListener("SIGTERM", interrupt);
 
-      if (standalone) {
-        await stopProcessGroup(child.pid);
+      try {
+        if (standalone) {
+          await stopProcessGroup(child.pid);
+        }
+      } finally {
+        outcome.stdinError = inputFailed;
+        outcome.timedOut = timedOut;
+        outcome.interrupted = interrupted;
+        await diagnostics?.finish(outcome);
       }
     }
   }

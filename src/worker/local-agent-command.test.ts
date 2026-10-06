@@ -1,9 +1,393 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import * as v from "valibot";
 import { expect, it } from "vitest";
+import { parseInvocationDiagnosticMetadata } from "./agent-invocation-diagnostics.ts";
 import { LocalAgentCommand, withLocalAgentEnvironment } from "./local-agent-command.ts";
+
+it("redacts supplied source credentials without adding them to the child environment", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "agent-source-redaction-")));
+  const sourceSecret = ["source", "only", "sensitive", "canary"].join("-");
+
+  try {
+    const command = new LocalAgentCommand({}, root, "standalone", {
+      directory: join(root, "bundle"),
+      identity: { kind: "selection" },
+      redactionEnvironment: { SLACK_BOT_TOKEN: sourceSecret },
+    });
+
+    await expect(
+      command.run(
+        process.execPath,
+        [
+          "-e",
+          `if(process.env.SLACK_BOT_TOKEN)process.exit(3);process.stdout.write(${JSON.stringify(sourceSecret)}+"\\n");`,
+        ],
+        "",
+      ),
+    ).resolves.toBe(true);
+    expect(await readFile(join(root, "bundle", "stdout.log"), "utf8")).not.toContain(sourceSecret);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Real child boundary owns diagnostic persistence, redaction and exit semantics.
+it.each(["nonzero", "signal", "timeout", "spawn", "overflow", "unsafe"])(
+  "retains safe private invocation diagnostics without changing result: %s",
+  async (scenario) => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "agent-diagnostics-test-")));
+    const directory = join(root, "bundle");
+    const secret = ["synthetic", "credential", "123456789"].join("-");
+    const authSecret = ["synthetic", "auth", "987654321"].join("-");
+    const reply = join(root, "reply");
+
+    try {
+      await writeFile(
+        join(root, "auth.json"),
+        JSON.stringify({ tokens: { access_token: authSecret } }),
+      );
+      await writeFile(reply, "private final reply");
+
+      if (scenario === "unsafe") {
+        await symlink(root, directory);
+      }
+
+      const command = new LocalAgentCommand(
+        {
+          ...process.env,
+          CODEX_HOME: root,
+          API_TOKEN: secret,
+          FACTORY_AGENT_RUN_TIMEOUT_MS: scenario === "timeout" ? "500" : "5000",
+        },
+        undefined,
+        "standalone",
+        {
+          directory,
+          identity: { kind: "qa", attemptId: "attempt/startup" },
+          outputLastMessage: reply,
+        },
+      );
+
+      const script = `
+process.stdin.resume();
+const secret = process.env.API_TOKEN;
+process.stdout.write("tool output\\n" + secret.slice(0, 12));
+setImmediate(() => {
+  process.stdout.write(secret.slice(12) + "\\n" + Buffer.from(secret).toString("base64") + "\\n");
+  process.stderr.write(${JSON.stringify(authSecret)} + "\\n");
+  ${scenario === "overflow" ? 'process.stdout.write("x".repeat(2 * 1024 * 1024));' : ""}
+  ${scenario === "timeout" ? "setInterval(() => {}, 1000);" : scenario === "signal" ? 'process.kill(process.pid, "SIGTERM");' : `process.exitCode = ${scenario === "nonzero" ? 7 : 0};`}
+});`;
+
+      const result = command.run(
+        scenario === "spawn" ? join(root, "missing") : process.execPath,
+        ["-e", script],
+        "private prompt",
+      );
+
+      const settled = await result.then(
+        (success) => ({ success, failure: false }),
+        (error) => ({
+          success: false,
+          failure:
+            error instanceof Error &&
+            error.message ===
+              (scenario === "timeout"
+                ? "The named agent run timed out or was interrupted"
+                : "Local command could not start (ENOENT)"),
+        }),
+      );
+
+      expect(settled).toEqual({
+        success: scenario === "overflow" || scenario === "unsafe",
+        failure: scenario === "timeout" || scenario === "spawn",
+      });
+
+      if (scenario === "unsafe") {
+        // eslint-disable-next-line vitest/no-conditional-expect -- this table row has no safe bundle
+        await expect(readFile(join(root, "summary.json"))).rejects.toThrow("ENOENT");
+
+        return;
+      }
+
+      const summary = parseInvocationDiagnosticMetadata(
+        await readFile(join(directory, "summary.json"), "utf8"),
+      );
+
+      expect(summary.identity).toEqual({ kind: "qa", attemptId: "attempt/startup" });
+      expect(summary.finalReply).toBe("present");
+      expect(summary.timedOut).toBe(scenario === "timeout");
+      expect(summary.exitCode).toBe(
+        scenario === "nonzero" ? 7 : scenario === "overflow" ? 0 : null,
+      );
+      expect(summary.spawnError).toBe(scenario === "spawn" ? "ENOENT" : null);
+      expect(summary.stdout.truncated).toBe(scenario === "overflow" || scenario === "timeout");
+      const stdout = await readFile(join(directory, "stdout.log"), "utf8");
+      const stderr = await readFile(join(directory, "stderr.log"), "utf8");
+      // Boolean assertions avoid printing sensitive fixture output on regression.
+      expect(
+        stdout.includes(secret) ||
+          stdout.includes(Buffer.from(secret).toString("base64")) ||
+          stderr.includes(authSecret),
+      ).toBe(false);
+      expect(stdout.length <= 1024 * 1024).toBe(true);
+      expect((await stat(directory)).mode & 0o777).toBe(0o700);
+      expect((await stat(join(directory, "stdout.log"))).mode & 0o777).toBe(0o600);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  10_000,
+);
+
+it.each(["missing", "empty", "unsafe-auth", "managed-auth", "existing-log", "read"])(
+  "fails closed for diagnostic inputs while preserving execution: %s",
+  async (scenario) => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "agent-diagnostics-test-")));
+    const reply = join(root, "reply");
+    const directory = join(root, "bundle");
+    const secret = ["synthetic", "private", "credential"].join("-");
+
+    try {
+      if (scenario === "empty") {
+        await writeFile(reply, "");
+      }
+
+      if (scenario === "unsafe-auth") {
+        await symlink(reply, join(root, "auth.json"));
+      }
+
+      if (scenario === "managed-auth") {
+        await mkdir(join(root, "installed"), { mode: 0o700 });
+        await writeFile(
+          join(root, "installed", "auth.json"),
+          JSON.stringify({ access_token: secret }),
+        );
+        await symlink(join(root, "installed", "auth.json"), join(root, "auth.json"));
+      }
+
+      if (scenario === "existing-log") {
+        await mkdir(directory, { mode: 0o700 });
+        await symlink(reply, join(directory, "stdout.log"));
+        await writeFile(reply, "untouched");
+      }
+
+      const command = new LocalAgentCommand({ CODEX_HOME: root }, undefined, "managed-qa", {
+        directory,
+        identity: { kind: "conversation" },
+        outputLastMessage: reply,
+        credentialHome: scenario === "managed-auth" ? join(root, "installed") : undefined,
+      });
+
+      if (scenario === "read") {
+        // eslint-disable-next-line vitest/no-conditional-expect -- discovery row must prove no run diagnostics
+        expect(
+          await command.read(process.execPath, ["-e", 'process.stdout.write("discovery")'], {
+            maxBytes: 64,
+            timeoutMs: 1000,
+          }),
+        ).toBe("discovery");
+        // eslint-disable-next-line vitest/no-conditional-expect -- discovery row must prove no run diagnostics
+        await expect(stat(directory)).rejects.toThrow("ENOENT");
+
+        return;
+      }
+
+      expect(
+        await command.run(
+          process.execPath,
+          ["-e", `process.stdout.write(${JSON.stringify(secret)})`],
+          "",
+        ),
+      ).toBe(true);
+
+      const summary = parseInvocationDiagnosticMetadata(
+        await readFile(join(directory, "summary.json"), "utf8"),
+      );
+
+      expect(summary.finalReply).toBe(
+        scenario === "empty" ? "empty" : scenario === "existing-log" ? "present" : "missing",
+      );
+
+      expect(summary.diagnosticStatus).toBe(
+        scenario === "unsafe-auth"
+          ? "redaction-unavailable"
+          : scenario === "existing-log"
+            ? "write-failed"
+            : "complete",
+      );
+
+      const stdout =
+        scenario === "existing-log" ? "" : await readFile(join(directory, "stdout.log"), "utf8");
+
+      expect(scenario !== "unsafe-auth" || stdout.length === 0).toBe(true);
+      expect(scenario !== "managed-auth" || !stdout.includes(secret)).toBe(true);
+
+      const unchanged =
+        scenario !== "existing-log" || (await readFile(reply, "utf8")) === "untouched";
+
+      expect(unchanged).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it("redacts multiline credentials crossing the retained byte boundary", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "agent-diagnostics-test-")));
+  const secret = ["synthetic-part-one", "synthetic-part-two"].join("\n");
+
+  try {
+    const command = new LocalAgentCommand(
+      { CODEX_HOME: root, API_TOKEN: secret },
+      undefined,
+      "managed-qa",
+      { directory: join(root, "bundle"), identity: { kind: "qa" } },
+    );
+
+    expect(
+      await command.run(
+        process.execPath,
+        [
+          "-e",
+          `
+const prefix = "x".repeat(1048576 - 25) + "\\n";
+process.stdout.write(prefix + process.env.API_TOKEN + "\\n");
+`,
+        ],
+        "",
+      ),
+    ).toBe(true);
+    const stdout = await readFile(join(root, "bundle", "stdout.log"), "utf8");
+    expect(stdout.includes(secret.split("\n")[0])).toBe(false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("redacts escaped and encoded credential variants before private persistence", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "agent-diagnostics-test-")));
+  const secret = ['synthetic+"', "/credential"].join("");
+
+  const variants = [
+    encodeURIComponent(secret).replace(/%[0-9A-F]{2}/gu, (match) => match.toLowerCase()),
+    Buffer.from(secret).toString("base64").replace(/=+$/u, ""),
+    JSON.stringify(secret).slice(1, -1).replaceAll("/", "\\/"),
+  ];
+
+  try {
+    const command = new LocalAgentCommand(
+      { CODEX_HOME: root, API_TOKEN: secret },
+      undefined,
+      "managed-qa",
+      {
+        directory: join(root, "bundle"),
+        identity: { kind: "qa" },
+      },
+    );
+
+    expect(
+      await command.run(
+        process.execPath,
+        ["-e", `process.stdout.write(${JSON.stringify(variants.join("\n") + "\n")});`],
+        "",
+      ),
+    ).toBe(true);
+    const stdout = await readFile(join(root, "bundle", "stdout.log"), "utf8");
+
+    expect(variants.some((value) => stdout.includes(value))).toBe(false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("settles managed diagnostic pipes without killing surviving descendants", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "agent-diagnostics-test-")));
+  const pidFile = join(root, "pid");
+  let pid: number | undefined;
+
+  try {
+    const command = new LocalAgentCommand(
+      { CODEX_HOME: root, FACTORY_AGENT_RUN_TIMEOUT_MS: "500" },
+      undefined,
+      "managed-qa",
+      { directory: join(root, "bundle"), identity: { kind: "qa" } },
+    );
+
+    expect(
+      await command.run(
+        process.execPath,
+        [
+          "-e",
+          `
+const {spawn} = require("node:child_process");
+const child = spawn(process.execPath, ["-e", "process.send('ready'); setInterval(() => {}, 1000)"], {detached:true,stdio:["ignore",process.stdout,process.stderr,"ipc"]});
+require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+child.once("message", () => process.exit(0));
+`,
+        ],
+        "",
+      ),
+    ).toBe(true);
+    pid = Number(await readFile(pidFile, "utf8"));
+    const childPid = pid;
+
+    expect(() => process.kill(childPid, 0)).not.toThrow();
+
+    const summary = parseInvocationDiagnosticMetadata(
+      await readFile(join(root, "bundle", "summary.json"), "utf8"),
+    );
+
+    expect(summary.exitCode).toBe(0);
+    expect(summary.timedOut).toBe(false);
+    expect(summary.stdout.truncated).toBe(true);
+  } finally {
+    if (!pid) {
+      try {
+        pid = Number(await readFile(pidFile, "utf8"));
+      } catch {
+        /* never spawned */
+      }
+    }
+
+    if (pid) {
+      process.kill(-pid, "SIGKILL");
+    }
+
+    await rm(root, { recursive: true, force: true });
+  }
+}, 6000);
+
+it("retains metadata for synchronous spawn failures without exposing arguments", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "agent-diagnostics-test-")));
+
+  try {
+    const command = new LocalAgentCommand({ CODEX_HOME: root }, undefined, "managed-qa", {
+      directory: join(root, "bundle"),
+      identity: { kind: "qa" },
+    });
+
+    const failure = await command.run(process.execPath, ["\0private argument"], "").then(
+      () => false,
+      (error) =>
+        error instanceof Error && error.message === "Local command could not start (UNKNOWN)",
+    );
+
+    expect(failure).toBe(true);
+
+    const summary = parseInvocationDiagnosticMetadata(
+      await readFile(join(root, "bundle", "summary.json"), "utf8"),
+    );
+
+    expect(summary.spawnError).toBe("UNKNOWN");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 it("retains private temporary files when caller-owned process quiescence fails", async () => {
   let temporaryDirectory: string | undefined;

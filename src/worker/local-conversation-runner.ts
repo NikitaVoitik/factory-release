@@ -16,6 +16,8 @@ import { prepareAgentGuidance } from "./agent-guidance.ts";
 import { createProductWorkspaceResolver } from "./product-workspace-resolver.ts";
 import { codexPluginOverrides } from "./codex-plugin.ts";
 import { CodexRuntime } from "./codex-runtime.ts";
+import type { InvocationDiagnosticContext } from "./agent-invocation-diagnostics.ts";
+import { withInvocationDiagnostics } from "./invocation-diagnostic-storage.ts";
 import { LocalAgentCommand, withLocalAgentEnvironment } from "./local-agent-command.ts";
 
 const DEFAULT_RUN_ROOT = fileURLToPath(new URL("../../.factory-runs/", import.meta.url));
@@ -162,29 +164,31 @@ export async function executeConversationStart(
   const completed = await withLocalAgentEnvironment(
     environment,
     turn.runDirectory,
-    (agentEnvironment) => {
+    async (agentEnvironment) => {
+      const context = conversationDiagnostics(environment, input.conversationId, turn.replyPath);
+
       agentEnvironment.CODEX_HOME = turn.codexHome;
 
-      const codex = new CodexRuntime(
-        config.codex,
-        new LocalAgentCommand(agentEnvironment, workspace),
+      return withInvocationDiagnostics(context, environment, (diagnostics) =>
+        new CodexRuntime(
+          config.codex,
+          new LocalAgentCommand(agentEnvironment, workspace, "standalone", diagnostics),
+        ).run({
+          workspace,
+          prompt: [
+            instructions,
+            "",
+            "Respond to the message using the prepared workspace:",
+            "<message>",
+            input.message.trim(),
+            "</message>",
+            "",
+            "Keep any Git-backed work you want to retain on GitHub. Never save credentials or browser state.",
+          ].join("\n"),
+          outputLastMessage: turn.replyPath,
+          overrides: codexPluginOverrides(config.codex.plugins),
+        }),
       );
-
-      return codex.run({
-        workspace,
-        prompt: [
-          instructions,
-          "",
-          "Respond to the message using the prepared workspace:",
-          "<message>",
-          input.message.trim(),
-          "</message>",
-          "",
-          "Keep any Git-backed work you want to retain on GitHub. Never save credentials or browser state.",
-        ].join("\n"),
-        outputLastMessage: turn.replyPath,
-        overrides: codexPluginOverrides(config.codex.plugins),
-      });
     },
   );
 
@@ -328,27 +332,29 @@ export async function executeConversationResume(
   const completed = await withLocalAgentEnvironment(
     environment,
     turn.runDirectory,
-    (agentEnvironment) => {
+    async (agentEnvironment) => {
+      const context = conversationDiagnostics(environment, work.conversationId, turn.replyPath);
+
       agentEnvironment.CODEX_HOME = turn.codexHome;
 
-      const codex = new CodexRuntime(
-        config.codex,
-        new LocalAgentCommand(agentEnvironment, workspace),
+      return withInvocationDiagnostics(context, environment, (diagnostics) =>
+        new CodexRuntime(
+          config.codex,
+          new LocalAgentCommand(agentEnvironment, workspace, "standalone", diagnostics),
+        ).runResume(work.threadId, {
+          workspace,
+          prompt: [
+            instructions,
+            "Continue this conversation using the restored Codex session:",
+            "<message>",
+            work.message.trim(),
+            "</message>",
+            "Keep any Git-backed work you want to retain on GitHub.",
+          ].join("\n"),
+          outputLastMessage: turn.replyPath,
+          overrides: codexPluginOverrides(config.codex.plugins),
+        }),
       );
-
-      return codex.runResume(work.threadId, {
-        workspace,
-        prompt: [
-          instructions,
-          "Continue this conversation using the restored Codex session:",
-          "<message>",
-          work.message.trim(),
-          "</message>",
-          "Keep any Git-backed work you want to retain on GitHub.",
-        ].join("\n"),
-        outputLastMessage: turn.replyPath,
-        overrides: codexPluginOverrides(config.codex.plugins),
-      });
     },
   );
 
@@ -371,6 +377,25 @@ export async function executeConversationResume(
   );
 
   return { snapshot, reply, artifactPath: turn.replyPath };
+}
+
+function conversationDiagnostics(
+  environment: NodeJS.ProcessEnv,
+  conversationId: string,
+  replyPath: string,
+): InvocationDiagnosticContext {
+  const root = resolve(environment.FACTORY_AGENT_RUN_ROOT || DEFAULT_RUN_ROOT);
+  const diagnosticsRoot = join(root, "invocation-diagnostics");
+
+  return {
+    directory: join(diagnosticsRoot, `conversation-${randomUUID()}`),
+    identity: { kind: "conversation", conversationId },
+    outputLastMessage: replyPath,
+    // The per-turn CODEX_HOME deliberately symlinks installed authentication.
+    // Collect credentials from the installed home, never follow the turn's links.
+    credentialHome:
+      environment.CODEX_HOME ?? (environment.HOME ? join(environment.HOME, ".codex") : undefined),
+  };
 }
 
 function requireMessage(message: string): void {
