@@ -497,14 +497,20 @@ case "${1:-}" in
     [[ "$#" == 4 ]] || fail arguments
     image="$2"; mode="$3"; region="$4"
     immutable "$image" || fail immutable-image
-    [[ "$mode" == first-install || "$mode" == replace || "$mode" == qa-idle-stop-migration ]] || fail install-mode
+    [[ "$mode" == first-install || "$mode" == restore-host || "$mode" == replace || "$mode" == qa-idle-stop-migration ]] || fail install-mode
     [[ "$region" =~ ^[a-z]{2}(-gov)?-[a-z]+-[0-9]+$ ]] || fail region
     exec 9>/run/lock/factory-deployment.lock
     flock -n 9 || fail deployment-locked
     preflight
-    if [[ "$mode" == first-install ]]; then
-      [[ ! -e "$state/selected" && ! -e /var/lib/factory/factory.sqlite &&
+    if [[ "$mode" == first-install || "$mode" == restore-host ]]; then
+      [[ ! -e "$state/selected" &&
          ! -e /etc/systemd/system/"$service" ]] || fail existing-installation
+      if [[ "$mode" == first-install ]]; then
+        [[ ! -e /var/lib/factory/factory.sqlite ]] || fail existing-installation
+      else
+        [[ -f /var/lib/factory/factory.sqlite && ! -L /var/lib/factory/factory.sqlite ]] ||
+          fail restore-database-required
+      fi
       # Refuse a visible existing container before package/service changes; recheck
       # after starting Docker too, since a stopped daemon cannot reveal containers.
       if command -v docker >/dev/null; then
@@ -533,6 +539,12 @@ case "${1:-}" in
     worker_tls_check "$image"
     candidate_migrations="$(image_check "$image")"
     [[ "$candidate_migrations" =~ ^[0-9a-f]{64}$ ]] || fail image-migrations
+    if [[ "$mode" == restore-host ]]; then
+      # A lost host has no selected image or service. Reuse only an intact
+      # retained database with exactly this image's migration inventory. The
+      # read-only check runs before service installation or work admission.
+      database_check "$image" || fail restore-database-mismatch
+    fi
     if [[ -n "$previous" ]]; then
       if [[ "$mode" == qa-idle-stop-migration ]]; then
         # The candidate helper requires exactly versions 1..30 and the named 030

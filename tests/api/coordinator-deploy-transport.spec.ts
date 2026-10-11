@@ -30,6 +30,21 @@ test("deployment plan and rejected mutable images never contact SSM", async ({
   const plan = await execute(process.execPath, [...args, image, "--plan"], { env });
   expect(JSON.parse(plan.stdout)).toMatchObject({ plan: true, image, mode: "first-install" });
 
+  const restoreArgs = args.map((argument) =>
+    argument === "--first-install" ? "--restore-host" : argument,
+  );
+
+  const restorePlan = await execute(process.execPath, [...restoreArgs, image, "--plan"], { env });
+
+  expect(JSON.parse(restorePlan.stdout)).toMatchObject({ plan: true, image, mode: "restore-host" });
+  await Promise.all(
+    ["--first-install", "--replace"].map((conflictingMode) =>
+      expect(
+        execute(process.execPath, [...restoreArgs, image, conflictingMode, "--plan"], { env }),
+      ).rejects.toThrow("Choose exactly one"),
+    ),
+  );
+
   await Promise.all(
     ["factory:latest", `${image}\nsecret`].map((invalid) =>
       expect(execute(process.execPath, [...args, invalid], { env })).rejects.toThrow("immutable"),

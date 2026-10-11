@@ -48,6 +48,7 @@ test("factory host command switches SQLite safely and restores only a pre-admiss
     dependencyBootstrap: false,
     dependencyFailurePreservedActiveImage: false,
     firstInstallRefusedExisting: false,
+    retainedDatabaseRestoredOnFreshHost: false,
     migrationMismatchRefused: false,
     retainedAfterReplacement: false,
     preAdmissionFailureRestoredPrevious: false,
@@ -119,7 +120,7 @@ test("factory host command switches SQLite safely and restores only a pre-admiss
 
     const incompatible = await publish(
       "incompatible",
-      'USER root\nRUN echo "-- incompatible" >> src/persistence/migrations/001_initial.sql\nUSER node',
+      "USER root\nRUN mv src/persistence/migrations/001_initial.sql src/persistence/migrations/001_incompatible.sql && sed -i s/001_initial.sql/001_incompatible.sql/ src/persistence/database.ts\nUSER node",
     );
 
     const unhealthy = await publish("unhealthy", 'CMD ["node","-e","process.exit(1)"]');
@@ -313,6 +314,42 @@ test("factory host command switches SQLite safely and restores only a pre-admiss
         ),
       ),
     );
+
+    // Simulate a lost host: discard service/selection metadata, retaining the
+    // actual SQLite volume and its synthetic task. Restoration must validate
+    // that database before installing a service or admitting any work.
+    await host("systemctl", "stop", "factory-coordinator.service");
+    await host(
+      "rm",
+      "/etc/factory/deployment/selected",
+      "/etc/factory/deployment/stage",
+      "/etc/systemd/system/factory-coordinator.service",
+    );
+    await expect(deploy(good, "first-install")).rejects.toThrow("existing-installation");
+    await host("mv", "/var/lib/factory/factory.sqlite", "/var/lib/factory/retained.sqlite");
+    await expect(deploy(good, "restore-host")).rejects.toThrow("restore-database-required");
+    await host("mv", "/var/lib/factory/retained.sqlite", "/var/lib/factory/factory.sqlite");
+    await expect(deploy(incompatible, "restore-host")).rejects.toThrow("restore-database-mismatch");
+    await host("test", "!", "-e", "/etc/systemd/system/factory-coordinator.service");
+    await host("test", "!", "-e", "/etc/factory/deployment/selected");
+    await deploy(good, "restore-host");
+    await startupSettled();
+    expect(
+      v.parse(
+        v.object({ id: v.pipe(v.string(), v.uuid()) }),
+        JSON.parse(
+          await docker(
+            "exec",
+            coordinator,
+            "node",
+            "-e",
+            `const r=await fetch("http://127.0.0.1:3210/tasks/${task.id}");if(r.status!==200)process.exit(1);console.log(JSON.stringify((await r.json()).task));`,
+          ),
+        ),
+      ).id,
+    ).toBe(task.id);
+    await expect(deploy(good, "restore-host")).rejects.toThrow("existing-installation");
+    receipt.retainedDatabaseRestoredOnFreshHost = true;
 
     await expect(deploy(good, "first-install")).rejects.toThrow();
     await expect(deploy(incompatible, "replace")).rejects.toThrow();
