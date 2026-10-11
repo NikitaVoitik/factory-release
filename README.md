@@ -223,6 +223,8 @@ requires the EC2 session worker. See [startup validation](src/api/main.ts),
   3001/API 3000. Use the supplied private credential bridge for authenticated checks;
   `PLAYWRIGHT_MCP_SECRETS_FILE` supplies a private file path, never secret values in
   prompts. Product-specific setup remains in each product repository.
+  [Private QA server env](docs/qa-server-env.md) documents the optional root-only
+  S3 copy for local backend setup and its shared-role isolation limit.
 
 [.env.example](.env.example) lists common settings. The complete validation lives in
 [API startup](src/api/main.ts), [configuration values](src/config-values.ts),

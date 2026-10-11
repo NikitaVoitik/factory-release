@@ -155,6 +155,8 @@ def sync(config, startup):
         "--runtime-user", str(config["uid"]), "--tls-dir", config["tls_dir"],
         "--tls-ca-sha256", config["tls_ca_sha256"],
     ]
+    if config.get("qa_server_env_download", False):
+        command.append("--qa-server-env")
     # Credential failures are fatal; diagnostics may contain private data.
     startup["stage"] = "credential_download"
     subprocess.run(command, env=clean, check=True, stdout=subprocess.DEVNULL,
