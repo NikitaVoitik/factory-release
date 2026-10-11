@@ -43,10 +43,11 @@ reusable-worker-main as USER. One supervisor per boot; serialized invocation
 leases; Restart=no. Coordinator verifies cleanup, then stops EC2 after
 FACTORY_QA_WORKER_IDLE_TIMEOUT_MS (coordinator env, default 120000).
 Credentials sync once per boot; the attempted fence and Restart=no still apply.
---download-qa-server-env opts in to copying qa-env/server.env at boot into
-/etc/factory-private/qa-env/server.env, root:root0600 with a root:root0700 parent.
-Publish the object first: missing/invalid downloads fail startup before a lease.
-The file is not sourced or passed to agents. Local permissions hide it from the
+--download-qa-envs opts in to copying the client, server, parser and social-data-
+package envs at boot into /etc/factory-private/qa-env/REPOSITORY.env,
+root:root0600 with a root:root0700 parent. Publish all four objects first:
+missing/invalid downloads fail startup before a lease.
+The files are not sourced or passed to agents. Local permissions hide them from the
 worker UID; agents sharing the instance role could still download it from S3.
 There is no separate warm/one-shot lifecycle. Failure never acknowledges cleanup.
 systemctl stop is emergency process termination, NOT verified cleanup. Never
@@ -183,7 +184,7 @@ def main():
     parser.add_argument("--tls-dir", default="/etc/factory/tls")
     parser.add_argument("--tls-ca-sha256", required=True)
     parser.add_argument("--enable", action="store_true")
-    parser.add_argument("--download-qa-server-env", dest="qa_server_env_download", action="store_true")
+    parser.add_argument("--download-qa-envs", dest="qa_envs_download", action="store_true")
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise ValueError("Service installation requires root")

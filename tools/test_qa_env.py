@@ -28,7 +28,10 @@ KEY = "qa-env/server.env"
 
 class QaEnvValidation(unittest.TestCase):
     def test_preserves_dotenv_bytes_without_interpretation(self):
-        self.assertEqual(credentials.validate(KEY, PAYLOAD), PAYLOAD)
+        for key in ("qa-env/client.env", "qa-env/server.env", "qa-env/parser.env",
+                    "qa-env/social-data-package.env", "operator-env/factory.env"):
+            with self.subTest(key=key):
+                self.assertEqual(credentials.validate(key, PAYLOAD), PAYLOAD)
 
     def test_invalid_data_has_payload_independent_errors(self):
         for payload in (b"", b"bad\0secret", b"\xffsecret", b"x" * (credentials.LIMIT + 1)):
@@ -48,12 +51,13 @@ class QaEnvDownload(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.root.chmod(0o755)
         self.destination = self.root / "qa-env" / "server.env"
-        self.args = argparse.Namespace(account_id="123456789012", region="eu-west-1", profile=None)
+        self.args = argparse.Namespace(account_id="123456789012", region="eu-west-1", profile=None,
+                                       repository="server")
         self.requests = []
         self.payload = PAYLOAD
         self.fail = False
         self.addCleanup(patch.stopall)
-        patch.object(credentials, "QA_SERVER_ENV", self.destination).start()
+        patch.object(credentials, "QA_ENV_DIRECTORY", self.destination.parent).start()
         patch.object(credentials, "check_target", self.target).start()
         patch.object(credentials, "aws", self.provider).start()
 
@@ -65,7 +69,7 @@ class QaEnvDownload(unittest.TestCase):
         if self.fail:
             raise credentials.CredentialError("Provider/tool operation failed.")
         self.assertEqual(command[:2], ("s3api", "get-object"))
-        self.assertEqual(command[command.index("--key") + 1], KEY)
+        self.assertEqual(command[command.index("--key") + 1], "qa-env/" + self.args.repository + ".env")
         self.assertEqual(command[command.index("--expected-bucket-owner") + 1], self.args.account_id)
         Path(command[-1]).write_bytes(self.payload)
         return b"{}"
@@ -77,6 +81,11 @@ class QaEnvDownload(unittest.TestCase):
         self.assertNotIn("synthetic-qa-secret", output.getvalue())
 
     def test_download_is_root_only_and_replacement_is_atomic(self):
+        for repository in ("client", "parser", "social-data-package"):
+            self.args.repository = repository
+            self.download()
+            self.assertEqual((self.destination.parent / (repository + ".env")).read_bytes(), PAYLOAD)
+        self.args.repository = "server"
         self.download()
         self.assertEqual(self.destination.read_bytes(), PAYLOAD)
         for path, mode in ((self.destination.parent, 0o700), (self.destination, 0o600)):
@@ -93,8 +102,9 @@ class QaEnvDownload(unittest.TestCase):
         self.payload = b"DB_PASS=replacement-synthetic\n"
         self.download()
         self.assertEqual(self.destination.read_bytes(), self.payload)
-        self.assertEqual(len(self.requests), 2)
-        self.assertEqual(list(self.destination.parent.iterdir()), [self.destination])
+        self.assertEqual(len(self.requests), 5)
+        self.assertEqual(sorted(p.name for p in self.destination.parent.iterdir()),
+                         ["client.env", "parser.env", "server.env", "social-data-package.env"])
 
     def test_failed_download_preserves_previous_installation(self):
         self.download()
@@ -142,6 +152,14 @@ class QaEnvDownload(unittest.TestCase):
         with patch.object(os, "geteuid", return_value=65534):
             with self.assertRaises(credentials.CredentialError):
                 self.download()
+        self.assertEqual(self.requests, [])
+
+    def test_operator_backup_and_traversal_are_not_qa_downloads(self):
+        for repository in ("factory", "../server", "server/other"):
+            with self.subTest(repository=repository):
+                self.args.repository = repository
+                with self.assertRaises(credentials.CredentialError):
+                    self.download()
         self.assertEqual(self.requests, [])
 
 

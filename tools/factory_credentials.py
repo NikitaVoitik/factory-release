@@ -18,11 +18,12 @@ outside source/workspace/evidence/Git directories. The latter is dotenv data wit
 exactly PRODUCT_STAGING_QA_EMAIL and PRODUCT_STAGING_QA_PASSWORD, never shell code.
 Workers install it beside runtime.env; no manual secrets-file path is required.
 
-qa-env/server.env is an operator-maintained product dotenv file. Optional worker
---qa-server-env downloads and standalone download-qa-env install it root:root0600
+qa-env/REPOSITORY.env files are operator-maintained product dotenv files. Optional
+worker --qa-envs and standalone download-qa-env install them root:root0600
 under /etc/factory-private/qa-env (root:root0700). It is never sourced, merged into
 the worker environment, or copied into a checkout. This protects the local file;
 the shared EC2 role is not an isolation boundary against agents fetching S3 again.
+operator-env/factory.env is a backup only; runtime roles are denied that prefix.
 
 Every downloaded payload is validated before local replacement. Replacement is
 atomic per file, NOT across a set: stop runtimes before changing credentials/TLS.
@@ -48,13 +49,15 @@ import time
 from pathlib import Path
 
 LIMIT = 128 * 1024
+QA_REPOSITORIES = ("client", "server", "parser", "social-data-package")
+QA_ENV_OBJECTS = tuple("qa-env/" + repository + ".env" for repository in QA_REPOSITORIES)
 OBJECTS = (
     "codex/auth.json", "github/token", "coordinator/runtime.env",
     "worker/codex-config.toml", "worker/playwright-secrets.env",
     "worker/runtime.env", "tls/coordinator.crt", "tls/coordinator.key", "tls/ca.crt",
-    "qa-env/server.env",
-)
-QA_SERVER_ENV = Path("/etc/factory-private/qa-env/server.env")
+    "operator-env/factory.env",
+) + QA_ENV_OBJECTS
+QA_ENV_DIRECTORY = Path("/etc/factory-private/qa-env")
 TLS_NAMES = {
     "tls/coordinator.crt": "server.cert.pem",
     "tls/coordinator.key": "server.key.pem",
@@ -404,13 +407,13 @@ def install(path, data, uid, gid, mode, *, dir_uid, dir_gid, dir_mode, preserve_
 def download(args):
     require(os.geteuid() == 0, "Credential downloads require root for private runtime-user installation.")
     uid, gid = runtime_identity(args.runtime_user)
-    qa_env = getattr(args, "qa_server_env", False)
-    require(not qa_env or args.consumer == "worker", "QA server env is a worker-only download.")
+    qa_env = getattr(args, "qa_envs", False)
+    require(not qa_env or args.consumer == "worker", "QA envs are worker-only downloads.")
     paths = [private_path(value) for value in (args.runtime_env, args.codex_dir, args.github_dir, args.tls_dir)]
     if args.consumer == "worker":
         paths.append(paths[0].parent / "playwright-secrets.env")
     if qa_env:
-        paths.append(QA_SERVER_ENV)
+        paths.extend(QA_ENV_DIRECTORY / (repository + ".env") for repository in QA_REPOSITORIES)
     require(all(a != b and a not in b.parents and b not in a.parents
                 for i, a in enumerate(paths) for b in paths[i + 1:]), "Credential destination paths must be separate, nonoverlapping locations.")
     require(args.tls_dir == "/etc/factory/tls", "TLS installation is pinned to /etc/factory/tls.")
@@ -427,7 +430,7 @@ def download(args):
     else:
         keys += ["worker/codex-config.toml", "worker/playwright-secrets.env"]
     if qa_env:
-        keys.append("qa-env/server.env")
+        keys.extend(QA_ENV_OBJECTS)
     check_target(args)
     with tempfile.TemporaryDirectory(prefix="factory-credentials-", dir=temporary_root()) as temp:
         payloads = {}
@@ -450,8 +453,9 @@ def download(args):
             if args.consumer == "coordinator" else tls_directory == "/etc/factory/tls"
         ), "TLS installer returned an invalid receipt.")
         if qa_env:
-            install(QA_SERVER_ENV, payloads["qa-env/server.env"], 0, 0, 0o600,
-                    dir_uid=0, dir_gid=0, dir_mode=0o700)
+            for repository, key in zip(QA_REPOSITORIES, QA_ENV_OBJECTS):
+                install(QA_ENV_DIRECTORY / (repository + ".env"), payloads[key], 0, 0, 0o600,
+                        dir_uid=0, dir_gid=0, dir_mode=0o700)
         env, codex, github, _tls = paths[:4]
         install(env, payloads[f"{args.consumer}/runtime.env"], 0, 0, 0o600, dir_uid=0, dir_gid=0, dir_mode=0o700, preserve_parent=True)
         install(codex / "auth.json", payloads["codex/auth.json"], uid, gid, 0o600, dir_uid=uid, dir_gid=gid, dir_mode=0o700)
@@ -470,16 +474,18 @@ def download(args):
 def download_qa_env(args):
     """Explicit root-only single-object sync, independent of login/TLS refreshes."""
     require(os.geteuid() == 0, "QA env downloads require root.")
+    require(args.repository in QA_REPOSITORIES, "Unsupported QA repository.")
+    key = "qa-env/" + args.repository + ".env"
     check_target(args)
     with tempfile.TemporaryDirectory(prefix="factory-qa-env-", dir=temporary_root()) as temp:
         target = Path(temp) / "payload"
         aws(args, "s3api", "get-object", "--bucket", args.bucket,
-            "--key", "qa-env/server.env", "--expected-bucket-owner", args.account_id,
+            "--key", key, "--expected-bucket-owner", args.account_id,
             "--range", f"bytes=0-{LIMIT}", str(target))
-        payload = validate("qa-env/server.env", read_private(str(target)))
-        install(QA_SERVER_ENV, payload, 0, 0, 0o600,
+        payload = validate(key, read_private(str(target)))
+        install(QA_ENV_DIRECTORY / (args.repository + ".env"), payload, 0, 0, 0o600,
                 dir_uid=0, dir_gid=0, dir_mode=0o700)
-    print("QA server env installed privately; no agent environment settings changed.")
+    print("QA env installed privately; no agent environment settings changed.")
 
 
 def main():
@@ -506,7 +512,9 @@ def main():
             child.add_argument("--tls-hostname")
             child.add_argument("--tls-ca-sha256", help="Worker trust pin, delivered out-of-band; never derive it from the download")
             child.add_argument("--runtime-user", required=True)
-            child.add_argument("--qa-server-env", action="store_true", help="Also install qa-env/server.env root-only; worker consumer only. Missing/invalid objects fail startup.")
+            child.add_argument("--qa-envs", action="store_true", help="Also install the four product QA envs root-only; worker consumer only. Missing/invalid objects fail startup.")
+        else:
+            child.add_argument("--repository", choices=QA_REPOSITORIES, default="server")
     args = parser.parse_args()
     os.umask(0o077)
     try:
