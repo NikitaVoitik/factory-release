@@ -438,6 +438,13 @@ async function mountedProfile(repo: Repository, values: Env): Promise<void> {
     mode: repo === "client" ? 0o444 : 0o600,
     flag: "wx",
   });
+
+  if (repo === "client") {
+    // The root service uses umask 0077. Set the sanitized profile's final
+    // permissions explicitly before exposing its read-only workspace mount.
+    await fs.chmod(source, 0o444);
+  }
+
   await mountedFile(repo, source);
   current().profiles[repo] = { source, values };
 }

@@ -65,9 +65,11 @@ class QaAppRuntimeContract(unittest.TestCase):
         }))
         self.config.chmod(0o600)
         self.log = (self.root / "service.log").open("wb")
+        # Match the installed root service's private umask: the sanitized client
+        # env must remain readable while backend snapshots stay private.
         self.service = subprocess.Popen(
             [shutil.which("node"), str(ROOT / "tools/qa-app-runtime.ts"), str(self.config)],
-            stdout=self.log, stderr=self.log,
+            stdout=self.log, stderr=self.log, umask=0o077,
         )
         deadline = time.monotonic() + 10
         while not self.socket.exists():
@@ -134,7 +136,7 @@ class QaAppRuntimeContract(unittest.TestCase):
             "console.log(JSON.stringify({url:process.env.BACKEND_URL,"
             "privateMissing:process.env.PRODUCT_STAGING_QA_PASSWORD===undefined}));",
         )
-        self.assertEqual(cli.returncode, 0)
+        self.assertEqual(cli.returncode, 0, cli.stderr)
         self.assertEqual(json.loads(cli.stdout), {"url": "https://api.staging.example.com", "privateMissing": True})
         self.assertFalse(self.request(action="run", runId=self.run_id, repository="server",
                                       command=["node", "-e", "process.exit(0)"])["ok"])
