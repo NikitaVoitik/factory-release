@@ -19,6 +19,7 @@ import {
 } from "./qa-report.ts";
 import { knownSensitiveValues, redactReport, type FinalizedQaArtifacts } from "./qa-artifacts.ts";
 import { stopQaProcessGroupMembers } from "./qa-process-cleanup.ts";
+import { verifyQaAppRuntimeCleanup } from "./qa-app-runtime.ts";
 import { uploadQaS3Evidence } from "./qa-s3-evidence.ts";
 import { fetchWorkOrder, WORK_ORDER_BOOTSTRAP_SCHEMA } from "./work-order-input.ts";
 
@@ -72,6 +73,7 @@ export async function runQaWorker(
 
   try {
     await (dependencies.quiesce ?? stopQaProcessGroupMembers)();
+    await verifyQaAppRuntimeCleanup();
   } catch {
     quiescenceFailed = true;
     await (dependencies.removeArtifacts ?? removeArtifactDirectory)(input.artifactDirectory).catch(

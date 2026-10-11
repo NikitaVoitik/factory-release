@@ -224,7 +224,11 @@ requires the EC2 session worker. See [startup validation](src/api/main.ts),
   `PLAYWRIGHT_MCP_SECRETS_FILE` supplies a private file path, never secret values in
   prompts. Product-specific setup remains in each product repository.
   [Private QA repository envs](docs/qa-server-env.md) documents the optional root-only
-  S3 copy for local backend setup and its shared-role isolation limit.
+  S3 snapshots, fixed client profiles and private startup helper. With
+  `--qa-app-runtime` installed on an idle worker, Factory prepares pgvector
+  PostgreSQL and Redis for local-backend QA; the agent chooses migrations,
+  seeds, builds and app commands. The same document explains the shared-role
+  isolation limit and the separate deployment step.
 
 [.env.example](.env.example) lists common settings. The complete validation lives in
 [API startup](src/api/main.ts), [configuration values](src/config-values.ts),

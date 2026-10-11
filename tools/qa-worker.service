@@ -2,6 +2,7 @@
 Description=Factory native QA supervisor (one supervisor per boot)
 Wants=network-online.target
 After=network-online.target
+@APP_DEPENDENCY@
 
 [Service]
 Type=exec
@@ -21,7 +22,7 @@ LimitCORE=0
 StandardOutput=null
 StandardError=journal
 # Native host networking: IMDSv2 works with hop=1. Do not use PrivateNetwork,
-# Docker or restrictions that break Chromium sandboxing.
+# a container for the QA agent, or restrictions that break Chromium sandboxing.
 
 [Install]
 WantedBy=multi-user.target

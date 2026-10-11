@@ -1,0 +1,987 @@
+#!/usr/bin/env node
+// Root-owned service. Only this process reads S3 env snapshots or talks to Docker.
+import fs from "node:fs/promises";
+import path from "node:path";
+import net from "node:net";
+import http from "node:http";
+import { parse } from "dotenv";
+import * as v from "valibot";
+import { randomBytes, randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
+
+const MANAGED = "product.factory.qa-runtime";
+
+const RUN = "product.factory.qa-run";
+
+const REPOSITORIES = ["client", "server", "parser", "social-data-package"] as const;
+
+const IMAGES = {
+  postgres: "pgvector/pgvector:0.8.1-pg17",
+  redis: "redis:7.4.2-bookworm",
+  client: "node:22.21.1-bookworm",
+  server: "node:22.21.1-bookworm",
+  parser: "node:24.10.0-bookworm",
+  "social-data-package": "node:22.21.1-bookworm",
+};
+
+const LIMIT = 4 * 1024 * 1024;
+
+const CONFIG_SCHEMA = v.object({
+  uid: v.number(),
+  gid: v.number(),
+  workspaceRoot: v.string(),
+  baseRoot: v.string(),
+  stateRoot: v.string(),
+  socket: v.string(),
+  stagingApiUrl: v.optional(v.string()),
+});
+
+const PREPARE_SCHEMA = v.strictObject({
+  action: v.literal("prepare"),
+  runId: v.string(),
+  ownerPid: v.number(),
+  workspace: v.string(),
+  client: v.literal("local"),
+  backend: v.picklist(["local", "staging"]),
+  webUrl: v.string(),
+  apiUrl: v.string(),
+});
+
+const REQUEST_SCHEMA = v.union([
+  PREPARE_SCHEMA,
+  v.strictObject({ action: v.literal("release"), runId: v.string() }),
+  v.strictObject({ action: v.literal("status") }),
+  v.strictObject({
+    action: v.picklist(["run", "start"]),
+    runId: v.string(),
+    repository: v.picklist(REPOSITORIES),
+    command: v.array(v.string()),
+  }),
+  v.strictObject({
+    action: v.literal("logs"),
+    runId: v.string(),
+    repository: v.picklist(REPOSITORIES),
+    jobId: v.string(),
+  }),
+  v.strictObject({
+    action: v.literal("stop"),
+    runId: v.string(),
+    repository: v.picklist(REPOSITORIES),
+  }),
+]);
+
+const CLEANUP_SCHEMA = v.strictObject({
+  id: v.string(),
+  directory: v.string(),
+  mounts: v.array(v.string()),
+});
+
+type Repository = (typeof REPOSITORIES)[number];
+
+type Env = { [key: string]: string };
+
+type Configuration = v.InferOutput<typeof CONFIG_SCHEMA>;
+
+type RuntimeRequest = v.InferOutput<typeof REQUEST_SCHEMA>;
+
+type PrepareRequest = v.InferOutput<typeof PREPARE_SCHEMA>;
+
+type CleanupState = v.InferOutput<typeof CLEANUP_SCHEMA>;
+
+type DockerHost = {
+  Mounts?: { Type: "bind" | "volume"; Source: string; Target: string; ReadOnly?: boolean }[];
+  CapDrop?: string[];
+  CapAdd?: string[];
+  SecurityOpt?: string[];
+  Memory?: number;
+  PidsLimit?: number;
+  PortBindings?: { [port: string]: { HostIp: string; HostPort: string }[] };
+};
+
+type ContainerOptions = {
+  host?: DockerHost;
+  container?: {
+    WorkingDir: string;
+    Cmd: string[];
+    ExposedPorts?: { [port: string]: Record<string, never> };
+  };
+};
+
+type DockerBody = {
+  Image: string;
+  Env: string[];
+  Labels: { [label: string]: string };
+  HostConfig: DockerHost & { NetworkMode: string; LogConfig: { Type: string } };
+  WorkingDir?: string;
+  Cmd?: string[];
+  ExposedPorts?: { [port: string]: Record<string, never> };
+};
+
+type CommandResult = { exitCode: number; output: string };
+
+type RuntimeResult =
+  | CommandResult
+  | { cleaned: boolean }
+  | { stopped: boolean }
+  | { jobId: string }
+  | {
+      runId: string;
+      dependencies: string[];
+      clientProfile: string;
+      webUrl: string;
+      apiUrl: string;
+    };
+
+type ActiveState = CleanupState & {
+  workspace: string;
+  ownerPid: number;
+  startTime: string;
+  created: number;
+  profiles: Partial<Record<Repository, { source: string; values: Env }>>;
+  apps: Partial<Record<Repository, string>>;
+  jobs: { [id: string]: { repository: Repository; log: string } };
+  secrets: string[];
+  network: string;
+  backend: "local" | "staging";
+  webPort: string;
+  apiPort: string;
+  abort: AbortController;
+};
+
+let config: Configuration;
+
+let active: ActiveState | undefined;
+
+let server: net.Server;
+
+function current(): ActiveState {
+  assert(active !== undefined);
+
+  return active;
+}
+
+let serial = Promise.resolve();
+
+function assert(condition: boolean): asserts condition {
+  if (!condition) {
+    throw new Error("Invalid runtime request or host preparation");
+  }
+}
+
+async function rootPath(value: string): Promise<string> {
+  assert(path.isAbsolute(value) && path.normalize(value) === value);
+
+  for (let ancestor = value; ; ancestor = path.dirname(ancestor)) {
+    // Ancestor validation is ordered before using the privileged path.
+    // oxlint-disable-next-line eslint/no-await-in-loop
+    const info = await fs.lstat(ancestor);
+    assert(!info.isSymbolicLink() && info.uid === 0 && !(info.mode & 0o022));
+
+    if (ancestor === "/") {
+      break;
+    }
+  }
+
+  return value;
+}
+
+async function command(
+  args: string[],
+  timeout = 120000,
+  signal?: AbortSignal,
+): Promise<CommandResult> {
+  return await new Promise<CommandResult>((resolve, reject) => {
+    const child = spawn(args[0], args.slice(1), {
+      env: { PATH: "/usr/local/bin:/usr/bin:/bin", LANG: "C.UTF-8" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const chunks: Buffer[] = [];
+    let size = 0;
+    const timer = setTimeout(() => child.kill("SIGKILL"), timeout);
+    const abort = () => child.kill("SIGKILL");
+    signal?.addEventListener("abort", abort, { once: true });
+
+    if (signal?.aborted) {
+      abort();
+    }
+
+    for (const stream of [child.stdout, child.stderr]) {
+      stream.on("data", (chunk: Buffer) => {
+        size += chunk.length;
+
+        if (size > LIMIT) {
+          child.kill("SIGKILL");
+        } else {
+          chunks.push(chunk);
+        }
+      });
+    }
+
+    child.on("error", reject);
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+
+      if (size > LIMIT) {
+        reject(new Error("Command output limit exceeded"));
+      } else {
+        resolve({ exitCode: code ?? 124, output: Buffer.concat(chunks).toString("utf8") });
+      }
+    });
+  });
+}
+
+async function checked(args: string[], timeout?: number): Promise<string> {
+  const result = await command(args, timeout);
+  assert(result.exitCode === 0);
+
+  return result.output.trim();
+}
+
+// Env is JSON in the root-only socket request, never an argument or CLI env file.
+async function dockerCreate(name: string, body: DockerBody): Promise<void> {
+  const bytes = JSON.stringify(body);
+  await new Promise<void>((resolve, reject) => {
+    const request = http.request(
+      {
+        socketPath: "/var/run/docker.sock",
+        method: "POST",
+        path: "/v1.44/containers/create?name=" + encodeURIComponent(name),
+        headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(bytes) },
+      },
+      (response) => {
+        response.resume();
+        response.on("end", () =>
+          response.statusCode === 201 ? resolve() : reject(new Error("Container creation failed")),
+        );
+      },
+    );
+
+    request.setTimeout(60000, () => request.destroy(new Error("Docker deadline exceeded")));
+    request.on("error", reject);
+    request.end(bytes);
+  });
+}
+
+async function owner(pid: number): Promise<string> {
+  assert(Number.isSafeInteger(pid) && pid > 1);
+  const info = await fs.stat(`/proc/${pid}`);
+  assert(info.uid === config.uid || info.uid === 0);
+  const value = await fs.readFile(`/proc/${pid}/stat`, "utf8");
+
+  return value.slice(value.lastIndexOf(")") + 2).split(" ")[19];
+}
+
+async function workspace(value: string): Promise<string> {
+  const rootInfo = await fs.lstat(config.workspaceRoot);
+  assert(
+    rootInfo.isDirectory() &&
+      !rootInfo.isSymbolicLink() &&
+      rootInfo.uid === config.uid &&
+      !(rootInfo.mode & 0o022),
+  );
+  assert(value.startsWith(config.workspaceRoot + "/"));
+  assert((await fs.realpath(value)) === value);
+
+  for (let ancestor = value; ancestor !== config.workspaceRoot; ancestor = path.dirname(ancestor)) {
+    assert(ancestor.startsWith(config.workspaceRoot + "/"));
+    // oxlint-disable-next-line eslint/no-await-in-loop -- validate before traversing further
+    const info = await fs.lstat(ancestor);
+    assert(
+      info.isDirectory() &&
+        !info.isSymbolicLink() &&
+        info.uid === config.uid &&
+        !(info.mode & 0o022),
+    );
+  }
+
+  await Promise.all(
+    REPOSITORIES.map(async (repo) => {
+      const info = await fs.lstat(path.join(value, repo));
+      assert(
+        info.isDirectory() &&
+          !info.isSymbolicLink() &&
+          info.uid === config.uid &&
+          !(info.mode & 0o022),
+      );
+
+      // Refuse existing envs rather than overwriting candidate files or following links.
+      try {
+        await fs.lstat(path.join(value, repo, ".env"));
+        throw new Error("Existing env");
+      } catch (error) {
+        assert(error instanceof Error && "code" in error && error.code === "ENOENT");
+      }
+    }),
+  );
+
+  return value;
+}
+
+function endpoint(value: string, local: boolean): URL {
+  const url = new URL(value);
+  assert(
+    ["http:", "https:"].includes(url.protocol) &&
+      !url.username &&
+      !url.password &&
+      !url.search &&
+      !url.hash,
+  );
+
+  if (local) {
+    assert(
+      url.protocol === "http:" &&
+        url.hostname === "127.0.0.1" &&
+        Number(url.port) > 1024 &&
+        url.pathname === "/",
+    );
+  }
+
+  return url;
+}
+
+async function base(repo: Repository): Promise<Env> {
+  const file = await rootPath(path.join(config.baseRoot, repo + ".env"));
+  const info = await fs.stat(file);
+  assert(
+    info.isFile() &&
+      info.nlink === 1 &&
+      (info.mode & 0o777) === 0o600 &&
+      info.size > 0 &&
+      info.size <= 131072,
+  );
+  const bytes = await fs.readFile(file);
+  assert(!bytes.includes(0));
+  const values = parse(bytes);
+  assert(Object.keys(values).length > 0);
+
+  return values;
+}
+
+function clientProfile(
+  values: Env,
+  webUrl: string,
+  apiUrl: string,
+  backendUrl: string,
+  mode: string,
+) {
+  const safe = Object.fromEntries(
+    Object.entries(values).filter(
+      ([key]) =>
+        key.startsWith("NEXT_PUBLIC_") && !/(PASSWORD|SECRET|TOKEN|API_KEY|PRIVATE_KEY)/u.test(key),
+    ),
+  );
+
+  return {
+    ...safe,
+    ENVIRONMENT: mode,
+    NEXT_PUBLIC_ENVIRONMENT: mode,
+    BACKEND_URL: backendUrl,
+    NEXT_PUBLIC_BACKEND_URL: apiUrl,
+    NEXT_PUBLIC_API_URL: "/api/proxy",
+    NEXT_PUBLIC_APP_URL: webUrl,
+  };
+}
+
+function serialize(values: Env): string {
+  return (
+    Object.entries(values)
+      .map(([key, value]) => {
+        assert(/^[A-Z][A-Z0-9_]*$/u.test(key));
+
+        if (/^[A-Za-z0-9_./:@%+-]*$/u.test(value)) {
+          return key + "=" + value;
+        }
+
+        for (const quote of ["'", "`", '"']) {
+          const encoded = `${key}=${quote}${value}${quote}`;
+
+          if (parse(encoded)[key] === value) {
+            return encoded;
+          }
+        }
+
+        throw new Error("Env value cannot be preserved by dotenv serialization");
+      })
+      .join("\n") + "\n"
+  );
+}
+
+function redact(value: string): string {
+  let output = value;
+
+  for (const secret of current().secrets.toSorted((a, b) => b.length - a.length)) {
+    output = output.split(secret).join("[REDACTED]");
+  }
+
+  return output.replace(/(Bearer\s+)[A-Za-z0-9._-]+/giu, "$1[REDACTED]");
+}
+
+async function persist() {
+  // Only cleanup coordinates are durable; env content is confined to private profiles.
+  await fs.writeFile(
+    path.join(config.stateRoot, "active.json"),
+    JSON.stringify({
+      id: current().id,
+      directory: current().directory,
+      mounts: current().mounts,
+    }),
+    { mode: 0o600 },
+  );
+}
+
+async function mountedProfile(repo: Repository, values: Env): Promise<void> {
+  const source = path.join(current().directory, repo + ".env");
+  await fs.writeFile(source, serialize(values), {
+    mode: repo === "client" ? 0o444 : 0o600,
+    flag: "wx",
+  });
+  await mountedFile(repo, source);
+  current().profiles[repo] = { source, values };
+}
+
+async function mountedFile(repo: Repository, source: string): Promise<void> {
+  const target = path.join(current().workspace, repo, ".env");
+  // Record the target before allocation, including empty mountpoint placeholders.
+  current().mounts.push(target);
+  await persist();
+  await fs.writeFile(target, "", { mode: 0o600, flag: "wx" });
+  await checked(["mount", "--bind", source, target]);
+  await checked(["mount", "-o", "remount,bind,ro", target]);
+}
+
+async function create(
+  name: string,
+  image: string,
+  env: Env,
+  extra: ContainerOptions = {},
+): Promise<void> {
+  await checked(["docker", "image", "inspect", image]).catch(() =>
+    checked(["docker", "pull", image], 600000),
+  );
+  await dockerCreate(name, {
+    Image: image,
+    Env: Object.entries(env).map(([key, value]) => key + "=" + value),
+    Labels: { [MANAGED]: "1", [RUN]: current().id },
+    HostConfig: { NetworkMode: current().network, LogConfig: { Type: "none" }, ...extra.host },
+    ...extra.container,
+  });
+  await checked(["docker", "start", name]);
+}
+
+// oxlint-disable eslint/no-await-in-loop -- readiness probes must wait for the preceding result
+async function ready(name: string, args: string[]): Promise<void> {
+  const deadline = Date.now() + 60000;
+
+  while (true) {
+    const result = await command(["docker", "exec", name, ...args], 5000);
+
+    if (result.exitCode === 0) {
+      return;
+    }
+
+    assert(Date.now() < deadline);
+    await delay(100);
+  }
+}
+
+// oxlint-enable eslint/no-await-in-loop
+
+// oxlint-disable eslint/no-await-in-loop -- remove containers before networks/volumes, then unmount envs
+async function cleanup(state: CleanupState): Promise<void> {
+  // Inspect labels independently, so partial preparation or a killed service is recoverable.
+  for (const [kind, listing, removal] of [
+    ["container", ["ls", "-aq"], ["rm", "-f"]],
+    ["network", ["ls", "-q"], ["rm"]],
+    ["volume", ["ls", "-q"], ["rm"]],
+  ] satisfies [string, string[], string[]][]) {
+    const ids = await checked(["docker", kind, ...listing, "--filter", `label=${RUN}=${state.id}`]);
+
+    if (ids) {
+      await checked(["docker", kind, ...removal, ...ids.split(/\s+/u)]);
+    }
+  }
+
+  for (const target of state.mounts) {
+    assert(
+      target.startsWith(config.workspaceRoot + "/") &&
+        REPOSITORIES.some((repo) => target.endsWith(`/${repo}/.env`)),
+    );
+    const mounted = await command(["mountpoint", "-q", target]);
+
+    if (mounted.exitCode === 0) {
+      await checked(["umount", target]);
+    }
+
+    await fs.unlink(target).catch((error) => {
+      if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+        throw error;
+      }
+    });
+  }
+
+  assert(state.directory.startsWith(config.stateRoot + "/"));
+  await fs.rm(state.directory, { recursive: true, force: true });
+  await fs.rm(path.join(config.stateRoot, "active.json"), { force: true });
+
+  if (active?.id === state.id) {
+    active = undefined;
+  }
+}
+
+// oxlint-enable eslint/no-await-in-loop
+
+async function prepare(request: PrepareRequest): Promise<RuntimeResult> {
+  assert(
+    !active &&
+      /^[0-9a-f-]{36}$/u.test(request.runId) &&
+      request.client === "local" &&
+      ["local", "staging"].includes(request.backend),
+  );
+  const root = await workspace(request.workspace);
+  const startTime = await owner(request.ownerPid);
+
+  const web = endpoint(request.webUrl, true),
+    api = endpoint(request.apiUrl, request.backend === "local");
+
+  assert(web.port !== api.port || request.backend !== "local");
+
+  // Validate every required snapshot before allocating anything.
+  const [clientBase, serverBase, parserBase, socialBase] = await Promise.all(
+    REPOSITORIES.map(base),
+  );
+
+  const bases = {
+    client: clientBase,
+    server: serverBase,
+    parser: parserBase,
+    "social-data-package": socialBase,
+  };
+
+  const id = request.runId;
+  active = {
+    id,
+    workspace: root,
+    directory: path.join(config.stateRoot, id),
+    ownerPid: request.ownerPid,
+    startTime,
+    created: Date.now(),
+    mounts: [],
+    profiles: {},
+    apps: {},
+    jobs: {},
+    secrets: Object.values(bases).flatMap((values) =>
+      Object.entries(values)
+        .filter(
+          ([key, value]) =>
+            !key.startsWith("NEXT_PUBLIC_") &&
+            /(KEY|SECRET|PASSWORD|TOKEN|PASS)/u.test(key) &&
+            value.length >= 4,
+        )
+        .map(([, value]) => value),
+    ),
+    network: "factory-qa-" + id,
+    backend: request.backend,
+    webPort: web.port,
+    apiPort: api.port,
+    abort: new AbortController(),
+  };
+
+  try {
+    await fs.mkdir(current().directory, { mode: 0o700 });
+    await fs.writeFile(path.join(current().directory, "empty.env"), "", { mode: 0o600 });
+    await persist();
+    await checked([
+      "docker",
+      "network",
+      "create",
+      "--label",
+      `${RUN}=${id}`,
+      "--label",
+      `${MANAGED}=1`,
+      current().network,
+    ]);
+    let dependencies: string[] = [];
+
+    if (request.backend === "local") {
+      const postgres = "qa-pg-" + id,
+        redis = "qa-redis-" + id,
+        parserRedis = "qa-parser-redis-" + id;
+
+      const password = randomBytes(32).toString("hex");
+      current().secrets.push(password);
+      const volume = "qa-pg-data-" + id;
+      await checked([
+        "docker",
+        "volume",
+        "create",
+        "--label",
+        `${RUN}=${id}`,
+        "--label",
+        `${MANAGED}=1`,
+        volume,
+      ]);
+      await create(
+        postgres,
+        IMAGES.postgres,
+        { POSTGRES_USER: "factory_qa", POSTGRES_DB: "factory_qa", POSTGRES_PASSWORD: password },
+        {
+          host: {
+            Mounts: [{ Type: "volume", Source: volume, Target: "/var/lib/postgresql/data" }],
+          },
+        },
+      );
+      await create(redis, IMAGES.redis, {});
+      await create(parserRedis, IMAGES.redis, {});
+      await ready(postgres, [
+        "psql",
+        "-U",
+        "factory_qa",
+        "-d",
+        "factory_qa",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-c",
+        "CREATE EXTENSION IF NOT EXISTS vector",
+      ]);
+      await ready(redis, ["redis-cli", "ping"]);
+      await ready(parserRedis, ["redis-cli", "ping"]);
+      dependencies = ["postgres", "redis", "parser-redis"];
+      await mountedProfile("server", {
+        ...bases.server,
+        DB_HOST: postgres,
+        DB_PORT: "5432",
+        DB_USER: "factory_qa",
+        DB_NAME: "factory_qa",
+        DB_PASS: password,
+        DB_SSL_ENABLED: "false",
+        DB_SSL_REJECT_UNAUTHORIZED: "false",
+        DB_SYNC: "false",
+        REDIS_HOST: redis,
+        REDIS_PORT: "6379",
+        REDIS_PASSWORD: "",
+        APP_PORT: api.port,
+        CLIENT_URL: request.webUrl,
+        SERVER_URL: request.apiUrl,
+        COOKIE_DOMAIN: "",
+        NODE_ENV: "local",
+        ENV_FILE_PATH: "/workspace/server/.env",
+      });
+      await mountedProfile("parser", {
+        ...bases.parser,
+        REDIS_HOST: parserRedis,
+        REDIS_PORT: "6379",
+        REDIS_PASSWORD: "",
+        REDIS_MAIN_SERVICE_HOST: redis,
+        REDIS_MAIN_SERVICE_PORT: "6379",
+        REDIS_MAIN_SERVICE_PASSWORD: "",
+        NODE_ENV: "local",
+        ENVIROMENT_FILE_PATH: "/workspace/parser/.env",
+      });
+      await mountedProfile("social-data-package", bases["social-data-package"]);
+    } else {
+      // Docker must not create untracked host files under the workspace bind.
+      // Empty private placeholders expose no backend env and are removed on release.
+      const empty = path.join(current().directory, "empty.env");
+      await mountedFile("server", empty);
+      await mountedFile("parser", empty);
+      await mountedFile("social-data-package", empty);
+    }
+
+    // Both client profiles are prepared from the same snapshot; only the selected one is exposed.
+    const localApi = `http://qa-app-server-${id}:${api.port}`;
+
+    const stageApi =
+      request.backend === "staging"
+        ? request.apiUrl
+        : config.stagingApiUrl || "https://api.staging.example.com";
+
+    const profiles = {
+      staging: clientProfile(bases.client, request.webUrl, stageApi, stageApi, "staging"),
+      local: clientProfile(bases.client, request.webUrl, request.apiUrl, localApi, "local"),
+    };
+
+    await Promise.all(
+      Object.entries(profiles).map(async ([mode, values]) => {
+        await fs.writeFile(
+          path.join(current().directory, `client-${mode}.env`),
+          serialize(values),
+          { mode: 0o600 },
+        );
+      }),
+    );
+    await mountedProfile("client", profiles[request.backend]);
+
+    return {
+      runId: id,
+      dependencies,
+      clientProfile: request.backend,
+      webUrl: request.webUrl,
+      apiUrl: request.apiUrl,
+    };
+  } catch (error) {
+    await cleanup(current());
+    throw error;
+  }
+}
+
+async function app(repo: Repository): Promise<string> {
+  const profile = current().profiles[repo];
+  assert(profile !== undefined);
+  const existing = current().apps[repo];
+
+  if (existing !== undefined) {
+    return existing;
+  }
+
+  const name = `qa-app-${repo}-${current().id}`;
+
+  const port =
+    repo === "client" ? current().webPort : repo === "server" ? current().apiPort : undefined;
+
+  const host: DockerHost = {
+    Mounts: [
+      { Type: "bind", Source: current().workspace, Target: "/workspace" },
+      ...REPOSITORIES.map((repository) => ({
+        Type: "bind" as const,
+        Source: repository === repo ? profile.source : path.join(current().directory, "empty.env"),
+        Target: `/workspace/${repository}/.env`,
+        ReadOnly: true,
+      })),
+    ],
+    CapDrop: ["ALL"],
+    CapAdd: ["DAC_OVERRIDE"],
+    SecurityOpt: ["no-new-privileges"],
+    Memory: 3 * 1024 ** 3,
+    PidsLimit: 1024,
+  };
+
+  const container: NonNullable<ContainerOptions["container"]> = {
+    WorkingDir: `/workspace/${repo}`,
+    Cmd: ["sleep", "infinity"],
+  };
+
+  if (port) {
+    host.PortBindings = { [port + "/tcp"]: [{ HostIp: "127.0.0.1", HostPort: port }] };
+    container.ExposedPorts = { [port + "/tcp"]: {} };
+  }
+
+  await create(name, IMAGES[repo], profile.values, { host, container });
+  current().apps[repo] = name;
+
+  return name;
+}
+
+async function handle(request: RuntimeRequest): Promise<RuntimeResult> {
+  if (request.action === "status") {
+    return { cleaned: active === undefined };
+  }
+
+  if (request.action === "prepare") {
+    return await prepare(request);
+  }
+
+  if (request.action === "release" && !active) {
+    return { cleaned: true };
+  }
+
+  assert(active !== undefined && current().id === request.runId);
+
+  if (request.action === "release") {
+    await cleanup(current());
+
+    return { cleaned: true };
+  }
+
+  assert(["run", "start", "logs", "stop"].includes(request.action));
+  const container = await app(request.repository);
+
+  if (request.action === "stop") {
+    await checked(["docker", "rm", "-f", container]);
+    delete current().apps[request.repository];
+
+    return { stopped: true };
+  }
+
+  if (request.action === "logs") {
+    const job = current().jobs[request.jobId];
+    assert(job !== undefined && job.repository === request.repository);
+    const result = await command(["docker", "exec", container, "tail", "-c", "65536", job.log]);
+
+    return { ...result, output: redact(result.output) };
+  }
+
+  assert(
+    Array.isArray(request.command) &&
+      request.command.length > 0 &&
+      request.command.length <= 128 &&
+      request.command.every((part) => !part.includes("\0") && part.length < 65536),
+  );
+
+  if (request.action === "start") {
+    const jobId = randomUUID(),
+      log = "/tmp/factory-qa-" + jobId + ".log";
+
+    await checked([
+      "docker",
+      "exec",
+      "-d",
+      container,
+      "sh",
+      "-c",
+      'log="$1"; shift; exec "$@" >"$log" 2>&1',
+      "factory-start",
+      log,
+      ...request.command,
+    ]);
+    current().jobs[jobId] = { repository: request.repository, log };
+
+    return { jobId };
+  }
+
+  const result = await command(
+    ["docker", "exec", container, ...request.command],
+    1200000,
+    current().abort.signal,
+  );
+
+  return { ...result, output: redact(result.output) };
+}
+
+async function main() {
+  assert(process.getuid?.() === 0);
+  config = v.parse(
+    CONFIG_SCHEMA,
+    JSON.parse(await fs.readFile(await rootPath(process.argv[2]), "utf8")),
+  );
+  assert(
+    Number.isSafeInteger(config.uid) &&
+      config.uid > 0 &&
+      Number.isSafeInteger(config.gid) &&
+      config.gid > 0,
+  );
+
+  await rootPath(path.dirname(config.stateRoot));
+  await fs.mkdir(config.stateRoot, { mode: 0o700, recursive: true });
+  await rootPath(config.stateRoot);
+
+  try {
+    const stale = v.parse(
+      CLEANUP_SCHEMA,
+      JSON.parse(await fs.readFile(path.join(config.stateRoot, "active.json"), "utf8")),
+    );
+
+    await cleanup(stale);
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+      throw error;
+    }
+  }
+
+  await rootPath(path.dirname(config.socket));
+  await fs.rm(config.socket, { force: true });
+  server = net.createServer((socket) => {
+    let input = "";
+    socket.setTimeout(1200000, () => socket.destroy());
+    socket.on("error", () => {});
+    socket.on("data", (chunk) => {
+      input += chunk.toString("utf8");
+
+      if (input.length > 262144) {
+        socket.destroy();
+
+        return;
+      }
+
+      if (!input.includes("\n")) {
+        return;
+      }
+
+      socket.pause();
+      serial = serial.then(async () => {
+        try {
+          const result = await handle(v.parse(REQUEST_SCHEMA, JSON.parse(input.split("\n", 1)[0])));
+          socket.end(JSON.stringify({ ok: true, result }) + "\n");
+        } catch {
+          socket.end(
+            JSON.stringify({
+              ok: false,
+              error: "QA app runtime operation failed; inspect private host preparation",
+            }) + "\n",
+          );
+        }
+
+        return undefined;
+      });
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(config.socket, resolve);
+  });
+  await fs.chown(config.socket, 0, config.gid);
+  await fs.chmod(config.socket, 0o660);
+
+  let watching = false;
+
+  const watchdog = setInterval(() => {
+    if (!active || watching) {
+      return;
+    }
+
+    watching = true;
+    const state = current();
+    void owner(state.ownerPid)
+      .then(
+        (value) => value === state.startTime,
+        () => false,
+      )
+      .then((alive) => {
+        if (active?.id === state.id && (!alive || Date.now() - state.created > 3600000)) {
+          // Interrupt foreground execution before queuing ordered teardown.
+          state.abort.abort();
+          serial = serial
+            .then(async () => {
+              if (active?.id === state.id) {
+                await cleanup(state);
+              }
+
+              return undefined;
+            })
+            .catch(() => process.exit(1));
+        }
+
+        return undefined;
+      })
+      .finally(() => {
+        watching = false;
+      });
+  }, 1000);
+
+  for (const signal of ["SIGTERM", "SIGINT"]) {
+    process.once(signal, () => {
+      clearInterval(watchdog);
+      server.close();
+      active?.abort.abort();
+      serial = serial
+        .then(async () => {
+          if (active) {
+            await cleanup(current());
+          }
+
+          return undefined;
+        })
+        .then(
+          () => process.exit(0),
+          () => process.exit(1),
+        );
+    });
+  }
+}
+
+main().catch(() => {
+  console.error("QA app runtime startup failed; inspect private host preparation");
+  process.exit(1);
+});

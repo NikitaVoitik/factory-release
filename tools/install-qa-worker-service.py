@@ -49,6 +49,17 @@ root:root0600 with a root:root0700 parent. Publish all four objects first:
 missing/invalid downloads fail startup before a lease.
 The files are not sourced or passed to agents. Local permissions hide them from the
 worker UID; agents sharing the instance role could still download it from S3.
+--qa-app-runtime also opts in to downloads and installs the separate root app
+service. First run prepare-qa-app-runtime.sh on a verified idle host. It requires
+an active Docker daemon, a worker identity without Docker access, and pinned
+root-managed dotenv/valibot packages at --qa-app-packages. Install the app runtime,
+command helper and app unit template beside this installer in its trusted source
+directory. The installer publishes all code/config/vendor files behind the same
+installation fence; it does not start a QA or app service. Agent-selected commands
+receive a fixed app profile in isolated app containers; the native agent sees only
+the sanitized client env. Local-backend runs get fresh pgvector PostgreSQL and
+two Redis caches; the agent still chooses migrations, seeds, builds and startup.
+Do not add the worker to the docker group. Stop/reconcile before maintenance.
 There is no separate warm/one-shot lifecycle. Failure never acknowledges cleanup.
 systemctl stop is emergency process termination, NOT verified cleanup. Never
 restart/reboot an uncertain active lease.
@@ -185,6 +196,8 @@ def main():
     parser.add_argument("--tls-ca-sha256", required=True)
     parser.add_argument("--enable", action="store_true")
     parser.add_argument("--download-qa-envs", dest="qa_envs_download", action="store_true")
+    parser.add_argument("--qa-app-runtime", action="store_true")
+    parser.add_argument("--qa-app-packages", default="/opt/product-factory-qa/app-packages/node_modules")
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise ValueError("Service installation requires root")
@@ -212,6 +225,9 @@ def main():
         raise ValueError("An out-of-band trusted CA SHA256 is required")
     config = vars(args).copy()
     config.pop("enable")
+    config.pop("qa_app_packages")
+    if args.qa_app_runtime:
+        config["qa_envs_download"] = True
     for key, value in config.items():
         if key.endswith(("root", "dir", "env", "tool", "bin")):
             if not re.fullmatch(r"/[A-Za-z0-9_./-]+", value) or Path(value).resolve() != Path(value):
@@ -278,6 +294,76 @@ def main():
         (config_path, json.dumps(config, indent=2) + "\n", 0o644),
         (unit_path, unit, 0o644),
     )
+    app_unit = Path("/etc/systemd/system/product-factory-qa-apps.service")
+    result = subprocess.run(["/usr/bin/systemctl", "is-active", app_unit.name],
+                            capture_output=True, text=True)
+    if result.stdout.strip() not in ("inactive", "failed", "unknown"):
+        raise ValueError("Refusing to replace an active app runtime")
+    if args.qa_app_runtime:
+        subprocess.run(["/usr/bin/docker", "info"], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Native agents must never receive Docker daemon access.
+        docker_socket = Path("/var/run/docker.sock").stat()
+        if not stat.S_ISSOCK(docker_socket.st_mode) or docker_socket.st_uid != 0 or (
+            docker_socket.st_mode & 0o006
+        ) or identity.pw_gid == docker_socket.st_gid or (
+            docker_socket.st_gid in os.getgrouplist(args.user, identity.pw_gid)
+        ):
+            raise ValueError("Worker identity must not have Docker socket access")
+        app_source = trusted_source(source.with_name("qa-app-runtime.ts"))
+        command_source = trusted_source(source.with_name("qa-app-command.ts"))
+        app_template = trusted_source(source.with_name("qa-app-runtime.service"))
+        vendor = module.root_path(Path(args.qa_app_packages))
+        package_artifacts = []
+        for name, version in (("dotenv", "17.3.1"), ("valibot", "1.5.0")):
+            package = module.root_path(vendor / name)
+            metadata = json.loads(module.root_file(package / "package.json").read_text())
+            if metadata.get("version") != version:
+                raise ValueError("Pinned root-managed app packages required")
+            destination = prefix / "node_modules" / name
+            for parent in (prefix / "node_modules", destination):
+                parent.mkdir(mode=0o755, exist_ok=True)
+                module.root_path(parent)
+                parent.chmod(0o755)
+            for item in sorted(package.rglob("*")):
+                module.root_path(item)
+                target = destination / item.relative_to(package)
+                if item.is_dir():
+                    target.mkdir(mode=0o755, parents=True, exist_ok=True)
+                    module.root_path(target)
+                    target.chmod(0o755)
+                elif item.is_file():
+                    target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                    module.root_path(target.parent)
+                    target.parent.chmod(0o755)
+                    package_artifacts.append((target, item.read_text(), 0o644))
+                else:
+                    raise ValueError("Unsupported app package entry")
+        app_config_path = directory / "apps.json"
+        app_config = {
+            "uid": identity.pw_uid, "gid": identity.pw_gid,
+            "workspaceRoot": args.workspace_root, "baseRoot": "/etc/factory-private/qa-env",
+            "stateRoot": "/var/lib/product-factory-qa-apps", "socket": "/run/product-factory-qa-apps.sock",
+        }
+        app_text = app_template.read_text()
+        for key, value in {"NODE": str(Path(args.tool_bin) / "node"),
+                           "APP_RUNTIME": str(prefix / "qa-app-runtime.ts"),
+                           "APP_CONFIG": str(app_config_path)}.items():
+            app_text = app_text.replace("@" + key + "@", value)
+        unit = unit.replace("@APP_DEPENDENCY@", "Requires=" + app_unit.name + "\nAfter=" + app_unit.name)
+        artifacts = (
+            (runner, source.read_text(), 0o755),
+            (config_path, json.dumps(config, indent=2) + "\n", 0o644),
+            (unit_path, unit, 0o644),
+            (prefix / "qa-app-runtime.ts", app_source.read_text(), 0o644),
+            (prefix / "qa-app-command.ts", command_source.read_text(), 0o644),
+            (app_config_path, json.dumps(app_config, indent=2) + "\n", 0o600),
+            (app_unit, app_text, 0o644),
+            *package_artifacts,
+        )
+    else:
+        unit = unit.replace("@APP_DEPENDENCY@", "")
+        artifacts = (artifacts[0], artifacts[1], (unit_path, unit, 0o644))
     def activate():
         subprocess.run(["/usr/bin/systemctl", "daemon-reload"], check=True)
         if args.enable:
