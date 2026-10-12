@@ -111,6 +111,45 @@ class QaAppRuntimeContract(unittest.TestCase):
         return subprocess.run(["/usr/bin/python3", "-c", code, *map(str, args)],
                               preexec_fn=identity, capture_output=True, text=True)
 
+    def test_deployment_credentials_arrive_after_helper_start_and_refresh_privately(self):
+        # systemd starts the helper before the worker's credential-sync ExecStartPre.
+        # A live helper must therefore accept the freshly installed/rotated file.
+        self.service.terminate()
+        self.service.wait(timeout=30)
+        self.socket.unlink(missing_ok=True)
+        deployment_file = self.bases / "deployments.json"
+        config = json.loads(self.config.read_text())
+        config["deploymentConfigPath"] = str(deployment_file)
+        self.config.write_text(json.dumps(config))
+        self.service = subprocess.Popen(
+            [shutil.which("node"), str(ROOT / "tools/qa-app-runtime.ts"), str(self.config)],
+            stdout=self.log, stderr=self.log, umask=0o077,
+        )
+        deadline = time.monotonic() + 10
+        while not self.socket.exists():
+            self.assertIsNone(self.service.poll(), "Missing credentials must not prevent helper startup")
+            if time.monotonic() >= deadline:
+                self.fail("Deployment helper socket deadline exceeded")
+            time.sleep(0.05)
+        self.assertFalse(self.request(action="get_active_deployment", repository="client")["ok"])
+        deployment_file.write_text(json.dumps({"vercelToken": self.secret, "targets": []}))
+        deployment_file.chmod(0o600)
+        for operation in ("read", "write"):
+            attempt = self.as_agent(
+                "import sys; open(sys.argv[1], 'r' if sys.argv[2]=='read' else 'w')",
+                deployment_file, operation,
+            )
+            self.assertNotEqual(attempt.returncode, 0)
+        reply = self.request(action="get_active_deployment", repository="client")
+        self.assertTrue(reply["ok"])
+        self.assertEqual(reply["result"]["status"], "unconfigured")
+        deployment_file.write_text(json.dumps({"vercelToken": self.secret, "targets": "invalid"}))
+        self.assertFalse(self.request(action="get_active_deployment", repository="client")["ok"])
+        deployment_file.write_text(json.dumps({"vercelToken": self.secret, "targets": []}))
+        self.assertTrue(self.request(action="get_active_deployment", repository="client")["ok"])
+        self.assertNotIn(self.secret, (self.root / "service.log").read_text())
+        self.contract_passed = True
+
     def test_staging_profile_is_readable_immutable_and_creates_no_dependencies(self):
         receipt = self.prepare("staging")
         self.assertEqual(receipt["dependencies"], [])

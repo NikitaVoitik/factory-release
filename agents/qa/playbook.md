@@ -72,6 +72,10 @@ In structured QA, actively solve setup and startup problems before deciding that
 - For local REST checks, use `backend_requests.backend_request` with public HTTP (`auth: "none"`), app JWT or API-key authentication as appropriate. Paths are relative to the supplied loopback API URL; send query parameters in `query` and response checks in `assertions`. Never supply raw credentials or custom authentication headers.
 - To verify REST API-key revocation after a plan change, use `reuseCredential: true` on both the initial allowed request and subsequent denied request. The tool retains that exact key privately; inspect `credentialReused` and the target response rather than treating a failed key lookup as proof of endpoint denial.
 
+## Deployment metadata
+
+When configured, use `deployments.get_active_deployment` with `repository` to inspect the active staging version, and `deployments.list_recent_deployments` with optional `limit` (1–20) to investigate newer failures or pending deployments. The helper retains provider keys privately. The runner checks the affected merged PR's ancestry and captures deployments before and after QA; its source checks can block candidate signoff independently of your behavior observations. Keep those observations as baseline evidence when candidate source is unverified. Do not edit deployment receipts or treat deployment metadata as browser evidence. The runner owns `diagnostics/deployment-verification.json`; tool lookups appear in `diagnostics/deployment-lookups.jsonl`. Use the supplied runtime selection; these tools do not authorize changing staging services or starting deployments.
+
 ## Verification interfaces
 
 - Prefer user-visible roles, labels and accessible names for UI checks. Verify fresh sign-in and completed application bootstrap before relying on authenticated UI state.

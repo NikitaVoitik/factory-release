@@ -26,7 +26,7 @@ jobs:
         run: |
           npm install --prefix "$RUNNER_TEMP/qa-app-vendor" --ignore-scripts --no-audit --no-fund dotenv@17.3.1 valibot@1.5.0
           sudo install -d -m 755 /opt/qa-app-contract/tools /opt/qa-app-contract/src/worker /opt/qa-app-contract/node_modules
-          sudo cp tools/qa-app-runtime.ts tools/qa-app-command.ts tools/test_qa_app_runtime.py /opt/qa-app-contract/tools/
+          sudo cp tools/qa-app-runtime.ts tools/qa-deployments.ts tools/qa-app-command.ts tools/test_qa_app_runtime.py /opt/qa-app-contract/tools/
           sudo cp src/worker/qa-app-runtime.ts /opt/qa-app-contract/src/worker/
           sudo cp -RL "$RUNNER_TEMP/qa-app-vendor/node_modules/dotenv" "$RUNNER_TEMP/qa-app-vendor/node_modules/valibot" /opt/qa-app-contract/node_modules/
           sudo env PATH="$PATH" FACTORY_QA_APP_SMOKE=1 FACTORY_QA_APP_PROOF_DIRECTORY="$GITHUB_WORKSPACE/test-results/qa-apps" python3 -B -m unittest discover -s /opt/qa-app-contract/tools -p test_qa_app_runtime.py

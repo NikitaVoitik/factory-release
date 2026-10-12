@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createServer } from "node:net";
 import { access, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
@@ -13,6 +14,116 @@ import type { ResolvedRuntime, RuntimePolicy } from "../runtime-policy.ts";
 
 describe("CodexStructuredQaAdapter", () => {
   afterEach(() => vi.unstubAllEnvs());
+
+  // Provider metadata must be delivered to the agent and captured by the runner;
+  // a model pass cannot waive missing source proof for an affected staging repo.
+  it.each(["staging", "local"] as const)(
+    "captures deployment metadata and gates candidate signoff for %s",
+    async (client) => {
+      const root = await mkdtemp(join(tmpdir(), "qa-deployment-adapter-"));
+      const socketPath = join(root, "helper.sock");
+      const requests: string[] = [];
+
+      const server = createServer((socket) => {
+        socket.once("data", (chunk) => {
+          const query = v.parse(
+            v.object({ action: v.string(), repository: v.optional(v.string()) }),
+            JSON.parse(chunk.toString()),
+          );
+
+          if (query.action === "prepare") {
+            socket.end(JSON.stringify({ ok: true }) + "\n");
+
+            return;
+          }
+
+          if (query.action === "release") {
+            socket.end(JSON.stringify({ ok: true, result: { cleaned: true } }) + "\n");
+
+            return;
+          }
+
+          if (!query.repository) {
+            throw new Error("Missing repository");
+          }
+
+          requests.push(query.repository);
+          socket.end(
+            JSON.stringify({
+              ok: true,
+              result: {
+                repository: query.repository,
+                observedAt: new Date().toISOString(),
+                status: "unconfigured",
+              },
+            }) + "\n",
+          );
+        });
+      });
+
+      await new Promise<void>((resolveServer) => server.listen(socketPath, resolveServer));
+      let delivered: readonly string[] = [];
+      const runner = new RecordingOutputCommandRunner(passedVerdict());
+
+      const resolver = {
+        async prepare(input: QaWorkerProcessInput) {
+          return { ...(await new RecordingWorkspaceResolver().prepare(input)), agentPath: root };
+        },
+      };
+
+      const agent = new CodexStructuredQaAdapter(
+        resolver,
+        new StaticRuntimePolicy(),
+        "QA",
+        "codex",
+        undefined,
+        undefined,
+        { enabled: [], disabled: [] },
+        runner,
+        async () => PASSED_JOURNAL,
+        undefined,
+        [],
+        async (request) => {
+          delivered = request.overrides ?? [];
+          expect(request.prompt).toContain("deployments.get_active_deployment");
+
+          return passedVerdict();
+        },
+        { FACTORY_QA_DEPLOYMENTS_ENABLED: "1", FACTORY_QA_APP_RUNTIME_SOCKET: socketPath },
+      );
+
+      try {
+        const result = await agent.run({
+          ...qaInput(),
+          artifactDirectory: root,
+          runtimeSelection: { client, backend: "staging" },
+        });
+
+        expect(result.outcome).toBe(client === "staging" ? "blocked" : "passed");
+        expect(delivered).toContain("mcp_servers.deployments.enabled=true");
+        expect(delivered.join("\n")).not.toContain("API_KEY");
+        expect(delivered.join("\n")).not.toContain("TOKEN");
+        expect(requests).toEqual(
+          client === "staging" ? ["client", "server", "client", "server"] : ["server", "server"],
+        );
+
+        const artifact = await readFile(
+          join(root, "diagnostics/deployment-verification.json"),
+          "utf8",
+        );
+
+        expect(artifact).toContain("before");
+        expect(artifact).toContain("after");
+
+        expect(artifact.includes("deployment_source_unverified")).toBe(client === "staging");
+      } finally {
+        await new Promise<void>((resolveClose, reject) =>
+          server.close((error) => (error ? reject(error) : resolveClose())),
+        );
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   // Failure inventory: disabling an absent server creates an invalid transport;
   // inherited servers stay enabled; staging loses its authenticated transport.

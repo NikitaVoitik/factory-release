@@ -157,6 +157,8 @@ def sync(config, startup):
     ]
     if config.get("qa_envs_download", False):
         command.append("--qa-envs")
+    if config.get("qa_deployments", False):
+        command.append("--qa-deployments")
     # Credential failures are fatal; diagnostics may contain private data.
     startup["stage"] = "credential_download"
     subprocess.run(command, env=clean, check=True, stdout=subprocess.DEVNULL,
@@ -192,6 +194,8 @@ def sync(config, startup):
     if config.get("qa_app_runtime", False):
         environment["FACTORY_QA_APP_RUNTIME_SOCKET"] = "/run/product-factory-qa-apps.sock"
         environment["FACTORY_QA_APP_COMMAND_PATH"] = "/opt/product-factory-qa/service/qa-app-command.ts"
+    if config.get("qa_deployments", False):
+        environment["FACTORY_QA_DEPLOYMENTS_ENABLED"] = "1"
     environment.update(browser)
     environment.update({
         "HOME": config["home"], "USER": config["user"], "LOGNAME": config["user"],
