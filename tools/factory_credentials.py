@@ -58,7 +58,7 @@ OBJECTS = (
     "operator-env/factory.env",
 ) + QA_ENV_OBJECTS
 QA_ENV_DIRECTORY = Path("/etc/factory-private/qa-env")
-QA_DEPLOYMENT_FILE = Path("/etc/factory-private/deployments.json")
+QA_DEPLOYMENT_FILE = Path("/etc/factory-private/deployment-metadata/deployments.json")
 TLS_NAMES = {
     "tls/coordinator.crt": "server.cert.pem",
     "tls/coordinator.key": "server.key.pem",

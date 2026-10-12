@@ -352,7 +352,7 @@ def main():
             "stateRoot": "/var/lib/product-factory-qa-apps", "socket": "/run/product-factory-qa-apps.sock",
         }
         if args.qa_deployments:
-            app_config["deploymentConfigPath"] = "/etc/factory-private/deployments.json"
+            app_config["deploymentConfigPath"] = "/etc/factory-private/deployment-metadata/deployments.json"
         app_text = app_template.read_text()
         for key, value in {"NODE": str(Path(args.tool_bin) / "node"),
                            "APP_RUNTIME": str(prefix / "qa-app-runtime.ts"),
