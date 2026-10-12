@@ -2,7 +2,6 @@ export interface SlackConfig {
   readonly botToken: string;
   readonly appToken: string;
   readonly workspaceIds: readonly string[];
-  readonly channelIds: readonly string[];
 }
 
 export function createSlackConfig(
@@ -21,13 +20,12 @@ export function createSlackConfig(
   const botToken = environment.SLACK_BOT_TOKEN?.trim();
   const appToken = environment.SLACK_APP_TOKEN?.trim();
   const workspaceIds = splitIds(environment.FACTORY_SLACK_WORKSPACE_IDS);
-  const channelIds = splitIds(environment.FACTORY_SLACK_CHANNEL_IDS);
 
-  if (!botToken || !appToken || workspaceIds.length === 0 || channelIds.length === 0) {
-    throw new Error("Slack requires bot/app tokens and workspace/channel allowlists");
+  if (!botToken || !appToken || workspaceIds.length === 0) {
+    throw new Error("Slack requires bot/app tokens and approved workspace IDs");
   }
 
-  return { botToken, appToken, workspaceIds, channelIds };
+  return { botToken, appToken, workspaceIds };
 }
 
 function splitIds(value: string | undefined): string[] {

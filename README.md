@@ -213,7 +213,7 @@ requires the EC2 session worker. See [startup validation](src/api/main.ts),
   defaults to 30 seconds via `FACTORY_NOTION_POLL_INTERVAL_MS`. Initial startup
   establishes a watermark rather than indiscriminately replaying historical tasks.
 - **Slack (optional):** `FACTORY_SLACK_ENABLED=1` requires bot/app tokens, explicit
-  workspace/channel allowlists and session S3 settings. Use Socket Mode with outbound
+  approved workspace IDs and session S3 settings. Use Socket Mode with outbound
   connectivity; no public Slack webhook listener is required. Jev uses authenticated
   Codex on the coordinator. Follow [SLACK_SETUP.md](SLACK_SETUP.md) for exact scopes
   and channel admission.

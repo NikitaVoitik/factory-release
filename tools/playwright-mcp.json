@@ -1,5 +1,13 @@
 {
-  "capabilities": ["core", "core-navigation", "core-tabs", "core-input", "network", "devtools"],
+  "capabilities": [
+    "core",
+    "core-navigation",
+    "core-tabs",
+    "core-input",
+    "network",
+    "devtools",
+    "vision"
+  ],
   "saveSession": true,
   "console": {
     "level": "info"

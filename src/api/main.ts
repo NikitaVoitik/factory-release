@@ -597,7 +597,6 @@ if (slackConfig && slackThreads && sessionObjects) {
     appToken: slackConfig.appToken,
     botUserId: identity.botUserId,
     workspaceIds: slackConfig.workspaceIds,
-    channelIds: slackConfig.channelIds,
     onMessage: async (message) => {
       router.accept(message);
     },

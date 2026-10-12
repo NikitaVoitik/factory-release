@@ -32,24 +32,26 @@ Supply tokens in a machine-local environment or secret manager, not in Git or sh
 export SLACK_BOT_TOKEN='xoxb-...'
 export SLACK_APP_TOKEN='xapp-...'
 export FACTORY_SLACK_WORKSPACE_IDS='T_WORKSPACE'
-export FACTORY_SLACK_CHANNEL_IDS='C_CHANNEL'
 export FACTORY_SLACK_ENABLED=1
 ```
 
-Workspace/channel allowlists are comma-separated. Slack remains disabled unless
-`FACTORY_SLACK_ENABLED=1`, even when tokens exist. An enabled but incomplete configuration
-fails before opening the event connection.
+Approved workspace IDs are comma-separated. Slack remains disabled unless
+`FACTORY_SLACK_ENABLED=1`, even when tokens exist. An enabled but incomplete
+credential/workspace configuration fails before opening the event connection.
 
-Set `FACTORY_SLACK_CHANNEL_IDS='*'` to admit any channel **inside the approved workspace IDs**.
-Explicit channel lists still reject unlisted channels. Empty or missing channel configuration
-still fails closed; there is no workspace wildcard. You can mix the wildcard with existing IDs,
-for example `FACTORY_SLACK_CHANNEL_IDS='C_CHANNEL,*'`: `*` dominates in the current image,
-while the explicit ID remains a compatibility fallback if an older, list-only image is restored.
+Factory accepts delivered mentions in every channel inside the approved
+workspaces. There is no channel admission setting. Invite the bot into each
+channel, including private channels, and keep the scopes and event subscriptions
+above. This policy does not join channels or grant new Slack access. It does not
+require `channels:read` or `groups:read` discovery scopes. Workspace, bot/self,
+subtype, DM, deduplication and thread rules still apply.
 
-This admission policy does not discover channels, join them, or grant new access. Invite the bot
-into each channel, including private channels, and keep the scopes and event subscriptions above.
-Accepting a delivered mention does not require `channels:read` or `groups:read` discovery scopes.
-Workspace, bot/self, subtype, DM, deduplication and thread rules remain unchanged.
+The new code ignores an obsolete `FACTORY_SLACK_CHANNEL_IDS` value, so restoring
+an older configuration cannot reintroduce channel restrictions. Until this code
+is deployed, keep the legacy S3 runtime value as `*`: older installed images
+require that field. Removing it before updating those images prevents startup.
+The S3 value is unrestricted; the running coordinator loads it on its next
+controlled start, not immediately when S3 changes.
 
 The coordinator also needs:
 
@@ -163,14 +165,14 @@ turn finish before draining again. Shutdown/restart is not an automatic recovery
 pnpm exec playwright test tests/api/slack-flow.spec.ts tests/api/slack-qa.spec.ts --project=api --workers=1
 ```
 
-For deterministic Socket Mode channel admission proof, run:
+For deterministic Socket Mode workspace and all-channel admission proof, run:
 
 ```sh
 pnpm exec vitest run src/slack/socket-mode.test.ts src/slack/config.test.ts
 ```
 
 These tests deliver synthetic envelopes through the real SDK client's event listener and
-normalization path. They cover explicit and wildcard channel admission, workspace and bot/self
+normalization path. They cover public/private channel admission, workspace and bot/self
 rejection, ACK timing, deduplication and thread identity. Networking is stubbed; this does not
 prove live Slack membership, scopes, subscriptions or delivery.
 

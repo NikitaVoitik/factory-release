@@ -20,24 +20,22 @@ interface SlackBodyFixture {
   event_id?: string;
 }
 
-function fixture(
-  onMessage: (message: SlackUserMessage) => Promise<void>,
-  channelIds: readonly string[] = ["C1"],
-) {
+function fixture(onMessage: (message: SlackUserMessage) => Promise<void>) {
   const client = new SocketModeClient({ appToken: "synthetic", autoReconnectEnabled: false });
   const start = vi.spyOn(client, "start").mockResolvedValue({ ok: true });
   const disconnect = vi.spyOn(client, "disconnect").mockResolvedValue();
   const errors: Error[] = [];
 
-  const adapter = new SlackSocketMode({
+  const configuration = {
     appToken: "synthetic",
     botUserId: "BOT",
     workspaceIds: ["T1"],
-    channelIds,
     client,
     onMessage,
-    onError: (error) => errors.push(error),
-  });
+    onError: (error: Error) => errors.push(error),
+  };
+
+  const adapter = new SlackSocketMode(configuration);
 
   function deliver(event: SlackEventFixture, body: SlackBodyFixture = {}) {
     let resolve!: () => void;
@@ -70,13 +68,9 @@ const mention = {
   text: "<@BOT> investigate",
 };
 
-it.each([
-  { channelIds: ["C1"], channel: "C1" },
-  { channelIds: ["*"], channel: "G2" },
-  { channelIds: ["C1", "*"], channel: "G2" },
-])(
-  "accepts a mention once with $channelIds, ACKs after durable acceptance, and preserves root/thread identity",
-  async ({ channelIds, channel }) => {
+it.each([{ channel: "C1" }, { channel: "C2" }, { channel: "G2" }])(
+  "accepts a mention in $channel, ACKs after durable acceptance, and preserves root/thread identity",
+  async ({ channel }) => {
     const admittedMention = { ...mention, channel };
     const messages: SlackUserMessage[] = [];
     let accept!: () => void;
@@ -88,7 +82,7 @@ it.each([
     const f = fixture(async (message) => {
       messages.push(message);
       await acceptance;
-    }, channelIds);
+    });
 
     await f.adapter.start();
     const first = f.deliver(admittedMention);
@@ -134,48 +128,31 @@ it.each([
   },
 );
 
-it.each([
-  { channelIds: ["C1"] },
-  { channelIds: ["*"] },
-  { channelIds: ["C1", "*"] },
-  { channelIds: [] },
-])(
-  "ACKs but does not route unauthorized, bot/self, edit/delete, malformed, or unrelated events with $channelIds",
-  async ({ channelIds }) => {
-    const messages: SlackUserMessage[] = [];
+it("ACKs but does not route unauthorized workspaces, bot/self, edit/delete, malformed, or unrelated events", async () => {
+  const messages: SlackUserMessage[] = [];
 
-    const f = fixture(async (message) => {
-      messages.push(message);
-    }, channelIds);
+  const f = fixture(async (message) => {
+    messages.push(message);
+  });
 
-    await f.adapter.start();
+  await f.adapter.start();
 
-    const rejected: [SlackEventFixture, SlackBodyFixture][] = [
-      [mention, { team_id: "OTHER" }],
-      [{ ...mention, bot_id: "B1" }, {}],
-      [{ ...mention, user: "BOT" }, {}],
-      [{ ...mention, subtype: "message_changed" }, {}],
-      [{ ...mention, subtype: "message_deleted" }, {}],
-      [{ ...mention, user: undefined }, {}],
-      [{ ...mention, type: "message", text: "root without mention" }, {}],
-      [{ ...mention, type: "reaction_added" }, {}],
-      [{ ...mention, type: "message", channel_type: "im", thread_ts: "1" }, {}],
-    ];
+  const rejected: [SlackEventFixture, SlackBodyFixture][] = [
+    [mention, { team_id: "OTHER" }],
+    [{ ...mention, bot_id: "B1" }, {}],
+    [{ ...mention, user: "BOT" }, {}],
+    [{ ...mention, subtype: "message_changed" }, {}],
+    [{ ...mention, subtype: "message_deleted" }, {}],
+    [{ ...mention, user: undefined }, {}],
+    [{ ...mention, type: "message", text: "root without mention" }, {}],
+    [{ ...mention, type: "reaction_added" }, {}],
+    [{ ...mention, type: "message", channel_type: "im", thread_ts: "1" }, {}],
+  ];
 
-    if (!channelIds.includes("*")) {
-      rejected.push([{ ...mention, channel: "OTHER" }, {}]);
-    }
-
-    if (channelIds.length === 0) {
-      rejected.push([mention, {}]);
-    }
-
-    await Promise.all(rejected.map(([event, body]) => f.deliver(event, body).acked));
-
-    expect(messages).toEqual([]);
-    await f.adapter.stop();
-  },
-);
+  await Promise.all(rejected.map(([event, body]) => f.deliver(event, body).acked));
+  expect(messages).toEqual([]);
+  await f.adapter.stop();
+});
 
 it("reports acceptance failure without ACK and permits redelivery", async () => {
   let signal!: () => void;

@@ -53,6 +53,19 @@ const THREAD_ID = /-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 
 const CACHE_BYTES = 16 * 1024;
 
+// Native provisioning installs one scoped GitHub helper. Preserve its nonsecret
+// settings through both the CLI environment and Codex's shell filtering.
+const GITHUB_GIT_ENVIRONMENT = [
+  "GIT_CONFIG_NOSYSTEM",
+  "GIT_CONFIG_GLOBAL",
+  "GIT_TERMINAL_PROMPT",
+  "GIT_CONFIG_COUNT",
+  "GIT_CONFIG_KEY_0",
+  "GIT_CONFIG_VALUE_0",
+  "GIT_CONFIG_KEY_1",
+  "GIT_CONFIG_VALUE_1",
+] as const;
+
 const MCP_REGISTRY_SCHEMA = v.array(
   v.object({ name: v.pipe(v.string(), v.regex(/^[a-zA-Z0-9_-]+$/u)) }),
 );
@@ -221,9 +234,20 @@ async function executeLocked(
       home,
       async (agentEnvironment) => {
         agentEnvironment.CODEX_HOME = codexHome;
+        const githubEnvironment: Record<string, string> = {};
 
         if (environment.GH_CONFIG_DIR) {
-          agentEnvironment.GH_CONFIG_DIR = resolve(environment.GH_CONFIG_DIR);
+          githubEnvironment.GH_CONFIG_DIR = resolve(environment.GH_CONFIG_DIR);
+
+          for (const key of GITHUB_GIT_ENVIRONMENT) {
+            const value = environment[key];
+
+            if (value !== undefined) {
+              githubEnvironment[key] = value;
+            }
+          }
+
+          Object.assign(agentEnvironment, githubEnvironment);
         }
 
         if (executed) {
@@ -334,7 +358,7 @@ async function executeLocked(
             ...(request.overrides ?? []),
             // Codex shell filtering must preserve the same nonsecret cache paths
             // supplied to the CLI and its other children.
-            ...Object.entries(packageCaches).map(
+            ...Object.entries({ ...packageCaches, ...githubEnvironment }).map(
               ([key, path]) => `shell_environment_policy.set.${key}=${JSON.stringify(path)}`,
             ),
             'sandbox_mode="workspace-write"',

@@ -1,6 +1,16 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, mkdir, readFile, rm, writeFile, stat, symlink, chmod } from "node:fs/promises";
+import {
+  mkdtemp,
+  mkdir,
+  readFile,
+  rm,
+  writeFile,
+  stat,
+  symlink,
+  chmod,
+  utimes,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -54,6 +64,7 @@ const RECEIPT_SCHEMA = v.strictObject({
   event: v.picklist(["check_started", "check_completed"]),
   checkId: v.string(),
   recordedAt: v.pipe(v.string(), v.isoTimestamp()),
+  evidence: v.optional(v.array(v.string())),
 });
 
 let root: string;
@@ -210,6 +221,73 @@ test("real MCP lifecycle durably brackets a real capture", async () => {
   expect(output).not.toContain(root);
 });
 
+// Completion must freeze fresh command bytes before acknowledging the check.
+// A live log growing later, stale/empty input or capture-dir substitution must
+// not create an invalid or misleading final evidence package.
+test("command completion freezes a fresh live log within the check interval", async () => {
+  const c = client();
+  const started = receipt(await call(c, "start_check", start("startup")));
+  await mkdir(join(root, "runtime-logs"));
+  const source = join(root, "runtime-logs/client.log");
+  await writeFile(source, "Ready; HTTP health 200\n");
+
+  const completed = receipt(
+    await call(c, "complete_check", complete("startup", ["runtime-logs/client.log"])),
+  );
+
+  const capturedPath = completed.evidence?.[0];
+  expect(capturedPath).toMatch(/^diagnostics\/command-captures\/[^/]+\/capture-1\.log$/);
+
+  if (!capturedPath) {
+    throw new Error("Expected runner-owned command capture");
+  }
+
+  const frozen = join(root, capturedPath);
+  await writeFile(source, "Ready; HTTP health 200\nLater request logged\n");
+  expect(await readFile(frozen, "utf8")).toBe("Ready; HTTP health 200\n");
+  const capturedAt = Date.parse((await stat(frozen)).mtime.toISOString());
+  expect(capturedAt).toBeGreaterThanOrEqual(Date.parse(started.recordedAt));
+  expect(capturedAt).toBeLessThanOrEqual(Date.parse(completed.recordedAt));
+  expect((await stat(frozen)).mode & 0o777).toBe(0o400);
+
+  const completedEvent = v.parse(
+    v.object({ evidence: v.array(v.string()) }),
+    JSON.parse((await journal()).trim().split("\n")[1] ?? "null"),
+  );
+
+  expect(completedEvent.evidence).toEqual([capturedPath]);
+  await c.stop();
+  const resumed = client();
+  expect((await resumed.rpc("ping")).result).toEqual({});
+});
+
+test.each(["stale", "empty", "oversized", "symlink-capture-root"])(
+  "command snapshot refuses %s evidence without completing the journal",
+  async (kind) => {
+    const c = client();
+    receipt(await call(c, "start_check", start()));
+    const previous = await journal();
+    await writeFile(join(root, "capture.log"), kind === "empty" ? "" : "fresh output");
+
+    if (kind === "stale") {
+      await utimes(join(root, "capture.log"), new Date(0), new Date(0));
+    }
+
+    if (kind === "oversized") {
+      await writeFile(join(root, "capture.log"), Buffer.alloc(16 * 1024 * 1024 + 1));
+    }
+
+    if (kind === "symlink-capture-root") {
+      await symlink(root, join(root, "diagnostics"));
+    }
+
+    expect(
+      (await call(c, "complete_check", complete("check", ["capture.log"]))).result?.isError,
+    ).toBe(true);
+    expect(await journal()).toBe(previous);
+  },
+);
+
 test("serialized calls reject invalid transitions and authored fields without journal mutation", async () => {
   const c = client();
 
@@ -291,6 +369,7 @@ test.each(["browser", "http", "command"])(
     await symlink(root, join(root, "linked-directory"));
     const c = client();
     receipt(await call(c, "start_check", start("check", method)));
+    await writeFile(join(root, "capture.txt"), "fresh capture during the active check");
     const previous = await journal();
 
     const paths =
