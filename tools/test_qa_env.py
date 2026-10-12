@@ -115,6 +115,34 @@ class QaEnvDownload(unittest.TestCase):
                     self.download()
                 self.assertEqual(self.destination.read_bytes(), PAYLOAD)
 
+    def test_deployment_key_has_private_directory_under_traversable_runtime_root(self):
+        shared = self.root / "private-runtime"
+        shared.mkdir(mode=0o750)
+        os.chown(shared, 0, 65534)
+        shared.chmod(0o750)
+        # Match the deployed root: the worker group traverses to its auth homes.
+        # The deployment credential's real configured path must have its own leaf.
+        destination = shared / credentials.QA_DEPLOYMENT_FILE.relative_to("/etc/factory-private")
+        original = shared.stat()
+        payload = b'{"vercelToken":"synthetic-deployment-key","targets":[]}'
+        credentials.install(destination, payload, 0, 0, 0o600,
+                            dir_uid=0, dir_gid=0, dir_mode=0o700)
+        self.assertEqual(destination.read_bytes(), payload)
+        current = shared.stat()
+        self.assertEqual((current.st_uid, current.st_gid, stat.S_IMODE(current.st_mode)),
+                         (original.st_uid, original.st_gid, stat.S_IMODE(original.st_mode)))
+        for path, mode in ((destination.parent, 0o700), (destination, 0o600)):
+            info = path.stat()
+            self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)), (0, 0, mode))
+        for mode in ("r", "r+"):
+            denied = subprocess.run(
+                [sys.executable, "-c", "import sys; open(sys.argv[1],sys.argv[2])",
+                 str(destination), mode], user=65534, group=65534, extra_groups=[], capture_output=True,
+            )
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertIn(b"PermissionError", denied.stderr)
+            self.assertNotIn(b"synthetic-deployment-key", denied.stdout + denied.stderr)
+
     def test_refuses_redirected_or_exposed_installation(self):
         for hazard in ("parent-symlink", "file-symlink", "hardlink", "public-directory", "public-file"):
             with self.subTest(hazard=hazard):

@@ -93,8 +93,10 @@ When an operator installs the updated code on a verified idle AL2023 worker,
 add `--qa-deployments` to the existing `--qa-app-runtime` installer invocation.
 The installer also copies `tools/qa-deployments.ts` beside the root helper.
 It configures the root helper path and worker feature flag; credential sync
-installs `/etc/factory-private/deployments.json` as root:root `0600` with a `0700`
-parent. Existing workers retain their installed behavior until explicitly updated.
+installs `/etc/factory-private/deployment-metadata/deployments.json` as root:root
+`0600` with its own root:root `0700` directory. The shared runtime root retains
+its existing traversal permissions for the worker's authentication directories.
+Existing workers retain their installed behavior until explicitly updated.
 The helper starts before credential sync and reads this private file per lookup,
 so a first install or a refreshed credential is used after that boot's download.
 No installation starts a QA lease. Use the reserved-mailbox and fresh-boot
