@@ -21,6 +21,7 @@ export async function runDeployCli(
       region: { type: "string" },
       image: { type: "string" },
       "first-install": { type: "boolean" },
+      "restore-host": { type: "boolean" },
       replace: { type: "boolean" },
       "qa-idle-stop-migration": { type: "boolean" },
       plan: { type: "boolean" },
@@ -50,17 +51,23 @@ export async function runDeployCli(
 
   const mode = values["first-install"]
     ? "first-install"
-    : values["qa-idle-stop-migration"]
-      ? "qa-idle-stop-migration"
-      : "replace";
+    : values["restore-host"]
+      ? "restore-host"
+      : values["qa-idle-stop-migration"]
+        ? "qa-idle-stop-migration"
+        : "replace";
 
   if (action === "coordinator") {
     if (!values.image || !immutable.test(values.image)) {
       throw new Error("deploy requires immutable repository@sha256 image");
     }
 
-    if (Boolean(values["first-install"]) === Boolean(values.replace) || values["command-id"]) {
-      throw new Error("Choose exactly one of --first-install or --replace");
+    if (
+      [values["first-install"], values["restore-host"], values.replace].filter(Boolean).length !==
+        1 ||
+      values["command-id"]
+    ) {
+      throw new Error("Choose exactly one of --first-install, --restore-host or --replace");
     }
 
     if (values["qa-idle-stop-migration"] && !values.replace) {
@@ -74,10 +81,11 @@ export async function runDeployCli(
     values.replace ||
     values["qa-idle-stop-migration"] ||
     values["first-install"] ||
+    values["restore-host"] ||
     values.plan
   ) {
     throw new Error(
-      "Usage: factory deploy coordinator --instance-id <id> --region <region> --image <repository@sha256> (--first-install|--replace) [--plan]; factory deploy status --instance-id <id> --region <region> --command-id <id>",
+      "Usage: factory deploy coordinator --instance-id <id> --region <region> --image <repository@sha256> (--first-install|--restore-host|--replace) [--plan]; factory deploy status --instance-id <id> --region <region> --command-id <id>",
     );
   }
 

@@ -184,7 +184,7 @@ function usage(): string {
     "  factory agent conversation remote-continue <conversation-id> --message-file <path>",
     "  factory agent conversation status <conversation-id>",
     "  factory agent conversation recover <conversation-id> --expected-version <number> --expected-claim-id <uuid> --acknowledge-interruption",
-    "  factory deploy coordinator --instance-id <id> --region <region> --image <repository@sha256> (--first-install|--replace) [--plan]",
+    "  factory deploy coordinator --instance-id <id> --region <region> --image <repository@sha256> (--first-install|--restore-host|--replace) [--plan]",
     "  factory deploy status --instance-id <id> --region <region> --command-id <id>",
   ].join("\n");
 }

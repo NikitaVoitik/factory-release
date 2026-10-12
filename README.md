@@ -247,7 +247,14 @@ pnpm factory deploy coordinator --instance-id "$INSTANCE_ID" --region "$REGION" 
 ```
 
 `IMAGE` must identify an immutable `repository@sha256:...` digest. First installation
-uses `--first-install` instead of `--replace`. Execute only under the operator's
+uses `--first-install` instead of `--replace`. A replacement host with the retained
+database uses `--restore-host`: it requires existing SQLite data, no installed
+service or selected image, and a successful read-only database compatibility check
+before installing the service or admitting work. `--first-install` still refuses
+an existing database. Preview restoration with the same command and `--restore-host --plan`.
+For retained-data preparation and the verified AWS restoration, see the
+[restoration receipt](docs/recovery/factory-runtime-20261011.md).
+Execute only under the operator's
 approved deployment procedure; [deploy CLI](src/cli/deploy-cli.ts) and
 [host protocol](src/deployment/deploy-host.sh) implement drain, preflight, replacement
 and recovery. Native QA source is updated separately while idle with no active lease.
