@@ -319,6 +319,73 @@ function get(host, port) {
             self.assertEqual(r.stdout.strip(), "")
         self.contract_passed = True
 
+    def test_install_can_replace_a_checkout_owned_generated_file(self):
+        self.prepare("staging")
+        source = self.workspace / "client/worker-source"
+        target = self.workspace / "client/worker-target"
+        for file, contents in [(source, "new worker"), (target, "old worker")]:
+            file.write_text(contents)
+            os.chown(file, 65534, 65534)
+            file.chmod(0o644)
+        result = self.request(action="run", runId=self.run_id, repository="client", command=[
+            "node", "-e", "require('fs').copyFileSync('worker-source','worker-target')",
+        ])
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["result"]["exitCode"], 0)
+        self.assertEqual(target.read_text(), "new worker")
+        self.contract_passed = True
+
+    def test_client_compilation_can_use_more_than_three_gibibytes(self):
+        self.prepare("staging")
+        result = self.request(action="run", runId=self.run_id, repository="client", command=[
+            "node", "-e", "const buffer=Buffer.alloc(3.25*1024**3,1);"
+            "if(buffer[buffer.length-1]!==1 || process.memoryUsage().rss<=3*1024**3) process.exit(52);"
+            "console.log('client-compilation-memory-budget-verified')",
+        ])
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["result"]["exitCode"], 0)
+        self.assertIn("client-compilation-memory-budget-verified", result["result"]["output"])
+        self.contract_passed = True
+
+    def test_background_job_reports_exit_and_memory_kill_before_cleanup(self):
+        self.prepare("staging")
+
+        def finished(job):
+            deadline = time.monotonic() + 30
+            while True:
+                result = self.request(action="job-status", runId=self.run_id,
+                                      repository="client", jobId=job)
+                self.assertTrue(result["ok"])
+                receipt = result["result"]
+                if receipt["state"] == "exited":
+                    return receipt
+                if time.monotonic() >= deadline:
+                    self.fail("Background job did not produce an exit receipt")
+                time.sleep(0.05)
+
+        failed = self.request(action="start", runId=self.run_id, repository="client",
+                              command=["node", "-e", "process.exit(23)"])
+        first = finished(failed["result"]["jobId"])
+        self.assertEqual(first["processExitCode"], 23)
+        self.assertFalse(first["oomKilled"])
+        lowered = subprocess.run(["docker", "update", "--memory", "256m", "--memory-swap", "256m",
+                                  "qa-app-client-" + self.run_id], capture_output=True)
+        self.assertEqual(lowered.returncode, 0)
+        killed = self.request(action="start", runId=self.run_id, repository="client", command=[
+            "node", "-e", "const buffer=Buffer.alloc(768*1024**2,1); console.log(buffer.length)",
+        ])
+        second = finished(killed["result"]["jobId"])
+        self.assertEqual(second["processExitCode"], 137)
+        self.assertTrue(second["oomKilled"])
+        self.assertGreater(second["oomKillCount"], 0)
+        self.assertTrue(self.request(action="stop", runId=self.run_id, repository="client")["ok"])
+        released = self.request(action="release", runId=self.run_id)
+        self.assertTrue(released["ok"])
+        receipts = {item["jobId"]: item for item in released["result"]["jobs"]}
+        self.assertEqual(receipts[first["jobId"]]["processExitCode"], 23)
+        self.assertTrue(receipts[second["jobId"]]["oomKilled"])
+        self.contract_passed = True
+
     def test_owner_exit_cleans_dependencies_and_files(self):
         from concurrent.futures import ThreadPoolExecutor
         owner = subprocess.Popen(["sleep", "60"])

@@ -1,14 +1,30 @@
 import { createConnection } from "node:net";
 import { randomUUID } from "node:crypto";
-import { writeFile, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { writeFile, rm, mkdir } from "node:fs/promises";
+import { join, dirname } from "node:path";
 import type { RuntimeSelection } from "../runtime-selection.ts";
 import type { ResolvedRuntime } from "./runtime-policy.ts";
 import * as v from "valibot";
 
 const REPLY = v.object({
   ok: v.boolean(),
-  result: v.optional(v.object({ cleaned: v.optional(v.boolean()) })),
+  result: v.optional(
+    v.object({
+      cleaned: v.optional(v.boolean()),
+      jobs: v.optional(
+        v.array(
+          v.strictObject({
+            jobId: v.string(),
+            repository: v.string(),
+            state: v.picklist(["starting", "running", "exited", "stopped", "unavailable"]),
+            processExitCode: v.nullable(v.number()),
+            oomKillCount: v.nullable(v.number()),
+            oomKilled: v.nullable(v.boolean()),
+          }),
+        ),
+      ),
+    }),
+  ),
 });
 
 type RuntimeRequest =
@@ -25,8 +41,8 @@ type RuntimeRequest =
   | { action: "release"; runId: string }
   | { action: "status" };
 
-async function request(socketPath: string, body: RuntimeRequest): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
+async function request(socketPath: string, body: RuntimeRequest) {
+  return await new Promise<v.InferOutput<typeof REPLY>["result"]>((resolve, reject) => {
     const socket = createConnection(socketPath);
     let input = "";
     socket.setTimeout(body.action === "prepare" ? 1_200_000 : 45_000, () =>
@@ -41,11 +57,10 @@ async function request(socketPath: string, body: RuntimeRequest): Promise<void> 
         socket.destroy(new Error("Invalid QA app helper response"));
       } else if (input.includes("\n")) {
         socket.end();
-        // The root service exposes only a boolean receipt to this caller.
         const reply = v.parse(REPLY, JSON.parse(input.split("\n", 1)[0]));
 
         if (reply.ok && (body.action === "prepare" || reply.result?.cleaned === true)) {
-          resolve();
+          resolve(reply.result);
         } else {
           reject(new Error("QA app runtime preparation or cleanup failed"));
         }
@@ -73,9 +88,11 @@ export class QaAppRuntime {
   private readonly socket: string;
   private readonly runId = randomUUID();
   private manifest: string | undefined;
+  private readonly diagnosticsPath: string | undefined;
 
-  constructor(socket: string) {
+  constructor(socket: string, diagnosticsPath?: string) {
     this.socket = socket;
+    this.diagnosticsPath = diagnosticsPath;
   }
 
   async prepare(
@@ -110,6 +127,8 @@ export class QaAppRuntime {
         : "Use the staging API. Factory prepared the local client's staging profile; it has created no database or Redis. Do not start a local backend.",
       `Run app commands through: ${command} exec REPOSITORY -- COMMAND ARGUMENTS`,
       `Start a long-running app through: ${command} start REPOSITORY -- COMMAND ARGUMENTS. This returns a jobId; read sanitized logs with: ${command} logs REPOSITORY JOB_ID. Stop that repository's processes with: ${command} stop REPOSITORY.`,
+      `Inspect process exit and memory kills with: ${command} job-status REPOSITORY JOB_ID. Save this receipt with startup evidence before restarting a failed app. The runner also preserves job receipts at cleanup.`,
+      "Run dependency installation as a separate exec command and require its exit code to be zero before starting the app. App readiness requires the selected route to finish loading and its visible controls to work in the browser; a jobId, Next.js Ready message, HTTP 200 headers or a loading shell does not complete startup verification.",
       "Commands run inside persistent per-run Node containers at /workspace/REPOSITORY, using the selected fixed env for both builds and runtime. Server/client use Node 22; parser uses Node 24. npm is available; use npx pnpm when the candidate requires pnpm. Container files under /tmp last until that app container stops. Bind servers to 0.0.0.0; only the selected localhost ports are published to the host browser.",
       "Use the helper for application commands, including installs/migrations/seeds/tests; keep git source selection and browser interaction in the native agent. New container-written files may be root-owned; modify or remove them through the helper. Never use Docker directly. The helper does not fabricate third-party integrations or missing secret files: investigate and report a specific setup blocker when one is required.",
       "Factory releases app containers, env mounts, networks, caches and database volumes after this invocation or an owner-process exit. Do not put raw app output containing newly generated credentials in evidence; helper redaction covers supplied credential values, not every possible application response.",
@@ -118,7 +137,16 @@ export class QaAppRuntime {
 
   async release(): Promise<void> {
     try {
-      await request(this.socket, { action: "release", runId: this.runId });
+      const receipt = await request(this.socket, { action: "release", runId: this.runId });
+
+      if (this.diagnosticsPath && receipt?.jobs) {
+        await mkdir(dirname(this.diagnosticsPath), { recursive: true });
+        await writeFile(
+          this.diagnosticsPath,
+          JSON.stringify({ runId: this.runId, jobs: receipt.jobs }),
+          { mode: 0o600 },
+        );
+      }
     } finally {
       if (this.manifest) {
         await rm(this.manifest, { force: true });

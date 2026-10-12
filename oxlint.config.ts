@@ -18,6 +18,7 @@ export default defineConfig({
     ".codex/**",
     ".continue/**",
     ".cursor/**",
+    ".delta/**",
     ".gemini/**",
     ".opencode/**",
     ".pi/**",

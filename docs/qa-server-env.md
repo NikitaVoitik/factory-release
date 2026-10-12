@@ -94,6 +94,19 @@ this does not prove that a particular live S3 object has been published.
 | Local frontend, staging backend | Same-origin `/api/proxy`, staging API    | None                                                  |
 | Local frontend and backend      | Same-origin proxy to the isolated server | PostgreSQL 17 with pgvector, main Redis, parser Redis |
 
+The client app container has a 6 GiB memory budget; other app containers retain
+3 GiB. Budget these together with the native worker, browser and local dependency
+services when choosing the worker instance. Application containers retain
+`DAC_OVERRIDE` and `FOWNER` so installs can replace checkout-owned generated
+files; supplied env mounts stay read-only and all other capabilities are dropped.
+
+Start verification after dependency installation succeeds. Require the selected
+browser route to finish loading and a relevant visible control to work. A job ID,
+dev-server ready message, or HTTP 200 response headers alone are insufficient.
+Use the supplied command's `job-status REPOSITORY JOB_ID` action to inspect process
+exits and memory kills before restarting an app. The runner saves job receipts in
+`diagnostics/app-runtime.json` before cleanup, including jobs from stopped apps.
+
 Factory prepares both client profiles privately and exposes the selected one as
 `client/.env`. Server, parser and social-data-package receive their private `.env`
 only for local-backend runs. Each exposed file uses a read-only bind mount: the

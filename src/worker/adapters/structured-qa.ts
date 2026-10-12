@@ -226,7 +226,7 @@ export class CodexStructuredQaAdapter implements QaAgent {
 
     const appRuntime =
       appSocket && input.runtimeSelection.client === "local"
-        ? new QaAppRuntime(appSocket)
+        ? new QaAppRuntime(appSocket, join(input.artifactDirectory, "diagnostics/app-runtime.json"))
         : undefined;
 
     let report: QaAgentReport;
