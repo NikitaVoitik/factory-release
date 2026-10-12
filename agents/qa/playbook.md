@@ -78,6 +78,7 @@ When configured, use `deployments.get_active_deployment` with `repository` to in
 
 ## Verification interfaces
 
+- Complete local startup verification after dependency installation succeeds, the selected browser route finishes loading, and a relevant visible control works. Keep startup pending while the UI is blank, loading or showing a framework error. For local app failures, preserve the helper's job-status receipt alongside sanitized logs before stopping or restarting the process; it distinguishes command exits and container memory kills. The runner captures job receipts in `diagnostics/app-runtime.json` before cleanup.
 - Prefer user-visible roles, labels and accessible names for UI checks. Verify fresh sign-in and completed application bootstrap before relying on authenticated UI state.
 - Depth-limited snapshots can hide nested UI. Before declaring a control absent or UI blocked, confirm the relevant state with a full or targeted role snapshot using existing public roles and accessible names; no DOM selector foundations are needed.
 - For canvas controls, inspect the selected source for supported keyboard shortcuts before relying on context menus or touch-only buttons. product board search uses Cmd+F on macOS and Ctrl+F on Linux/Windows; send the complete modifier chord through `browser_press_key`, then verify that the product search dialog opened.

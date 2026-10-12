@@ -14,6 +14,10 @@ const REPLY = v.object({
       exitCode: v.optional(v.number()),
       jobId: v.optional(v.string()),
       stopped: v.optional(v.boolean()),
+      state: v.optional(v.picklist(["starting", "running", "exited", "stopped", "unavailable"])),
+      processExitCode: v.optional(v.nullable(v.number())),
+      oomKillCount: v.optional(v.nullable(v.number())),
+      oomKilled: v.optional(v.nullable(v.boolean())),
     }),
   ),
 });
@@ -21,8 +25,8 @@ const REPLY = v.object({
 async function main() {
   const [flag, manifestPath, action, repository, ...args] = process.argv.slice(2);
 
-  if (flag !== "--manifest" || !["exec", "start", "logs", "stop"].includes(action)) {
-    throw new Error("Use --manifest PATH exec|start|logs|stop REPOSITORY -- COMMAND");
+  if (flag !== "--manifest" || !["exec", "start", "logs", "job-status", "stop"].includes(action)) {
+    throw new Error("Use --manifest PATH exec|start|logs|job-status|stop REPOSITORY -- COMMAND");
   }
 
   const manifest = v.parse(MANIFEST, JSON.parse(await fs.readFile(manifestPath, "utf8")));
@@ -36,7 +40,7 @@ async function main() {
         ? args.slice(1)
         : args
       : undefined,
-    jobId: action === "logs" ? args[0] : undefined,
+    jobId: ["logs", "job-status"].includes(action) ? args[0] : undefined,
   };
 
   const reply = await new Promise<v.InferOutput<typeof REPLY>>((resolve, reject) => {

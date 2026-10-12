@@ -67,7 +67,7 @@ const REQUEST_SCHEMA = v.union([
     command: v.array(v.string()),
   }),
   v.strictObject({
-    action: v.literal("logs"),
+    action: v.picklist(["logs", "job-status"]),
     runId: v.string(),
     repository: v.picklist(REPOSITORIES),
     jobId: v.string(),
@@ -128,11 +128,21 @@ type DockerBody = {
 
 type CommandResult = { exitCode: number; output: string };
 
+type JobStatus = {
+  jobId: string;
+  repository: Repository;
+  state: "starting" | "running" | "exited" | "stopped" | "unavailable";
+  processExitCode: number | null;
+  oomKillCount: number | null;
+  oomKilled: boolean | null;
+};
+
 type RuntimeResult =
   | DeploymentReceipt
   | CommandResult
-  | { cleaned: boolean }
-  | { stopped: boolean }
+  | JobStatus
+  | { cleaned: boolean; jobs?: JobStatus[] }
+  | { stopped: boolean; jobs: JobStatus[] }
   | { jobId: string }
   | {
       runId: string;
@@ -149,7 +159,16 @@ type ActiveState = CleanupState & {
   created: number;
   profiles: Partial<Record<Repository, { source: string; values: Env }>>;
   apps: Partial<Record<Repository, string>>;
-  jobs: { [id: string]: { repository: Repository; log: string } };
+  jobs: {
+    [id: string]: {
+      repository: Repository;
+      log: string;
+      pid: string;
+      exit: string;
+      oomBefore: number | null;
+      receipt?: JobStatus;
+    };
+  };
   secrets: string[];
   network: string;
   backend: "local" | "staging";
@@ -768,9 +787,9 @@ async function app(repo: Repository): Promise<string> {
       })),
     ],
     CapDrop: ["ALL"],
-    CapAdd: ["DAC_OVERRIDE"],
+    CapAdd: ["DAC_OVERRIDE", "FOWNER"],
     SecurityOpt: ["no-new-privileges"],
-    Memory: 3 * 1024 ** 3,
+    Memory: (repo === "client" ? 6 : 3) * 1024 ** 3,
     PidsLimit: 1024,
   };
 
@@ -788,6 +807,93 @@ async function app(repo: Repository): Promise<string> {
   current().apps[repo] = name;
 
   return name;
+}
+
+async function inspectJob(container: string, pid = "", exit = "") {
+  const output = await checked([
+    "docker",
+    "exec",
+    container,
+    "node",
+    "-e",
+    `const fs=require('node:fs');
+function read(path) { try { return fs.readFileSync(path,'utf8'); } catch { return ''; } }
+const [pidPath,exitPath]=process.argv.slice(1);
+const pid=Number(read(pidPath));
+const finished=read(exitPath).trim();
+let running=false;
+if(pid>0) { try { process.kill(pid,0); running=true; } catch {} }
+const counters=read('/sys/fs/cgroup/memory.events') || read('/sys/fs/cgroup/memory/memory.oom_control');
+const counter=counters.match(/^oom_kill ([0-9]+)$/m);
+console.log(JSON.stringify({started:pid>0,running,exitCode:finished===''?null:Number(finished),oomKills:counter?Number(counter[1]):null}));`,
+    pid,
+    exit,
+  ]);
+
+  return v.parse(
+    v.strictObject({
+      started: v.boolean(),
+      running: v.boolean(),
+      exitCode: v.nullable(v.number()),
+      oomKills: v.nullable(v.number()),
+    }),
+    JSON.parse(output),
+  );
+}
+
+async function jobStatus(jobId: string): Promise<JobStatus> {
+  const job = current().jobs[jobId];
+  assert(job !== undefined);
+
+  if (job.receipt) {
+    return job.receipt;
+  }
+
+  const container = current().apps[job.repository];
+  assert(container !== undefined);
+  const info = await inspectJob(container, job.pid, job.exit).catch(() => undefined);
+
+  const state = !info
+    ? "unavailable"
+    : info.exitCode !== null
+      ? "exited"
+      : info.running
+        ? "running"
+        : info.started
+          ? "exited"
+          : "starting";
+
+  const oomKillCount =
+    info?.oomKills !== null && info?.oomKills !== undefined && job.oomBefore !== null
+      ? Math.max(0, info.oomKills - job.oomBefore)
+      : null;
+
+  const receipt: JobStatus = {
+    jobId,
+    repository: job.repository,
+    state,
+    processExitCode: info?.exitCode ?? null,
+    oomKillCount,
+    oomKilled: oomKillCount === null ? null : state === "exited" && oomKillCount > 0,
+  };
+
+  if (state === "exited") {
+    job.receipt = receipt;
+  }
+
+  return receipt;
+}
+
+async function jobReceipts(repository?: Repository): Promise<JobStatus[]> {
+  const selected = [];
+
+  for (const [jobId, job] of Object.entries(current().jobs)) {
+    if (repository === undefined || job.repository === repository) {
+      selected.push(jobId);
+    }
+  }
+
+  return await Promise.all(selected.map(async (jobId) => await jobStatus(jobId)));
 }
 
 async function handle(request: RuntimeRequest): Promise<RuntimeResult> {
@@ -835,19 +941,37 @@ async function handle(request: RuntimeRequest): Promise<RuntimeResult> {
   assert(active !== undefined && current().id === request.runId);
 
   if (request.action === "release") {
+    const jobs = await jobReceipts();
     await cleanup(current());
 
-    return { cleaned: true };
+    return { cleaned: true, jobs };
   }
 
-  assert(["run", "start", "logs", "stop"].includes(request.action));
+  assert(["run", "start", "logs", "job-status", "stop"].includes(request.action));
+
+  if (request.action === "job-status") {
+    assert(current().jobs[request.jobId]?.repository === request.repository);
+
+    return await jobStatus(request.jobId);
+  }
+
   const container = await app(request.repository);
 
   if (request.action === "stop") {
+    const jobs = await jobReceipts(request.repository);
     await checked(["docker", "rm", "-f", container]);
+
+    for (const receipt of jobs) {
+      if (receipt.state === "running" || receipt.state === "starting") {
+        receipt.state = "stopped";
+      }
+
+      current().jobs[receipt.jobId].receipt = receipt;
+    }
+
     delete current().apps[request.repository];
 
-    return { stopped: true };
+    return { stopped: true, jobs };
   }
 
   if (request.action === "logs") {
@@ -858,6 +982,7 @@ async function handle(request: RuntimeRequest): Promise<RuntimeResult> {
     return { ...result, output: redact(result.output) };
   }
 
+  assert("command" in request);
   assert(
     Array.isArray(request.command) &&
       request.command.length > 0 &&
@@ -869,6 +994,10 @@ async function handle(request: RuntimeRequest): Promise<RuntimeResult> {
     const jobId = randomUUID(),
       log = "/tmp/factory-qa-" + jobId + ".log";
 
+    const pid = "/tmp/factory-qa-" + jobId + ".pid";
+    const exit = "/tmp/factory-qa-" + jobId + ".exit";
+    const oomBefore = (await inspectJob(container)).oomKills;
+
     await checked([
       "docker",
       "exec",
@@ -876,12 +1005,14 @@ async function handle(request: RuntimeRequest): Promise<RuntimeResult> {
       container,
       "sh",
       "-c",
-      'log="$1"; shift; exec "$@" >"$log" 2>&1',
+      'log="$1"; pid="$2"; receipt="$3"; shift 3; printf "%s\\n" "$$" >"$pid"; "$@" >"$log" 2>&1; code=$?; printf "%s\\n" "$code" >"$receipt"; exit "$code"',
       "factory-start",
       log,
+      pid,
+      exit,
       ...request.command,
     ]);
-    current().jobs[jobId] = { repository: request.repository, log };
+    current().jobs[jobId] = { repository: request.repository, log, pid, exit, oomBefore };
 
     return { jobId };
   }
