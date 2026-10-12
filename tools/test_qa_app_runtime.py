@@ -1,0 +1,383 @@
+"""Real Linux/root/Docker contract; synthetic credentials, no model turns.
+
+Run with FACTORY_QA_APP_SMOKE=1 as root on an isolated Docker-capable host.
+Failure cases: wrong profile/ports, staging DB fallback, absent pgvector,
+unready services, readable backend secrets, editable envs, leaked logs,
+or dependencies left behind after release/crash. Existing credential-copy
+tests cannot exercise these application and container lifecycle contracts.
+"""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+import unittest
+import uuid
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+@unittest.skipUnless(os.environ.get("FACTORY_QA_APP_SMOKE") == "1", "Opt-in real root/Linux/Docker proof")
+class QaAppRuntimeContract(unittest.TestCase):
+    def setUp(self):
+        self.assertEqual(os.geteuid(), 0)
+        self.assertEqual(os.uname().sysname, "Linux")
+        self.temp = tempfile.TemporaryDirectory(prefix="qa-app-contract-", dir="/var/lib")
+        self.addCleanup(self.cleanup)
+        self.root = Path(self.temp.name)
+        self.root.chmod(0o755)
+        self.workspaces = self.root / "workspaces"
+        self.workspaces.mkdir()
+        os.chown(self.workspaces, 65534, 65534)
+        self.workspace = self.workspaces / "attempt"
+        self.workspace.mkdir(mode=0o700)
+        os.chown(self.workspace, 65534, 65534)
+        self.bases = self.root / "bases"
+        self.bases.mkdir(mode=0o700)
+        self.secret = "synthetic-private-key-" + uuid.uuid4().hex
+        for repo in ("client", "server", "parser", "social-data-package"):
+            path = self.workspace / repo
+            path.mkdir()
+            os.chown(path, 65534, 65534)
+            base = self.bases / (repo + ".env")
+            base.write_text(
+                "DB_HOST=must-not-contact-staging.invalid\nDB_PORT=1\n"
+                "DB_NAME=wrong_database\nDB_PASS=wrong_password\n"
+                "REDIS_HOST=must-not-contact-staging.invalid\nREDIS_PORT=1\n"
+                "OPENAI_API_KEY='" + self.secret + "'\n"
+                "PRODUCT_STAGING_QA_PASSWORD='" + self.secret + "'\n"
+                "FIXTURE_JSON='{\"quote\": \"literal\", \"slash\": \"a\\nb\"}'\n"
+                "NEXT_PUBLIC_API_URL=https://wrong.invalid\n"
+                "BACKEND_URL=https://wrong.invalid\n"
+                "NEXT_PUBLIC_APP_URL=http://127.0.0.1:1\n"
+            )
+            base.chmod(0o600)
+        self.socket = self.root / "runtime.sock"
+        self.config = self.root / "config.json"
+        self.config.write_text(json.dumps({
+            "uid": 65534, "gid": 65534,
+            "workspaceRoot": str(self.workspaces), "baseRoot": str(self.bases),
+            "stateRoot": str(self.root / "state"), "socket": str(self.socket),
+        }))
+        self.config.chmod(0o600)
+        self.log = (self.root / "service.log").open("wb")
+        # Match the installed root service's private umask: the sanitized client
+        # env must remain readable while backend snapshots stay private.
+        self.service = subprocess.Popen(
+            [shutil.which("node"), str(ROOT / "tools/qa-app-runtime.ts"), str(self.config)],
+            stdout=self.log, stderr=self.log, umask=0o077,
+        )
+        deadline = time.monotonic() + 10
+        while not self.socket.exists():
+            if self.service.poll() is not None:
+                self.fail("Runtime service failed before opening its socket")
+            if time.monotonic() >= deadline:
+                self.fail("Runtime service socket deadline exceeded")
+            time.sleep(0.05)
+        self.run_id = str(uuid.uuid4())
+
+    def request(self, **body):
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(300)
+            s.connect(str(self.socket))
+            s.sendall(json.dumps(body).encode() + b"\n")
+            data = b""
+            while b"\n" not in data:
+                chunk = s.recv(65536)
+                self.assertTrue(chunk, "Runtime connection closed before its receipt")
+                data += chunk
+            reply = json.loads(data.split(b"\n", 1)[0])
+        self.assertNotIn(self.secret, json.dumps(reply))
+        return reply
+
+    def prepare(self, backend):
+        reply = self.request(action="prepare", runId=self.run_id, ownerPid=os.getpid(),
+                             workspace=str(self.workspace), client="local", backend=backend,
+                             webUrl="http://127.0.0.1:43871", apiUrl=(
+                                 "http://127.0.0.1:43872" if backend == "local"
+                                 else "https://api.staging.example.com"))
+        self.assertTrue(reply["ok"], "Profile preparation must succeed")
+        return reply["result"]
+
+    def as_agent(self, code, *args):
+        def identity():
+            os.setgroups([])
+            os.setgid(65534)
+            os.setuid(65534)
+        return subprocess.run(["/usr/bin/python3", "-c", code, *map(str, args)],
+                              preexec_fn=identity, capture_output=True, text=True)
+
+    def test_staging_profile_is_readable_immutable_and_creates_no_dependencies(self):
+        receipt = self.prepare("staging")
+        self.assertEqual(receipt["dependencies"], [])
+        profile = self.workspace / "client/.env"
+        read = self.as_agent("import sys; print(open(sys.argv[1]).read())", profile)
+        self.assertEqual(read.returncode, 0)
+        self.assertIn("NEXT_PUBLIC_API_URL=/api/proxy", read.stdout)
+        self.assertIn("BACKEND_URL=https://api.staging.example.com", read.stdout)
+        self.assertIn("NEXT_PUBLIC_APP_URL=http://127.0.0.1:43871", read.stdout)
+        self.assertNotIn(self.secret, read.stdout)
+        self.assertNotIn("PRODUCT_STAGING_QA_PASSWORD", read.stdout)
+        for code in ["open(sys.argv[1],'w').write('changed')", "os.unlink(sys.argv[1])"]:
+            result = self.as_agent("import sys,os; " + code, profile)
+            self.assertNotEqual(result.returncode, 0)
+        manifest = self.workspace / ".qa-app-runtime.json"
+        manifest.write_text(json.dumps({"socket": str(self.socket), "runId": self.run_id}))
+        manifest.chmod(0o400)
+        os.chown(manifest, 65534, 65534)
+        cli = self.as_agent(
+            "import subprocess,sys; p=subprocess.run(sys.argv[1:]); sys.exit(p.returncode)",
+            shutil.which("node"), ROOT / "tools/qa-app-command.ts", "--manifest", manifest,
+            "exec", "client", "--", "node", "-e",
+            "console.log(JSON.stringify({url:process.env.BACKEND_URL,"
+            "privateMissing:process.env.PRODUCT_STAGING_QA_PASSWORD===undefined}));",
+        )
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        self.assertEqual(json.loads(cli.stdout), {"url": "https://api.staging.example.com", "privateMissing": True})
+        self.assertFalse(self.request(action="run", runId=self.run_id, repository="server",
+                                      command=["node", "-e", "process.exit(0)"])["ok"])
+        check = "import { verifyQaAppRuntimeCleanup } from '" + str(ROOT / "src/worker/qa-app-runtime.ts") + "';" + \
+                "await verifyQaAppRuntimeCleanup({FACTORY_QA_APP_RUNTIME_SOCKET:process.argv[1]});"
+        gate = self.as_agent("import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:]).returncode)",
+                             shutil.which("node"), "--input-type=module", "-e", check, self.socket)
+        self.assertNotEqual(gate.returncode, 0)
+        self.assertTrue(self.request(action="release", runId=self.run_id)["ok"])
+        gate = self.as_agent("import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:]).returncode)",
+                             shutil.which("node"), "--input-type=module", "-e", check, self.socket)
+        self.assertEqual(gate.returncode, 0)
+        # Exercise the production worker handoff as the real nonroot identity.
+        actor = "import { QaAppRuntime, verifyQaAppRuntimeCleanup } from '" + str(ROOT / "src/worker/qa-app-runtime.ts") + "';" + r"""
+import fs from 'node:fs/promises';
+const [socket,workspace,helper] = process.argv.slice(1);
+const app = new QaAppRuntime(socket);
+let gated = false;
+try {
+ await app.prepare(workspace,{client:'local',backend:'staging'},
+  {web:{url:'http://127.0.0.1:43871'},api:{url:'https://api.staging.example.com'}},helper);
+ const profile = await fs.readFile(workspace+'/client/.env','utf8');
+ if (!profile.includes('BACKEND_URL=https://api.staging.example.com') || profile.includes('PRODUCT_STAGING_QA_PASSWORD')) process.exitCode=48;
+ try { await verifyQaAppRuntimeCleanup({FACTORY_QA_APP_RUNTIME_SOCKET:socket}); }
+ catch { gated = true; }
+ if (!gated) process.exitCode=49;
+} finally { await app.release(); }
+await verifyQaAppRuntimeCleanup({FACTORY_QA_APP_RUNTIME_SOCKET:socket});
+const leftovers = (await fs.readdir(workspace)).filter(name=>/^\.qa-app-runtime-.*\.json$/.test(name));
+if (leftovers.length) process.exitCode=50;
+console.log('worker-handoff-and-release-verified');
+"""
+        handoff = self.as_agent("import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:]).returncode)",
+                                shutil.which("node"), "--input-type=module", "-e", actor,
+                                self.socket, self.workspace, ROOT / "tools/qa-app-command.ts")
+        self.assertEqual(handoff.returncode, 0, handoff.stderr)
+        self.assertIn("worker-handoff-and-release-verified", handoff.stdout)
+        self.contract_passed = True
+
+    def test_local_services_override_staging_and_are_private_then_cleaned_up(self):
+        receipt = self.prepare("local")
+        self.assertEqual(set(receipt["dependencies"]), {"postgres", "redis", "parser-redis"})
+        read = self.as_agent("import sys; open(sys.argv[1]).read()", self.workspace / "server/.env")
+        self.assertNotEqual(read.returncode, 0)
+        for repo in ("server", "parser"):
+            result = self.as_agent("import sys; open(sys.argv[1],'w').write('changed')",
+                                   self.workspace / repo / ".env")
+            self.assertNotEqual(result.returncode, 0)
+        # Install clients through the same agent command boundary used for builds/migrations.
+        install = self.request(action="run", runId=self.run_id, repository="server", command=[
+            "npm", "install", "--prefix", "/tmp/qa-probe", "--no-audit", "--no-fund",
+            "pg@8.16.3", "redis@5.8.2", "dotenv@17.3.1",
+        ])
+        self.assertTrue(install["ok"])
+        self.assertEqual(install["result"]["exitCode"], 0)
+        probe = r"""
+const { Client } = require('/tmp/qa-probe/node_modules/pg');
+const { createClient } = require('/tmp/qa-probe/node_modules/redis');
+(async () => {
+ const file = require('/tmp/qa-probe/node_modules/dotenv').parse(require('fs').readFileSync('.env'));
+ if (file.FIXTURE_JSON !== process.env.FIXTURE_JSON) process.exit(44);
+ const pg = new Client({host:process.env.DB_HOST,port:Number(process.env.DB_PORT),
+  user:process.env.DB_USER,password:process.env.DB_PASS,database:process.env.DB_NAME});
+ await pg.connect();
+ const result = await pg.query("SELECT current_database() AS db, '[1,2]'::vector AS v");
+ if (result.rows[0].db !== 'factory_qa' || result.rows[0].v !== '[1,2]') process.exit(41);
+ await pg.query('CREATE TABLE probe (value text)');
+ await pg.query("INSERT INTO probe VALUES ('isolated')");
+ await pg.end();
+ const redis = createClient({socket:{host:process.env.REDIS_HOST,port:Number(process.env.REDIS_PORT)}});
+ await redis.connect(); await redis.set('qa-probe','isolated');
+ if (await redis.get('qa-probe') !== 'isolated') process.exit(42);
+ await redis.quit();
+ console.log('local-database-and-cache-verified');
+ console.log(process.env.OPENAI_API_KEY);
+})().catch(() => process.exit(43));
+"""
+        run = self.request(action="run", runId=self.run_id, repository="server", command=["node", "-e", probe])
+        self.assertTrue(run["ok"])
+        self.assertEqual(run["result"]["exitCode"], 0)
+        self.assertIn("local-database-and-cache-verified", run["result"]["output"])
+        self.assertIn("[REDACTED]", run["result"]["output"])
+        parser = self.request(action="run", runId=self.run_id, repository="parser", command=[
+            "node", "-e", r"""
+const net = require('net');
+function get(host, port) {
+ return new Promise((resolve,reject) => {
+  const socket = net.createConnection({host,port:Number(port)});
+  socket.setTimeout(5000,()=>socket.destroy(new Error('cache deadline')));
+  socket.on('connect',()=>socket.write('GET qa-probe\r\n'));
+  socket.on('error',reject);
+  socket.on('data',data=>{socket.end();resolve(data.toString());});
+ });
+}
+(async()=>{
+ if (!process.versions.node.startsWith('24.')) process.exit(45);
+ const local = await get(process.env.REDIS_HOST,process.env.REDIS_PORT);
+ const main = await get(process.env.REDIS_MAIN_SERVICE_HOST,process.env.REDIS_MAIN_SERVICE_PORT);
+ if (local !== '$-1\r\n' || main !== '$8\r\nisolated\r\n') process.exit(46);
+ console.log('parser-cache-isolation-verified');
+})().catch(()=>process.exit(47));
+""",
+        ])
+        self.assertTrue(parser["ok"])
+        self.assertEqual(parser["result"]["exitCode"], 0)
+        self.assertIn("parser-cache-isolation-verified", parser["result"]["output"])
+        other_env = self.request(action="run", runId=self.run_id, repository="client", command=[
+            "node", "-e", "process.stdout.write(require('fs').readFileSync('/workspace/server/.env','utf8'))",
+        ])
+        self.assertTrue(other_env["ok"])
+        self.assertEqual(other_env["result"]["exitCode"], 0)
+        self.assertEqual(other_env["result"]["output"], "")
+        # The agent chooses startup, and the host browser can reach that app.
+        start = self.request(action="start", runId=self.run_id, repository="server", command=[
+            "node", "-e", "require('http').createServer((q,s)=>s.end('qa-app-ready'))"
+            ".listen(Number(process.env.APP_PORT),'0.0.0.0')",
+        ])
+        self.assertTrue(start["ok"])
+        import urllib.request
+        deadline = time.monotonic() + 20
+        while True:
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:43872", timeout=1) as response:
+                    self.assertEqual(response.read(), b"qa-app-ready")
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    self.fail("Agent-selected app did not become reachable")
+                time.sleep(0.05)
+        unknown = self.request(action="run", runId=self.run_id, repository="../server", command=["node"])
+        self.assertFalse(unknown["ok"])
+        released = self.request(action="release", runId=self.run_id)
+        self.assertTrue(released["ok"])
+        self.assertTrue(released["result"]["cleaned"])
+        self.assertFalse((self.workspace / "server/.env").exists())
+        # Independently query the daemon; a cleanup receipt alone isn't proof.
+        for kind in ("container", "network", "volume"):
+            r = subprocess.run(["docker", kind, "ls", "-q", "--filter",
+                                "label=product.factory.qa-run=" + self.run_id], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0)
+            self.assertEqual(r.stdout.strip(), "")
+        self.contract_passed = True
+
+    def test_owner_exit_cleans_dependencies_and_files(self):
+        from concurrent.futures import ThreadPoolExecutor
+        owner = subprocess.Popen(["sleep", "60"])
+        executor = ThreadPoolExecutor(max_workers=1)
+        try:
+            reply = self.request(action="prepare", runId=self.run_id, ownerPid=owner.pid,
+                                 workspace=str(self.workspace), client="local", backend="local",
+                                 webUrl="http://127.0.0.1:43871", apiUrl="http://127.0.0.1:43872")
+            self.assertTrue(reply["ok"])
+            running = executor.submit(self.request, action="run", runId=self.run_id,
+                                      repository="server", command=["sh", "-c", "touch /tmp/factory-active-command; exec sleep 300"])
+            deadline = time.monotonic() + 20
+            while True:
+                result = subprocess.run(["docker", "exec", "qa-app-server-" + self.run_id,
+                                         "test", "-f", "/tmp/factory-active-command"],
+                                        capture_output=True, text=True)
+                if result.returncode == 0:
+                    break
+                if time.monotonic() >= deadline:
+                    self.fail("Owner-exit scenario never reached app execution")
+                time.sleep(0.05)
+        finally:
+            owner.terminate()
+            owner.wait()
+        deadline = time.monotonic() + 30
+        while (self.workspace / "server/.env").exists():
+            if time.monotonic() >= deadline:
+                self.fail("Dead owner left an active runtime")
+            time.sleep(0.1)
+        self.assertNotEqual(running.result(timeout=10)["result"]["exitCode"], 0)
+        executor.shutdown(wait=True)
+        for kind in ("container", "network", "volume"):
+            result = subprocess.run(["docker", kind, "ls", "-q", "--filter",
+                                     "label=product.factory.qa-run=" + self.run_id],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.stdout.strip(), "")
+        self.contract_passed = True
+
+    def test_missing_env_fails_without_creating_services(self):
+        (self.bases / "parser.env").unlink()
+        result = self.request(action="prepare", runId=self.run_id, ownerPid=os.getpid(),
+                              workspace=str(self.workspace), client="local", backend="local",
+                              webUrl="http://127.0.0.1:43871", apiUrl="http://127.0.0.1:43872")
+        self.assertFalse(result["ok"])
+        self.assertFalse((self.workspace / "client/.env").exists())
+        result = subprocess.run(["docker", "container", "ls", "-aq", "--filter",
+                                 "label=product.factory.qa-run=" + self.run_id], capture_output=True, text=True)
+        self.assertEqual(result.stdout.strip(), "")
+        self.contract_passed = True
+
+    def test_service_restart_recovers_resources_after_a_crash(self):
+        self.prepare("local")
+        self.service.kill()
+        self.service.wait()
+        self.service = subprocess.Popen(
+            [shutil.which("node"), str(ROOT / "tools/qa-app-runtime.ts"), str(self.config)],
+            stdout=self.log, stderr=self.log,
+        )
+        deadline = time.monotonic() + 30
+        while True:
+            self.assertIsNone(self.service.poll(), "Recovery service exited before its receipt")
+            try:
+                status = self.request(action="status")
+                self.assertTrue(status["ok"])
+                self.assertTrue(status["result"]["cleaned"])
+                break
+            except (FileNotFoundError, ConnectionRefusedError):
+                if time.monotonic() >= deadline:
+                    self.fail("Crash recovery deadline exceeded")
+                time.sleep(0.05)
+        self.assertFalse((self.workspace / "server/.env").exists())
+        for kind in ("container", "network", "volume"):
+            result = subprocess.run(["docker", kind, "ls", "-q", "--filter",
+                                     "label=product.factory.qa-run=" + self.run_id],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.stdout.strip(), "")
+        self.contract_passed = True
+
+    def cleanup(self):
+        if hasattr(self, "service"):
+            if hasattr(self, "run_id") and self.service.poll() is None:
+                self.request(action="release", runId=self.run_id)
+            self.service.terminate()
+            self.service.wait(timeout=30)
+            self.log.close()
+        self.temp.cleanup()
+        proof = os.environ.get("FACTORY_QA_APP_PROOF_DIRECTORY")
+        if proof and hasattr(self, "run_id"):
+            directory = Path(proof)
+            directory.mkdir(mode=0o755, parents=True, exist_ok=True)
+            (directory / (self._testMethodName + ".json")).write_text(json.dumps({
+                "test": self._testMethodName, "runId": self.run_id,
+                "credentials": "synthetic", "cleanupCompleted": True,
+                "contractPassed": getattr(self, "contract_passed", False),
+            }) + "\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

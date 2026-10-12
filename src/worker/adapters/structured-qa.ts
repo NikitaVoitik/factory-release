@@ -30,6 +30,7 @@ import {
 } from "../qa-report.ts";
 import type { ResolvedRuntime, RuntimePolicy } from "../runtime-policy.ts";
 import { prepareAgentGuidance } from "../agent-guidance.ts";
+import { QaAppRuntime } from "../qa-app-runtime.ts";
 
 type ReadTextFile = (path: string) => Promise<string>;
 
@@ -172,10 +173,27 @@ export class CodexStructuredQaAdapter implements QaAgent {
           ].join("\n")
         : "Direct staging backend request tool: unavailable for this runtime or credential configuration. Never read secret files to replace it.";
 
+    const appSocket = this.environment.FACTORY_QA_APP_RUNTIME_SOCKET?.trim();
+
+    const appRuntime =
+      appSocket && input.runtimeSelection.client === "local"
+        ? new QaAppRuntime(appSocket)
+        : undefined;
+
     let report: QaAgentReport;
     let stage: "invocation" | "report" = "invocation";
 
     try {
+      const appInstructions = appRuntime
+        ? await appRuntime.prepare(
+            prepared.agentPath,
+            input.runtimeSelection,
+            runtime,
+            this.environment.FACTORY_QA_APP_COMMAND_PATH ||
+              "/opt/product-factory-qa/service/qa-app-command.ts",
+          )
+        : "";
+
       // A resident session supplies execution; workspace, evidence and report
       // preparation remain owned by this adapter.
       const output = await (this.invoke ?? ((request) => this.codex.read(request)))({
@@ -186,6 +204,7 @@ export class CodexStructuredQaAdapter implements QaAgent {
           runtime,
           [
             instructions,
+            appInstructions,
             loginBridgeInstructions,
             backendRequestInstructions,
             "Apply the QA playbook's scope exclusions before selecting HTTP checks. Unsupported authentication or request paths are limitations, not scope exclusions: investigate supported alternatives and reconcile completed blocked checks under the outcome rules below.",
@@ -228,8 +247,14 @@ export class CodexStructuredQaAdapter implements QaAgent {
 
       report = createBlockedQaReport(failure.message);
     } finally {
-      if (localSecrets) {
-        await rm(localSecrets, { recursive: true, force: true });
+      try {
+        if (appRuntime) {
+          await appRuntime.release();
+        }
+      } finally {
+        if (localSecrets) {
+          await rm(localSecrets, { recursive: true, force: true });
+        }
       }
     }
 

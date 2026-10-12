@@ -1,0 +1,19 @@
+[Unit]
+Description=Factory private QA application runtime
+After=docker.service
+Requires=docker.service
+PartOf=product-factory-qa.service
+
+[Service]
+Type=exec
+User=root
+Group=root
+UMask=0077
+ExecStart=@NODE@ @APP_RUNTIME@ @APP_CONFIG@
+Restart=no
+TimeoutStopSec=45
+KillMode=control-group
+LimitCORE=0
+StandardOutput=null
+StandardError=journal
+

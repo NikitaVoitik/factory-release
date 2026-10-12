@@ -155,6 +155,8 @@ def sync(config, startup):
         "--runtime-user", str(config["uid"]), "--tls-dir", config["tls_dir"],
         "--tls-ca-sha256", config["tls_ca_sha256"],
     ]
+    if config.get("qa_envs_download", False):
+        command.append("--qa-envs")
     # Credential failures are fatal; diagnostics may contain private data.
     startup["stage"] = "credential_download"
     subprocess.run(command, env=clean, check=True, stdout=subprocess.DEVNULL,
@@ -187,6 +189,9 @@ def sync(config, startup):
     root_file(config["ca"])
     startup["stage"] = "environment_installation"
     environment.update(pinned)
+    if config.get("qa_app_runtime", False):
+        environment["FACTORY_QA_APP_RUNTIME_SOCKET"] = "/run/product-factory-qa-apps.sock"
+        environment["FACTORY_QA_APP_COMMAND_PATH"] = "/opt/product-factory-qa/service/qa-app-command.ts"
     environment.update(browser)
     environment.update({
         "HOME": config["home"], "USER": config["user"], "LOGNAME": config["user"],
@@ -233,6 +238,23 @@ def run(config, startup):
     runtime_tools(config["tool_bin"])
     startup["stage"] = "environment_loading"
     environment = json.loads(root_file(Path(config["state"]) / "runtime.json").read_text())
+    if config.get("qa_app_runtime", False):
+        startup["stage"] = "app_runtime_validation"
+        path = Path(environment["FACTORY_QA_APP_RUNTIME_SOCKET"])
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                info = path.lstat()
+                break
+            except FileNotFoundError:
+                if time.monotonic() >= deadline:
+                    raise ValueError("Private app runtime readiness deadline exceeded")
+                time.sleep(0.1)
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != 0 or info.st_gid != config["gid"] or (
+            info.st_mode & 0o777
+        ) != 0o660:
+            raise ValueError("Private app runtime socket is not ready")
+        root_file(environment["FACTORY_QA_APP_COMMAND_PATH"])
     startup["stage"] = "private_auth_validation"
     for key, filename in (("codex_dir", "auth.json"), ("codex_dir", "config.toml"),
                           ("github_dir", "hosts.yml")):

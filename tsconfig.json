@@ -11,6 +11,7 @@
   },
   "include": [
     "oxlint.config.ts",
+    "tools/qa-app-*.ts",
     "playwright.config.ts",
     "src/**/*.ts",
     "tests/**/*.ts",

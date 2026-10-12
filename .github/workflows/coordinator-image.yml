@@ -14,6 +14,30 @@ permissions:
   contents: read
 
 jobs:
+  private-qa-apps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.21.1
+      - name: Real application env and dependency contract
+        run: |
+          npm install --prefix "$RUNNER_TEMP/qa-app-vendor" --ignore-scripts --no-audit --no-fund dotenv@17.3.1 valibot@1.5.0
+          sudo install -d -m 755 /opt/qa-app-contract/tools /opt/qa-app-contract/src/worker /opt/qa-app-contract/node_modules
+          sudo cp tools/qa-app-runtime.ts tools/qa-app-command.ts tools/test_qa_app_runtime.py /opt/qa-app-contract/tools/
+          sudo cp src/worker/qa-app-runtime.ts /opt/qa-app-contract/src/worker/
+          sudo cp -RL "$RUNNER_TEMP/qa-app-vendor/node_modules/dotenv" "$RUNNER_TEMP/qa-app-vendor/node_modules/valibot" /opt/qa-app-contract/node_modules/
+          sudo env PATH="$PATH" FACTORY_QA_APP_SMOKE=1 FACTORY_QA_APP_PROOF_DIRECTORY="$GITHUB_WORKSPACE/test-results/qa-apps" python3 -B -m unittest discover -s /opt/qa-app-contract/tools -p test_qa_app_runtime.py
+      - name: Upload names-only runtime proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: private-qa-apps
+          path: test-results/qa-apps/*.json
+          if-no-files-found: error
+          retention-days: 14
   # Image availability is not CI approval. This job deliberately has no needs:
   # the existing container check remains the independent aggregate merge gate.
   publish:
@@ -96,6 +120,8 @@ jobs:
         run: python3 -m unittest discover -s src/recovery -p 'test_*.py'
       - name: Verify code-only native preparation
         run: python3 -B -m unittest discover -s tools -p 'test_prepare_qa_worker_code.py'
+      - name: Verify private QA env installation and Unix permissions
+        run: sudo python3 -B -m unittest discover -s tools -p 'test_qa_env.py'
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - name: Build coordinator image
