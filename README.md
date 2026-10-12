@@ -245,6 +245,12 @@ Its publisher uses `AWS_FACTORY_IMAGE_PUBLISH_ROLE_ARN`. Publication can finish
 independently of validation: select an immutable image digest only after the required
 checks pass. The workflow does not automatically deploy it.
 
+Follow [release preparation](docs/release-preparation.md) before opening a maintenance
+window. It covers verified single-platform publication, S3 image transfer for workers
+without ECR access, and native validation with the prepared Chromium environment.
+Do not manually drain Factory to build, publish or diagnose validation prerequisites;
+the host deployment protocol performs image/database preflight before its own drain.
+
 For an approved runtime release, first preview the existing deployment protocol:
 
 ```sh

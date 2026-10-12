@@ -22,6 +22,8 @@ Product unit and integration tests remain next to product code.
   not be the only reason a required CI check passes or fails.
 - Prefer user-visible roles, labels, and API contracts over CSS selectors or implementation details.
 - Never commit credentials, browser storage state, response bodies containing user data, or `.env`.
+- Before publishing runtime images, validating a native worker, or deploying Factory, read and
+  follow [release preparation](docs/release-preparation.md). Complete preparation before maintenance.
 - NEVER write unit tests after writing the code they test.
 - Highly prefer E2E tests as the sole testing mechanism for complex features. Use them to verify
   the feature works, and produce a verifiable, repeatable artifact at the end of each E2E test.
