@@ -4,6 +4,7 @@
  * one process per invocation; stdin backpressure serializes all journal mutations.
  */
 import { constants, type Stats } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { lstat, mkdir, open, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { once } from "node:events";
@@ -15,6 +16,8 @@ const FRAME_LIMIT = 64 * 1024;
 const JOURNAL_LIMIT = 16 * 1024 * 1024;
 
 const TEXT_LIMIT = 16 * 1024;
+
+const COMMAND_CAPTURE_LIMIT = 16 * 1024 * 1024;
 
 const startedFields = v.omit(QA_CHECK_EVENT_SCHEMA.options[0], ["event", "recordedAt"]);
 
@@ -111,7 +114,7 @@ const TOOLS = [
   {
     name: "complete_check",
     description:
-      "Complete the active check after action/capture. Browser and HTTP evidence is runner-owned; command evidence must be existing relative files.",
+      "Complete the active check after action/capture. Browser and HTTP evidence is runner-owned. For command evidence supply fresh nonempty relative log files; Factory freezes their current bytes and returns the saved evidence paths.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -345,6 +348,105 @@ class Journal {
     }
   }
 
+  private async snapshotCommands(paths: string[]): Promise<string[]> {
+    if (!paths.length) {
+      return [];
+    }
+
+    const startedAt = Date.parse(this.active?.recordedAt ?? "");
+    const parent = join(this.root, "diagnostics");
+    const captures = join(parent, "command-captures");
+
+    for (const path of [parent, captures]) {
+      try {
+        // eslint-disable-next-line no-await-in-loop -- Validate each ancestor before descending.
+        await mkdir(path, { mode: 0o700 });
+      } catch (error) {
+        if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) {
+          throw error;
+        }
+      }
+
+      // eslint-disable-next-line no-await-in-loop -- Never follow an existing capture-root symlink.
+      await directory(path);
+    }
+
+    const captureId = randomUUID();
+    const target = join(captures, captureId);
+    await mkdir(target, { mode: 0o700 });
+    const saved: string[] = [];
+
+    for (const [index, path] of paths.entries()) {
+      // eslint-disable-next-line no-await-in-loop -- Bound and freeze each source before opening the next.
+      const source = await open(
+        join(this.root, path),
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
+
+      try {
+        // eslint-disable-next-line no-await-in-loop -- Source identity and bounds precede its read.
+        const info = await source.stat();
+        const modifiedAt = Date.parse(info.mtime.toISOString());
+
+        if (
+          !info.isFile() ||
+          info.size === 0 ||
+          info.size > COMMAND_CAPTURE_LIMIT ||
+          modifiedAt < startedAt ||
+          modifiedAt > Date.now()
+        ) {
+          fail("evidence_unavailable");
+        }
+
+        const bytes = Buffer.alloc(info.size);
+        let offset = 0;
+
+        while (offset < bytes.length) {
+          // eslint-disable-next-line no-await-in-loop -- A log may grow; freeze only the bounded bytes observed at capture start.
+          const read = await source.read(bytes, offset, bytes.length - offset, offset);
+
+          if (read.bytesRead === 0) {
+            fail("evidence_unavailable");
+          }
+
+          offset += read.bytesRead;
+        }
+
+        // eslint-disable-next-line no-await-in-loop -- Revalidate public paths after reading without following substituted ancestors.
+        await this.evidence([path]);
+        const relative = `diagnostics/command-captures/${captureId}/capture-${index + 1}.log`;
+
+        // eslint-disable-next-line no-await-in-loop -- Exclusive creation preserves each receipt's ownership.
+        const snapshot = await open(
+          join(this.root, relative),
+          constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+          0o600,
+        );
+
+        try {
+          // eslint-disable-next-line no-await-in-loop -- Durable receipt bytes must precede completion acknowledgement.
+          await snapshot.writeFile(bytes);
+          // eslint-disable-next-line no-await-in-loop -- Keep a completed receipt read-only for later review.
+          await snapshot.chmod(0o400);
+          // eslint-disable-next-line no-await-in-loop -- Flush the receipt before recording completion.
+          await snapshot.sync();
+        } finally {
+          // eslint-disable-next-line no-await-in-loop -- Close each receipt before the next capture.
+          await snapshot.close();
+        }
+
+        saved.push(relative);
+      } finally {
+        // eslint-disable-next-line no-await-in-loop -- Release source handles even when capture fails.
+        await source.close();
+      }
+    }
+
+    await syncDirectory(target);
+
+    return saved;
+  }
+
   async record(input: CheckInput) {
     if (this.unavailable) {
       fail("journal_unavailable");
@@ -352,7 +454,7 @@ class Journal {
 
     bounded(input);
 
-    const event = v.parse(QA_CHECK_EVENT_SCHEMA, {
+    let event = v.parse(QA_CHECK_EVENT_SCHEMA, {
       ...input,
       recordedAt: new Date().toISOString(),
     });
@@ -362,6 +464,15 @@ class Journal {
     if (event.event === "check_completed") {
       try {
         await this.evidence(event.evidence);
+
+        if (this.active?.method === "command") {
+          event = {
+            ...event,
+            evidence: await this.snapshotCommands(event.evidence),
+            recordedAt: new Date().toISOString(),
+          };
+          this.validate(event);
+        }
       } catch {
         fail("evidence_unavailable");
       }
@@ -387,7 +498,15 @@ class Journal {
     this.length += bytes;
     this.remember(event);
 
-    return { checkId: event.checkId, recordedAt: event.recordedAt, event: event.event };
+    const receipt = {
+      checkId: event.checkId,
+      recordedAt: event.recordedAt,
+      event: event.event,
+    };
+
+    return event.event === "check_completed" && event.evidence.length
+      ? { ...receipt, evidence: event.evidence }
+      : receipt;
   }
 }
 

@@ -35,16 +35,28 @@ describe("local QA artifact directory", () => {
 });
 
 describe("QA runtime selection", () => {
-  it("forces deployed In QA work to staging", () => {
+  it("uses staging for In QA work without a connected candidate", () => {
     const configured = { client: "local", backend: "staging" } as const;
 
-    expect(
-      qaRuntimeSelection(requestWithNotionStatus("In QA", ["client", "server"]), configured),
-    ).toEqual({
+    expect(qaRuntimeSelection(requestWithNotionStatus("In QA"), configured)).toEqual({
       client: "staging",
       backend: "staging",
     });
   });
+
+  // In QA is the post-review deployed-runtime check. Linked merged PRs are
+  // provenance, not permission to switch that check to local branch execution.
+  it.each([["client"], ["client", "server"], ["parser"], ["social-data-package"]])(
+    "keeps post-review In QA on staging with linked repositories: %s",
+    (...repositories) => {
+      expect(
+        qaRuntimeSelection(requestWithNotionStatus("In QA", repositories), {
+          client: "local",
+          backend: "local",
+        }),
+      ).toEqual({ client: "staging", backend: "staging" });
+    },
+  );
 
   it("selects the local branch runtime from connected repositories", () => {
     const configured = { client: "staging", backend: "staging" } as const;

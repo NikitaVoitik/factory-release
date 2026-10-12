@@ -6,7 +6,6 @@ export interface SlackSocketModeOptions {
   appToken: string;
   botUserId: string;
   workspaceIds: readonly string[];
-  channelIds: readonly string[];
   /** Resolves after durable acceptance, not after the agent finishes its turn. */
   onMessage(message: SlackUserMessage): Promise<void>;
   onError(error: Error): void;
@@ -155,7 +154,6 @@ export class SlackSocketMode {
 
     if (
       !this.options.workspaceIds.includes(workspaceId) ||
-      (!this.options.channelIds.includes("*") && !this.options.channelIds.includes(channelId)) ||
       event.bot_id ||
       userId === this.options.botUserId ||
       event.subtype

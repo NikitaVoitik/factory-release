@@ -82,6 +82,8 @@ if (args[0] !== "exec") process.exit(5);
 fs.writeFileSync(path.join(directory, "last-prompt.txt"), fs.readFileSync(0, "utf8"));
 // Structured QA reaches the real CLI transport, then fails without a model turn.
 if (args.includes("mcp_servers.playwright.enabled=true")) {
+  const gitProof = cp.spawnSync("/usr/bin/git", ["credential", "fill"], {input: "protocol=https\\nhost=github.com\\n\\n", encoding: "utf8", env: process.env});
+  fs.writeFileSync(path.join(directory, "git-credential-status.json"), JSON.stringify({authenticated: gitProof.status === 0 && gitProof.stdout.includes("password=SYNTHETIC_GIT_TEST_ONLY"), githubHome: process.env.GH_CONFIG_DIR}));
   if (process.env.npm_config_cache && process.env.XDG_CACHE_HOME && process.env.npm_config_devdir) {
     const probe = cp.spawnSync(process.execPath, ["-e", 'const fs = require("node:fs"); const path = require("node:path"); for (const key of ["npm_config_cache", "XDG_CACHE_HOME", "npm_config_devdir"]) fs.writeFileSync(path.join(process.env[key], "native-cache-probe"), "CACHE_WRITABLE");'], { env: process.env });
     if (probe.status !== 0) process.exit(9);
@@ -120,6 +122,14 @@ if (args[0] === "clone") {
 `,
   );
   await chmod(join(bin, "git"), 0o700);
+  const githubHome = join(root, "github");
+  await mkdir(githubHome, { mode: 0o700 });
+  const credentialHelper = join(bin, "github-credential");
+  await writeFile(
+    credentialHelper,
+    `#!${process.execPath}\nif (process.env.GH_CONFIG_DIR !== ${JSON.stringify(githubHome)}) process.exit(2);\nprocess.stdout.write("username=synthetic\\npassword=SYNTHETIC_GIT_TEST_ONLY\\n");\n`,
+  );
+  await chmod(credentialHelper, 0o700);
   const objects = new Map<string, Buffer>();
   const callbacks: unknown[] = [];
   let guidance: string | undefined;
@@ -222,6 +232,15 @@ try {
           PATH: `${bin}:${process.env.PATH}`,
           HOME: root,
           CODEX_HOME: sourceHome,
+          GH_CONFIG_DIR: githubHome,
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_TERMINAL_PROMPT: "0",
+          GIT_CONFIG_COUNT: "2",
+          GIT_CONFIG_KEY_0: "credential.helper",
+          GIT_CONFIG_VALUE_0: "",
+          GIT_CONFIG_KEY_1: "credential.https://github.com.helper",
+          GIT_CONFIG_VALUE_1: credentialHelper,
           FACTORY_AGENT_RUN_ROOT: join(root, "runs"),
           FACTORY_QA_PROCESS_GROUP_LEADER: "1",
           FACTORY_QA_WORKSPACE_ROOT: join(root, "workspaces"),
@@ -640,6 +659,20 @@ test.each(["explicit", "home-fallback"])(
       );
 
       expect(invocation.cwd).toBe(workspace);
+      // Real Git must invoke the installed helper inside the native agent child;
+      // a working supervisor fetch does not prove shell children can fetch PRs.
+      expect(
+        JSON.parse(await readFile(join(f.sessionDirectory, "git-credential-status.json"), "utf8")),
+      ).toEqual({
+        authenticated: true,
+        githubHome: join(f.root, "github"),
+      });
+      expect(invocation.args).toContain(
+        `shell_environment_policy.set.GIT_CONFIG_VALUE_0=${JSON.stringify("")}`,
+      );
+      expect(invocation.args).toContain(
+        `shell_environment_policy.set.GH_CONFIG_DIR=${JSON.stringify(join(f.root, "github"))}`,
+      );
       expect(invocation.args).toContain(
         `sandbox_workspace_write.writable_roots=${JSON.stringify([workspace, artifacts])}`,
       );
