@@ -31,6 +31,9 @@ import {
 import type { ResolvedRuntime, RuntimePolicy } from "../runtime-policy.ts";
 import { prepareAgentGuidance } from "../agent-guidance.ts";
 import { QaAppRuntime } from "../qa-app-runtime.ts";
+import { QaDeployments } from "../qa-deployments.ts";
+import { QaDeploymentVerification } from "../qa-deployment-verification.ts";
+import { LocalAgentCommand } from "../local-agent-command.ts";
 
 type ReadTextFile = (path: string) => Promise<string>;
 
@@ -174,6 +177,52 @@ export class CodexStructuredQaAdapter implements QaAgent {
         : "Direct staging backend request tool: unavailable for this runtime or credential configuration. Never read secret files to replace it.";
 
     const appSocket = this.environment.FACTORY_QA_APP_RUNTIME_SOCKET?.trim();
+    const deploymentsEnabled = this.environment.FACTORY_QA_DEPLOYMENTS_ENABLED === "1";
+
+    if (deploymentsEnabled && !appSocket) {
+      throw new QaAgentFailure("invocation");
+    }
+
+    const deploymentCommands = new LocalAgentCommand(
+      { ...this.environment, FACTORY_AGENT_RUN_TIMEOUT_MS: "60000" },
+      undefined,
+      "managed-qa",
+    );
+
+    const deployments =
+      deploymentsEnabled && appSocket
+        ? new QaDeploymentVerification(
+            new QaDeployments(appSocket),
+            {
+              read: async (executable, args) =>
+                (
+                  await deploymentCommands.read(executable, args, {
+                    maxBytes: 1024 * 1024,
+                    timeoutMs: 60000,
+                  })
+                ).trim(),
+              run: async (executable, args, stdin) =>
+                deploymentCommands.run(executable, args, stdin),
+            },
+            input.artifactDirectory,
+          )
+        : undefined;
+
+    if (deployments) {
+      const paths = Object.fromEntries(
+        PRODUCT_REPOSITORIES.map((repository) => [
+          repository,
+          prepared.repositories[repository]?.path,
+        ]),
+      );
+
+      await deployments.prepare(
+        input.runtimeSelection,
+        input.request.task.pullRequests,
+        paths,
+        runtime,
+      );
+    }
 
     const appRuntime =
       appSocket && input.runtimeSelection.client === "local"
@@ -207,6 +256,7 @@ export class CodexStructuredQaAdapter implements QaAgent {
             appInstructions,
             loginBridgeInstructions,
             backendRequestInstructions,
+            ...(deployments ? [deployments.instructions()] : []),
             "Apply the QA playbook's scope exclusions before selecting HTTP checks. Unsupported authentication or request paths are limitations, not scope exclusions: investigate supported alternatives and reconcile completed blocked checks under the outcome rules below.",
             ...(playwrightConfigPath
               ? [
@@ -232,6 +282,16 @@ export class CodexStructuredQaAdapter implements QaAgent {
           `mcp_servers.qa_checks.args=${JSON.stringify([QA_CHECKS_MCP_PATH])}`,
           'mcp_servers.qa_checks.default_tools_approval_mode="approve"',
           `mcp_servers.qa_checks.env.FACTORY_QA_ARTIFACT_DIR=${JSON.stringify(input.artifactDirectory)}`,
+          ...(deployments && appSocket
+            ? [
+                "mcp_servers.deployments.enabled=true",
+                `mcp_servers.deployments.command=${JSON.stringify(process.execPath)}`,
+                `mcp_servers.deployments.args=${JSON.stringify([fileURLToPath(new URL("../deployments-mcp.ts", import.meta.url))])}`,
+                'mcp_servers.deployments.default_tools_approval_mode="approve"',
+                `mcp_servers.deployments.env.FACTORY_QA_APP_RUNTIME_SOCKET=${JSON.stringify(appSocket)}`,
+                `mcp_servers.deployments.env.FACTORY_QA_ARTIFACT_DIR=${JSON.stringify(input.artifactDirectory)}`,
+              ]
+            : []),
         ],
       });
 
@@ -270,7 +330,7 @@ export class CodexStructuredQaAdapter implements QaAgent {
       };
     }
 
-    return report;
+    return deployments ? await deployments.finish(report) : report;
   }
 
   private async readRepositoryRevisions(prepared: PreparedQaWorkspaces): Promise<{

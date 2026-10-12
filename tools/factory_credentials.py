@@ -53,11 +53,12 @@ QA_REPOSITORIES = ("client", "server", "parser", "social-data-package")
 QA_ENV_OBJECTS = tuple("qa-env/" + repository + ".env" for repository in QA_REPOSITORIES)
 OBJECTS = (
     "codex/auth.json", "github/token", "coordinator/runtime.env",
-    "worker/codex-config.toml", "worker/playwright-secrets.env",
+    "worker/codex-config.toml", "worker/playwright-secrets.env", "worker/deployments.json",
     "worker/runtime.env", "tls/coordinator.crt", "tls/coordinator.key", "tls/ca.crt",
     "operator-env/factory.env",
 ) + QA_ENV_OBJECTS
 QA_ENV_DIRECTORY = Path("/etc/factory-private/qa-env")
+QA_DEPLOYMENT_FILE = Path("/etc/factory-private/deployments.json")
 TLS_NAMES = {
     "tls/coordinator.crt": "server.cert.pem",
     "tls/coordinator.key": "server.key.pem",
@@ -211,6 +212,34 @@ def validate_playwright_secrets(text):
             "Playwright secrets require both named staging QA values.")
 
 
+def validate_deployments(text):
+    value = json.loads(text)
+    require(isinstance(value, dict) and set(value) <= {"vercelToken", "renderToken", "targets"}, "Invalid deployment configuration.")
+    for name in ("vercelToken", "renderToken"):
+        if name in value:
+            require(isinstance(value[name], str) and 0 < len(value[name]) <= 4096 and re.fullmatch(r"[^\s]+", value[name]) is not None, "Invalid provider credential.")
+    targets = value.get("targets")
+    require(isinstance(targets, list) and len(targets) <= 4, "Invalid deployment targets.")
+    seen = set()
+    for target in targets:
+        require(isinstance(target, dict), "Invalid deployment target.")
+        repository = target.get("repository")
+        provider = target.get("provider")
+        require(repository in QA_REPOSITORIES and repository not in seen and provider in ("vercel", "render"), "Invalid or duplicate deployment target.")
+        seen.add(repository)
+        fields = {"repository", "provider", "gitRepository", "hostname"}
+        fields |= {"projectId", "teamId"} if provider == "vercel" else {"serviceId"}
+        require(set(target) <= fields, "Unsupported deployment target field.")
+        require(isinstance(target.get("gitRepository"), str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", target["gitRepository"]) is not None, "Invalid source repository.")
+        for key in ({"projectId"} if provider == "vercel" else {"serviceId"}):
+            require(isinstance(target.get(key), str) and re.fullmatch(r"[A-Za-z0-9_-]{1,160}", target[key]) is not None, "Invalid deployment target ID.")
+        if "teamId" in target:
+            require(isinstance(target["teamId"], str) and re.fullmatch(r"[A-Za-z0-9_-]{1,160}", target["teamId"]) is not None, "Invalid deployment team.")
+        if provider == "vercel" or "hostname" in target:
+            require(isinstance(target.get("hostname"), str) and re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,252}", target["hostname"]) is not None, "Invalid deployment hostname.")
+        require(bool(value.get(provider + "Token")), "Missing deployment provider credential.")
+
+
 def validate(key, data):
     require(key in OBJECTS, "Unsupported credential object.")
     require(0 < len(data) <= LIMIT and b"\0" not in data, "Credential payload is empty, oversized or contains NUL.")
@@ -244,6 +273,8 @@ def validate(key, data):
                     and isinstance(user, str) and user, "Codex cached account and token identity do not match.")
         elif key == "github/token":
             require(re.fullmatch(r"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,1024}\n?", text) is not None, "GitHub token format is invalid.")
+        elif key == "worker/deployments.json":
+            validate_deployments(text)
         elif key == "worker/codex-config.toml":
             # Codex, not a partial TOML parser, validates its curated MCP profile.
             pass
@@ -408,12 +439,16 @@ def download(args):
     require(os.geteuid() == 0, "Credential downloads require root for private runtime-user installation.")
     uid, gid = runtime_identity(args.runtime_user)
     qa_env = getattr(args, "qa_envs", False)
+    qa_deployments = getattr(args, "qa_deployments", False)
+    require(not qa_deployments or args.consumer == "worker", "Deployment credentials are worker-only downloads.")
     require(not qa_env or args.consumer == "worker", "QA envs are worker-only downloads.")
     paths = [private_path(value) for value in (args.runtime_env, args.codex_dir, args.github_dir, args.tls_dir)]
     if args.consumer == "worker":
         paths.append(paths[0].parent / "playwright-secrets.env")
     if qa_env:
         paths.extend(QA_ENV_DIRECTORY / (repository + ".env") for repository in QA_REPOSITORIES)
+    if qa_deployments:
+        paths.append(QA_DEPLOYMENT_FILE)
     require(all(a != b and a not in b.parents and b not in a.parents
                 for i, a in enumerate(paths) for b in paths[i + 1:]), "Credential destination paths must be separate, nonoverlapping locations.")
     require(args.tls_dir == "/etc/factory/tls", "TLS installation is pinned to /etc/factory/tls.")
@@ -431,6 +466,8 @@ def download(args):
         keys += ["worker/codex-config.toml", "worker/playwright-secrets.env"]
     if qa_env:
         keys.extend(QA_ENV_OBJECTS)
+    if qa_deployments:
+        keys.append("worker/deployments.json")
     check_target(args)
     with tempfile.TemporaryDirectory(prefix="factory-credentials-", dir=temporary_root()) as temp:
         payloads = {}
@@ -456,6 +493,9 @@ def download(args):
             for repository, key in zip(QA_REPOSITORIES, QA_ENV_OBJECTS):
                 install(QA_ENV_DIRECTORY / (repository + ".env"), payloads[key], 0, 0, 0o600,
                         dir_uid=0, dir_gid=0, dir_mode=0o700)
+        if qa_deployments:
+            install(QA_DEPLOYMENT_FILE, payloads["worker/deployments.json"], 0, 0, 0o600,
+                    dir_uid=0, dir_gid=0, dir_mode=0o700)
         env, codex, github, _tls = paths[:4]
         install(env, payloads[f"{args.consumer}/runtime.env"], 0, 0, 0o600, dir_uid=0, dir_gid=0, dir_mode=0o700, preserve_parent=True)
         install(codex / "auth.json", payloads["codex/auth.json"], uid, gid, 0o600, dir_uid=uid, dir_gid=gid, dir_mode=0o700)
@@ -512,6 +552,7 @@ def main():
             child.add_argument("--tls-hostname")
             child.add_argument("--tls-ca-sha256", help="Worker trust pin, delivered out-of-band; never derive it from the download")
             child.add_argument("--runtime-user", required=True)
+            child.add_argument("--qa-deployments", action="store_true", help="Install worker/deployments.json root-only for the deployment metadata helper; worker consumer only.")
             child.add_argument("--qa-envs", action="store_true", help="Also install the four product QA envs root-only; worker consumer only. Missing/invalid objects fail startup.")
         else:
             child.add_argument("--repository", choices=QA_REPOSITORIES, default="server")

@@ -153,7 +153,7 @@ verified idle host. Preparing or installing it does not start a QA lease.
 2. Prepare the native worker as usual. Copy the app preparation script to a
    root-managed directory and run `sudo bash prepare-qa-app-runtime.sh` on an idle
    AL2023 host. This installs/starts Docker and pinned public Node packages.
-3. Place `qa-app-runtime.ts`, `qa-app-command.ts` and `qa-app-runtime.service`
+3. Place `qa-app-runtime.ts`, `qa-deployments.ts`, `qa-app-command.ts` and `qa-app-runtime.service`
    beside the existing installer/runner/unit in their root-managed source
    directory. Add `--qa-app-runtime` to the normal worker installer invocation;
    it implies `--download-qa-envs`. Do not grant Docker access to the worker UID.

@@ -9,6 +9,12 @@ import * as v from "valibot";
 import { randomBytes, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
+import {
+  DeploymentCatalog,
+  DEPLOYMENT_CONFIGURATION_SCHEMA,
+  DEPLOYMENT_QUERY_SCHEMA,
+  type DeploymentReceipt,
+} from "./qa-deployments.ts";
 
 const MANAGED = "product.factory.qa-runtime";
 
@@ -35,6 +41,7 @@ const CONFIG_SCHEMA = v.object({
   stateRoot: v.string(),
   socket: v.string(),
   stagingApiUrl: v.optional(v.string()),
+  deploymentConfigPath: v.optional(v.string()),
 });
 
 const PREPARE_SCHEMA = v.strictObject({
@@ -49,6 +56,7 @@ const PREPARE_SCHEMA = v.strictObject({
 });
 
 const REQUEST_SCHEMA = v.union([
+  DEPLOYMENT_QUERY_SCHEMA,
   PREPARE_SCHEMA,
   v.strictObject({ action: v.literal("release"), runId: v.string() }),
   v.strictObject({ action: v.literal("status") }),
@@ -121,6 +129,7 @@ type DockerBody = {
 type CommandResult = { exitCode: number; output: string };
 
 type RuntimeResult =
+  | DeploymentReceipt
   | CommandResult
   | { cleaned: boolean }
   | { stopped: boolean }
@@ -782,6 +791,35 @@ async function app(repo: Repository): Promise<string> {
 }
 
 async function handle(request: RuntimeRequest): Promise<RuntimeResult> {
+  if (request.action === "get_active_deployment" || request.action === "list_recent_deployments") {
+    if (!config.deploymentConfigPath) {
+      return {
+        repository: request.repository,
+        observedAt: new Date().toISOString(),
+        status: "unconfigured",
+      };
+    }
+
+    // Credential sync follows helper startup; read the current private snapshot.
+    const deploymentPath = await rootPath(config.deploymentConfigPath);
+    const deploymentInfo = await fs.lstat(deploymentPath);
+
+    assert(
+      deploymentInfo.isFile() &&
+        !(deploymentInfo.mode & 0o077) &&
+        deploymentInfo.size <= 128 * 1024,
+    );
+
+    const catalog = new DeploymentCatalog(
+      v.parse(
+        DEPLOYMENT_CONFIGURATION_SCHEMA,
+        JSON.parse(await fs.readFile(deploymentPath, "utf8")),
+      ),
+    );
+
+    return await catalog.lookup(request);
+  }
+
   if (request.action === "status") {
     return { cleaned: active === undefined };
   }
@@ -863,6 +901,7 @@ async function main() {
     CONFIG_SCHEMA,
     JSON.parse(await fs.readFile(await rootPath(process.argv[2]), "utf8")),
   );
+
   assert(
     Number.isSafeInteger(config.uid) &&
       config.uid > 0 &&

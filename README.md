@@ -229,6 +229,9 @@ requires the EC2 session worker. See [startup validation](src/api/main.ts),
   PostgreSQL and Redis for local-backend QA; the agent chooses migrations,
   seeds, builds and app commands. The same document explains the shared-role
   isolation limit and the separate deployment step.
+  [Read-only deployment metadata](docs/qa-deployments.md) describes the optional
+  `--qa-deployments` tools, private provider configuration and automatic staging
+  source checks. Missing or changing required source blocks candidate signoff.
 
 [.env.example](.env.example) lists common settings. The complete validation lives in
 [API startup](src/api/main.ts), [configuration values](src/config-values.ts),

@@ -197,6 +197,7 @@ def main():
     parser.add_argument("--enable", action="store_true")
     parser.add_argument("--download-qa-envs", dest="qa_envs_download", action="store_true")
     parser.add_argument("--qa-app-runtime", action="store_true")
+    parser.add_argument("--qa-deployments", action="store_true", help="Install private read-only staging deployment lookup through the root app helper; requires --qa-app-runtime and a private worker/deployments.json S3 object.")
     parser.add_argument("--qa-app-packages", default="/opt/product-factory-qa/app-packages/node_modules")
     args = parser.parse_args()
     if os.geteuid() != 0:
@@ -226,6 +227,10 @@ def main():
     config = vars(args).copy()
     config.pop("enable")
     config.pop("qa_app_packages")
+    if args.qa_deployments and not args.qa_app_runtime:
+        raise ValueError("Deployment metadata requires the root app runtime")
+    if args.qa_deployments:
+        config["qa_deployments"] = True
     if args.qa_app_runtime:
         config["qa_envs_download"] = True
     for key, value in config.items():
@@ -311,6 +316,7 @@ def main():
         ):
             raise ValueError("Worker identity must not have Docker socket access")
         app_source = trusted_source(source.with_name("qa-app-runtime.ts"))
+        deployment_source = trusted_source(source.with_name("qa-deployments.ts"))
         command_source = trusted_source(source.with_name("qa-app-command.ts"))
         app_template = trusted_source(source.with_name("qa-app-runtime.service"))
         vendor = module.root_path(Path(args.qa_app_packages))
@@ -345,6 +351,8 @@ def main():
             "workspaceRoot": args.workspace_root, "baseRoot": "/etc/factory-private/qa-env",
             "stateRoot": "/var/lib/product-factory-qa-apps", "socket": "/run/product-factory-qa-apps.sock",
         }
+        if args.qa_deployments:
+            app_config["deploymentConfigPath"] = "/etc/factory-private/deployments.json"
         app_text = app_template.read_text()
         for key, value in {"NODE": str(Path(args.tool_bin) / "node"),
                            "APP_RUNTIME": str(prefix / "qa-app-runtime.ts"),
@@ -356,6 +364,7 @@ def main():
             (config_path, json.dumps(config, indent=2) + "\n", 0o644),
             (unit_path, unit, 0o644),
             (prefix / "qa-app-runtime.ts", app_source.read_text(), 0o644),
+            (prefix / "qa-deployments.ts", deployment_source.read_text(), 0o644),
             (prefix / "qa-app-command.ts", command_source.read_text(), 0o644),
             (app_config_path, json.dumps(app_config, indent=2) + "\n", 0o600),
             (app_unit, app_text, 0o644),
