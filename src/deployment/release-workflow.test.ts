@@ -15,19 +15,15 @@ it("publishes trusted main images independently without weakening the validation
 
   const publisher = jobs.get("publish");
   expect(publisher).toBeDefined();
-  expect(publisher).toContain('docker push "$image"');
+  expect(publisher).toContain("python3 tools/publish-coordinator-image.py");
   expect(publisher).toContain("id-token: write");
   expect(publisher).toContain("REVISION: ${{ github.sha }}");
   expect(publisher).toContain("RUN_ID: ${{ github.run_id }}");
   expect(publisher).toContain("RUN_ATTEMPT: ${{ github.run_attempt }}");
   expect(publisher).toContain('tag="${REVISION}-${RUN_ID}-${RUN_ATTEMPT}"');
-  expect(publisher).toContain('image="${REGISTRY}/factory-coordinator:${tag}"');
-  expect(publisher).toContain('docker tag "factory-coordinator:${REVISION}" "$image"');
-  expect(publisher).toContain('--image-ids "imageTag=${tag}"');
-  expect(publisher).toContain("--query 'imageDetails[0].imageDigest'");
-  expect(publisher).toContain("^sha256:[0-9a-f]{64}$");
-  expect(publisher).toContain("%s/factory-coordinator@%s");
-  expect(publisher).toContain('"$REGISTRY" "$digest" >> "$GITHUB_STEP_SUMMARY"');
+  expect(publisher).toContain('--source-image "factory-coordinator:${REVISION}"');
+  expect(publisher).toContain('--revision "$REVISION" --registry "$REGISTRY"');
+  expect(publisher).toContain('--tag "$tag" --region us-east-2');
   expect(publisher).toContain("Published coordinator image:");
   expect(publisher).toContain("CI runs independently");
   expect(publisher).toContain("publication is not verification or deployment approval");
@@ -75,6 +71,9 @@ it("publishes trusted main images independently without weakening the validation
   expect(validation).toContain("tests/api/coordinator-deploy.spec.ts");
   expect(validation).toContain("tests/api/worker-https.spec.ts");
   expect(validation).toContain("--workers=1 --retries=0");
+  expect(validation).toContain("FACTORY_RELEASE_NATIVE_SMOKE=1");
+  expect(validation).toContain("test_release_validation_native.py");
+  expect(validation).toContain("FACTORY_RELEASE_USER=");
   expect(validation).not.toContain("id-token: write");
   expect(validation).not.toContain("docker push");
 
@@ -102,6 +101,8 @@ it("publishes trusted main images independently without weakening the validation
     expect(build).toContain("platforms: linux/amd64");
     expect(build).toContain("load: true");
     expect(build).toContain("push: false");
+    expect(build).toContain("provenance: false");
+    expect(build).toContain("sbom: false");
     expect(build).toContain("tags: factory-coordinator:${{ github.sha }}");
     expect(build).toContain("labels: org.opencontainers.image.revision=${{ github.sha }}");
     expect(build).toContain(`cache-from: type=gha,scope=${cacheScope}`);
