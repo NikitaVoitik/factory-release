@@ -192,6 +192,27 @@ jobs:
           })) console.log(`export ${key}=${JSON.stringify(value)}`);
           JS
           sudo install -m 644 "$RUNNER_TEMP/qa-browser.env" /opt/product-factory-qa/qa-browser.env
+          # Ubuntu 23.10+ restricts user namespaces for downloaded Chromium.
+          # Allow this exact executable; preserve both the global restriction
+          # and Chromium's own sandbox. This is an ephemeral CI-host profile.
+          if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns && "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" == 1 ]]; then
+            python3 - "$RUNNER_TEMP/qa-browser.env" > "$RUNNER_TEMP/qa-chromium.apparmor" <<'PY'
+          import pathlib, re, shlex, sys
+          settings = {}
+          for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
+              assignment = shlex.split(line)[-1]
+              key, value = assignment.split('=', 1)
+              settings[key] = value
+          executable = str(pathlib.Path(settings['PLAYWRIGHT_MCP_EXECUTABLE_PATH']).resolve(strict=True))
+          if not re.fullmatch(r'/[-A-Za-z0-9_./]+', executable):
+              raise ValueError('Unexpected Chromium executable path')
+          print('abi <abi/4.0>,\ninclude <tunables/global>\n')
+          print(f'profile factory-ci-chromium "{executable}" flags=(unconfined) {{\n  userns,\n}}')
+          PY
+            sudo install -m 644 "$RUNNER_TEMP/qa-chromium.apparmor" /etc/apparmor.d/factory-ci-chromium
+            sudo apparmor_parser -r /etc/apparmor.d/factory-ci-chromium
+            [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" == 1 ]]
+          fi
       - name: Verify real root-to-nonroot release validation
         env:
           REVISION: ${{ github.sha }}

@@ -74,6 +74,12 @@ it("publishes trusted main images independently without weakening the validation
   expect(validation).toContain("FACTORY_RELEASE_NATIVE_SMOKE=1");
   expect(validation).toContain("test_release_validation_native.py");
   expect(validation).toContain("FACTORY_RELEASE_USER=");
+  // The native proof must preserve Chromium's sandbox and the host-wide
+  // namespace restriction, even when Ubuntu requires an executable profile.
+  expect(validation).toContain("profile factory-ci-chromium");
+  expect(validation).toContain("apparmor_parser -r /etc/apparmor.d/factory-ci-chromium");
+  expect(validation).not.toMatch(/apparmor_restrict_unprivileged_userns\s*=\s*0/);
+  expect(validation).not.toContain("--no-sandbox");
   expect(validation).not.toContain("id-token: write");
   expect(validation).not.toContain("docker push");
 

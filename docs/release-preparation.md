@@ -60,6 +60,10 @@ the receipt. A failed child command retains a private `0600` diagnostic log next
 to the requested receipt; it never prints captured output into the public log.
 CI exercises this exact helper as root, followed by the nonroot browser suite,
 using runtime tools copied from the candidate image and no provider credentials.
+On Ubuntu runners that restrict unprivileged user namespaces, CI loads an
+AppArmor profile for the exact installed Chromium executable. The host-wide
+restriction and Chromium sandbox remain enabled; production host policy is
+unchanged. See [Chromium's AppArmor guidance](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md).
 
 Before modifying the reusable worker, read its installed service configuration
 and actual Unix identity; do not assume its user is `factory-qa`. Check whether
