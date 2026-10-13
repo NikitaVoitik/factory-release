@@ -83,6 +83,7 @@ const CLEANUP_SCHEMA = v.strictObject({
   id: v.string(),
   directory: v.string(),
   mounts: v.array(v.string()),
+  workspace: v.optional(v.string()),
 });
 
 type Repository = (typeof REPOSITORIES)[number];
@@ -455,6 +456,7 @@ async function persist() {
       id: current().id,
       directory: current().directory,
       mounts: current().mounts,
+      workspace: current().workspace,
     }),
     { mode: 0o600 },
   );
@@ -555,6 +557,25 @@ async function cleanup(state: CleanupState): Promise<void> {
         throw error;
       }
     });
+  }
+
+  // App containers write as root so private backend envs remain outside the
+  // native agent's UID. Return generated files to that UID before acknowledging
+  // cleanup, including crash recovery. Never follow checkout symlinks.
+  const root =
+    state.workspace ?? (state.mounts[0] ? path.dirname(path.dirname(state.mounts[0])) : undefined);
+
+  if (root) {
+    await checked([
+      "chown",
+      "-R",
+      "-P",
+      "--no-dereference",
+      "--preserve-root",
+      "--",
+      `${config.uid}:${config.gid}`,
+      await workspace(root),
+    ]);
   }
 
   assert(state.directory.startsWith(config.stateRoot + "/"));

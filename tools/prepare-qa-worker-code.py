@@ -91,7 +91,7 @@ def prepare(args, host):
 
     contract()
     boot = (host.PROC / "sys/kernel/random/boot_id").read_text().strip()
-    host.idle(boot)
+    host.idle(boot, cfg["user"])
     runner = load_runner()
     runner.require_complete_installation()
     host.require(cfg["tool_bin"] == "/opt/product-factory-qa/bin"
@@ -156,7 +156,7 @@ for (const [name, version] of Object.entries({...p.dependencies, ...p.devDepende
 require("better-sqlite3")(":memory:").close();
 fs.accessSync(process.argv[1], fs.constants.X_OK);
 """, browser["PLAYWRIGHT_MCP_EXECUTABLE_PATH"]], config=cfg, cwd=target)
-        host.idle(boot)
+        host.idle(boot, cfg["user"])
         contract()
         host.require(host.CONFIG.read_bytes() == cfg_bytes, "config-changed")
         return {"mode": "code-only", "factoryRoot": str(target),

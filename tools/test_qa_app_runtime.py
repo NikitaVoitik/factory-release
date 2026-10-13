@@ -333,6 +333,18 @@ function get(host, port) {
         self.assertTrue(result["ok"])
         self.assertEqual(result["result"]["exitCode"], 0)
         self.assertEqual(target.read_text(), "new worker")
+        generated = self.request(action="run", runId=self.run_id, repository="client", command=[
+            "node", "-e", "const fs=require('fs');fs.mkdirSync('.next/cache',{recursive:true});"
+            "fs.writeFileSync('.next/cache/build','generated');",
+        ])
+        self.assertEqual(generated["result"]["exitCode"], 0)
+        private = self.bases / "server.env"
+        (self.workspace / "client/private-link").symlink_to(private)
+        self.assertTrue(self.request(action="release", runId=self.run_id)["ok"])
+        removed = self.as_agent("import shutil,sys; shutil.rmtree(sys.argv[1])",
+                                self.workspace / "client/.next")
+        self.assertEqual(removed.returncode, 0, "Next QA must be able to clean generated caches")
+        self.assertEqual(private.stat().st_uid, 0, "Cleanup must not follow workspace symlinks")
         self.contract_passed = True
 
     def test_client_compilation_can_use_more_than_three_gibibytes(self):

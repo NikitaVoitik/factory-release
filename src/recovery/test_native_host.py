@@ -132,6 +132,15 @@ class NativeHostTest(unittest.TestCase):
         self.assertEqual(self.backups.stat().st_mode & 0o777, 0o700)
         self.assertEqual(self.cli(), (0, out, ""))
 
+    def test_configured_worker_user_can_be_recovered(self):
+        config = json.loads(self.config.read_text())
+        config["user"] = "factory"
+        self.config.write_text(json.dumps(config))
+        self.state["User"] = "factory"
+        code, out, err = self.cli()
+        self.assertEqual((code, err), (0, ""))
+        self.assertTrue(json.loads(out)["hostIdle"])
+
     def test_admission_failures_never_disable(self):
         cases = {
             "boot": "boot-mismatch", "config": "config", "uid": "config",

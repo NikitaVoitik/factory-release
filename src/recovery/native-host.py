@@ -97,7 +97,7 @@ def systemctl(operation, *args):
     return result.stdout.strip()
 
 
-def idle(boot):
+def idle(boot, user):
     require((PROC / "sys/kernel/random/boot_id").read_text().strip() == boot,
             "boot-mismatch")
     keys = ("LoadState", "ActiveState", "SubState", "MainPID", "ControlPID",
@@ -106,7 +106,7 @@ def idle(boot):
     fields = dict(line.split("=", 1) for line in text.splitlines())
     require(set(fields) == set(keys), "unit-unknown")
     require(fields["LoadState"] == "loaded"
-            and fields["User"] == "factory-qa", "unit-unknown")
+            and fields["User"] == user, "unit-unknown")
     require(fields["ActiveState"] in ("inactive", "failed")
             and fields["SubState"] in ("dead", "failed")
             and fields["MainPID"] == "0" and fields["ControlPID"] == "0"
@@ -150,10 +150,12 @@ def quarantine(args):
             "arguments")
     root = canonical(args.agent_run_root)
     cfg = read_json(CONFIG)
-    user = pwd.getpwnam("factory-qa")
+    name = cfg.get("user")
+    require(type(name) is str and re.fullmatch(r"[a-z_][a-z0-9_-]*", name)
+            and name != "root", "config")
+    user = pwd.getpwnam(name)
     require(cfg.get("worker_id") == args.worker_id
             and cfg.get("agent_run_root") == str(root)
-            and cfg.get("user") == "factory-qa"
             and type(cfg.get("uid")) is int and cfg["uid"] == WORKER_UID
             and type(cfg.get("gid")) is int and cfg["gid"] == WORKER_UID
             and user.pw_uid == WORKER_UID and user.pw_gid == WORKER_UID,
@@ -179,7 +181,7 @@ def quarantine(args):
     # Refuse any protected root overlap, independent of configured path.
     require(not root.is_relative_to(BACKUPS)
             and not BACKUPS.is_relative_to(root), "unsafe-path")
-    idle(args.boot_id)
+    idle(args.boot_id, name)
     fence = fence_state(args.boot_id)
     BACKUPS.mkdir(mode=0o700, exist_ok=True)
     checked(BACKUPS, directory=True, private=True)
@@ -245,7 +247,7 @@ def quarantine(args):
         # A previous root invocation may have disabled the unit already.
         systemctl("disable")
         require(systemctl("is-enabled") == "disabled", "systemd")
-        idle(args.boot_id)
+        idle(args.boot_id, name)
         require(fence_state(args.boot_id) == fence, "fence-changed")
         if not target.exists():
             # Never expose partial metadata at the final boot namespace.
