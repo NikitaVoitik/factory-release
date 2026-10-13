@@ -8,7 +8,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import * as v from "valibot";
 import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launcher.ts";
 import { finalizeQaArtifacts, parseQaArtifactManifest } from "./qa-artifacts.ts";
-import { parseQaReport, parseQaS3ManifestRef } from "./qa-report.ts";
+import { parseQaReport, parseQaS3ManifestRef, type QaAgentReport } from "./qa-report.ts";
 import { S3QaEvidenceVerifier } from "./qa-evidence-verifier.ts";
 import { runQaWorker } from "./qa-worker.ts";
 
@@ -34,6 +34,9 @@ it.each([
   "lost-response",
   "callback-unavailable",
   "finalization-failure",
+  "empty-har",
+  "truncated-har",
+  "invalid-har-schema",
 ] as const)("publishes QA evidence at the worker boundary: %s", async (scenario) => {
   const directory = await mkdtemp(join(tmpdir(), "qa-evidence-"));
   directories.push(directory);
@@ -46,6 +49,20 @@ it.each([
     scenario === "success" ? Buffer.alloc(33 * 1024 * 1024, 7) : Buffer.from("offline video");
 
   await writeFile(join(directory, "video", "browser.webm"), video);
+  const damagedHar = ["empty-har", "truncated-har", "invalid-har-schema"].includes(scenario);
+
+  if (damagedHar) {
+    await mkdir(join(directory, "internal"));
+    await writeFile(
+      join(directory, "internal", "network.har"),
+      scenario === "empty-har"
+        ? ""
+        : scenario === "truncated-har"
+          ? '{"log":{"entries":[{"request":{"authorization":"private-har-value"}}'
+          : '{"log":{"entries":"private-har-value"}}',
+    );
+  }
+
   const objects = new Map<string, Buffer>();
   const contentTypes = new Map<string, string | undefined>();
   const operations: string[] = [];
@@ -123,14 +140,16 @@ it.each([
   vi.stubEnv("AWS_SECRET_ACCESS_KEY", "offline-secret-key");
   vi.stubEnv("AWS_EC2_METADATA_DISABLED", "true");
   let callback: unknown;
+  const productOutcome = scenario === "empty-har" ? "passed" : "failed";
 
-  const checks = [
+  const checks: QaAgentReport["checks"] = [
     {
       checkId: "undo",
       name: "Keyboard undo",
-      status: "failed" as const,
+      status: productOutcome,
       expected: "Restore group size",
-      observed: "Group size was not restored",
+      observed:
+        productOutcome === "passed" ? "Group size was restored" : "Group size was not restored",
       evidence: ["video/browser.webm"],
       startedAt: "2026-04-20T10:00:00Z",
       completedAt: "2026-04-20T10:01:00Z",
@@ -140,8 +159,8 @@ it.each([
   const run = runQaWorker(workerInput(directory), {
     agent: {
       run: async () => ({
-        outcome: "failed",
-        summary: "Keyboard undo failed.",
+        outcome: productOutcome,
+        summary: productOutcome === "passed" ? "Keyboard undo passed." : "Keyboard undo failed.",
         blockingReason: null,
         checks,
         repositories: [],
@@ -237,6 +256,67 @@ it.each([
     expect(operations.indexOf(`GET /private-evidence/${key}`)).toBeGreaterThan(
       operations.indexOf(`PUT /private-evidence/${key}`),
     );
+  } else if (damagedHar) {
+    // A damaged browser capture must not destroy the other evidence or quarantine
+    // the worker. The actual finalizer/uploader must publish a verified, incomplete
+    // package without raw HAR content, preserving the product observations.
+    await run;
+    const report = parseQaReport(JSON.stringify(callback));
+    expect(report.outcome).toBe(scenario === "empty-har" ? "blocked" : "failed");
+    expect(report.checks).toEqual(scenario === "empty-har" ? [] : checks);
+    expect(report.evidencePackage.status).toBe("incomplete");
+    expect(report.evidencePackage.warnings).toEqual([
+      "Browser network capture was empty or invalid; network request metadata is unavailable.",
+    ]);
+
+    if (!("manifestRef" in report.evidencePackage)) {
+      throw new Error("Missing remote manifest for retained evidence");
+    }
+
+    const { key, sha256 } = report.evidencePackage.manifestRef;
+    const bytes = objects.get(`/private-evidence/${key}`);
+    expect(bytes).toBeDefined();
+    expect(hash(bytes ?? Buffer.alloc(0))).toBe(sha256);
+    const manifest = parseQaArtifactManifest((bytes ?? Buffer.alloc(0)).toString("utf8"));
+    expect(manifest.artifacts.map((artifact) => artifact.path)).toEqual(
+      expect.arrayContaining(["screenshots/browser.png", "video/browser.webm"]),
+    );
+    expect([...objects.keys()].some((path) => path.endsWith("network.har"))).toBe(false);
+    expect(
+      objects.get(`/private-evidence/${key.replace("manifest.json", "report.html")}`),
+    ).toBeDefined();
+
+    const savedReport = v.parse(
+      v.object({ checks: v.array(v.object({ checkId: v.string(), status: v.string() })) }),
+      JSON.parse(
+        objects
+          .get(`/private-evidence/${key.replace("manifest.json", "report.json")}`)
+          ?.toString() ?? "null",
+      ),
+    );
+
+    expect(savedReport.checks).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ checkId: "undo", status: productOutcome }),
+      ]),
+    );
+    expect(operations.at(-1)).toBe("callback");
+
+    const client = new S3Client({ region: "us-east-1", forcePathStyle: true, maxAttempts: 1 });
+
+    try {
+      expect(
+        await new S3QaEvidenceVerifier("private-evidence", client).verify(
+          "task-1",
+          "attempt-1",
+          report,
+        ),
+      ).toBe(true);
+    } finally {
+      client.destroy();
+    }
+
+    expect(Buffer.concat([...objects.values()]).toString()).not.toContain("private-har-value");
   } else if (scenario === "callback-unavailable") {
     await expect(run).rejects.toThrow("Coordinator rejected");
   } else {
@@ -248,6 +328,14 @@ it.each([
     expect(report.evidencePackage.status).toBe("unavailable");
     expect(report.evidencePackage).not.toHaveProperty("manifestRef");
     expect(operations.some((operation) => operation.endsWith("/manifest.json"))).toBe(false);
+    expect(report.blockingReason).toBe(
+      scenario === "finalization-failure"
+        ? "QA evidence finalization failed (unexpected_error)."
+        : scenario === "lost-response"
+          ? "QA evidence upload failed (ECONNRESET)."
+          : "QA evidence upload failed (unexpected_error).",
+    );
+    expect(JSON.stringify(callback)).not.toContain("Evidence exceeds package bounds");
   }
 });
 /* eslint-enable vitest/no-conditional-expect */

@@ -36,6 +36,8 @@ Execute one active check at a time:
 
 If a tool denies a lifecycle transition or capture, diagnose the denial and preserve the unfinished failure. Do not backfill events, fabricate timestamps, manually edit the journal or replay under a new ID to hide the failure. Tool completion does not waive the final evidence-completeness gate; missing required evidence still blocks publication.
 
+After browser checks, captures and attempt-owned cleanup are complete, call `browser_close` and await its success before the final reply. Closing the browser flushes video and network recordings. If you perform further browser work, close it again when finished. Record a failed close as an evidence limitation.
+
 ### Completed limitations and overall verdict
 
 A completed blocked check may record a genuine documented untestable environment or external-transition limitation: state what remains unverified, the constraint and its proof, and supported alternatives tried. Keep the check blocked; never call it passed. Unsupported authentication or request paths are limitations, not scope exclusions; investigate supported alternatives without substituting an unrelated contract.

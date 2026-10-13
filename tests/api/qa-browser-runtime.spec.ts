@@ -305,6 +305,31 @@ test("native QA preauthorizes only Playwright and captures a real browser screen
           }),
           contentType: "application/json",
         });
+
+        const har = v.parse(
+          v.object({
+            log: v.object({
+              entries: v.array(v.object({ request: v.object({ url: v.string() }) })),
+            }),
+          }),
+          JSON.parse(await readFile(join(artifacts, "internal/network.har"), "utf8")),
+        );
+
+        expect(
+          har.log.entries.some(
+            (entry) => entry.request.url === `http://127.0.0.1:${address.port}/audio`,
+          ),
+        ).toBe(true);
+        await testInfo.attach("native-browser-network-flush-receipt", {
+          body: JSON.stringify({
+            explicitBrowserClose: true,
+            capturedRequests: har.log.entries.length,
+            syntheticAudioRequestCaptured: true,
+            modelTurns: 0,
+            credentialsProvided: false,
+          }),
+          contentType: "application/json",
+        });
       },
     );
     await expect(stat(temporaryDirectory ?? "")).rejects.toThrow("ENOENT");

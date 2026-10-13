@@ -356,7 +356,7 @@ export async function finalizeQaArtifacts(
 ): Promise<FinalizedQaArtifacts> {
   await ensureArtifactDirectories(input.artifactDirectory);
   await normalizePlaywrightOutput(input.artifactDirectory);
-  await collectNetworkDiagnostics(input.artifactDirectory);
+  const networkWarnings = await collectNetworkDiagnostics(input.artifactDirectory);
   const generatedSecrets = await discoverSensitiveQueryValues(input, verdict);
 
   const secrets = [
@@ -383,10 +383,12 @@ export async function finalizeQaArtifacts(
 
   const evidence = {
     status:
-      assessedEvidence.status === "incomplete" || credentialWarnings.length > 0
+      assessedEvidence.status === "incomplete" ||
+      credentialWarnings.length > 0 ||
+      networkWarnings.length > 0
         ? ("incomplete" as const)
         : ("complete" as const),
-    warnings: [...assessedEvidence.warnings, ...credentialWarnings],
+    warnings: [...assessedEvidence.warnings, ...credentialWarnings, ...networkWarnings],
   };
 
   const packagedReport = createPackagedReport(
@@ -824,7 +826,7 @@ async function streamContainsPattern(path: string, patterns: readonly Buffer[]):
   return matched;
 }
 
-async function collectNetworkDiagnostics(artifactDirectory: string): Promise<void> {
+async function collectNetworkDiagnostics(artifactDirectory: string): Promise<readonly string[]> {
   const harPath = join(artifactDirectory, PLAYWRIGHT_NETWORK_HAR_FILENAME);
   let serializedHar: string;
 
@@ -832,13 +834,25 @@ async function collectNetworkDiagnostics(artifactDirectory: string): Promise<voi
     serializedHar = await readFile(harPath, "utf8");
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === "ENOENT") {
-      return;
+      return [];
     }
 
     throw error;
   }
 
-  const har = v.parse(HAR_SCHEMA, JSON.parse(serializedHar));
+  const parsed = v.safeParse(v.pipe(v.string(), v.parseJson(), HAR_SCHEMA), serializedHar);
+
+  if (!parsed.success) {
+    // A stopped browser may leave an empty/truncated capture. Preserve the other
+    // evidence, expose the gap, and keep raw HAR credentials out of publication.
+    await rm(harPath);
+
+    return [
+      "Browser network capture was empty or invalid; network request metadata is unavailable.",
+    ];
+  }
+
+  const har = parsed.output;
 
   const entries = har.log.entries.map((entry) => ({
     startedAt: entry.startedDateTime,
@@ -857,6 +871,8 @@ async function collectNetworkDiagnostics(artifactDirectory: string): Promise<voi
   }
 
   await rm(harPath);
+
+  return [];
 }
 
 export function backendReceiptsPath(check: QaCheck): string {

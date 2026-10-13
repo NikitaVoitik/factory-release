@@ -557,7 +557,7 @@ test.each(["explicit", "home-fallback"])(
       // The synthetic CLI refuses a model turn and no evidence bucket is configured:
       // execution must finalize locally and deliver an unavailable-evidence block,
       // not execute a model, contact GitHub, or pretend publication succeeded.
-      expect(completed.output.error).toBe("QA evidence upload could not be verified");
+      expect(completed.output.error).toBe("QA evidence upload failed (unexpected_error).");
       expect(f.callbacks).toHaveLength(1);
       expect(f.callbacks[0]).toMatchObject({
         outcome: "blocked",

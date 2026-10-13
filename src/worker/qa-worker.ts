@@ -68,7 +68,7 @@ export async function runQaWorker(
 
   let deliveryReport: QaReport | undefined;
   let quiescenceFailed = false;
-  let remoteEvidenceFailed = false;
+  let remoteEvidenceFailure: string | undefined;
   const remoteEvidence = process.env.FACTORY_QA_EVIDENCE_MODE === "s3";
 
   try {
@@ -93,23 +93,28 @@ export async function runQaWorker(
   }
 
   if (deliveryReport === undefined) {
+    let evidenceStage: "finalization" | "upload" = "finalization";
+
     try {
       const finalized = await dependencies.finalizeArtifacts(input, verdict);
 
-      deliveryReport = remoteEvidence
-        ? await uploadQaS3Evidence(input, finalized)
-        : finalized.deliveryReport;
-    } catch {
       if (remoteEvidence) {
-        remoteEvidenceFailed = true;
+        evidenceStage = "upload";
+        deliveryReport = await uploadQaS3Evidence(input, finalized);
+      } else {
+        deliveryReport = finalized.deliveryReport;
+      }
+    } catch (error) {
+      if (remoteEvidence) {
+        remoteEvidenceFailure = evidenceFailureReason(evidenceStage, error);
         const safeVerdict = redactReport(verdict, knownSensitiveValues(process.env));
         deliveryReport = {
           ...safeVerdict,
           outcome: "blocked",
-          blockingReason: "QA evidence could not be durably uploaded and verified.",
+          blockingReason: remoteEvidenceFailure,
           evidencePackage: {
             status: "unavailable",
-            warnings: ["The factory could not publish a verified QA evidence package."],
+            warnings: [remoteEvidenceFailure],
           },
         };
       } else {
@@ -155,9 +160,34 @@ export async function runQaWorker(
     throw new Error("QA process group could not be quiesced");
   }
 
-  if (remoteEvidenceFailed) {
-    throw new Error("QA evidence upload could not be verified");
+  if (remoteEvidenceFailure) {
+    throw new Error(remoteEvidenceFailure);
   }
+}
+
+// Exception messages may include credentials, paths or provider response bodies.
+// Publish only the failed stage and a bounded filesystem/network error code.
+// eslint-disable-next-line anti-slop/no-unknown-parameters -- exceptions are an untyped I/O boundary
+function evidenceFailureReason(stage: "finalization" | "upload", error: unknown): string {
+  const parsed = v.safeParse(
+    v.object({
+      code: v.picklist([
+        "EACCES",
+        "EPERM",
+        "ENOENT",
+        "ENOSPC",
+        "EIO",
+        "EISDIR",
+        "ENOTDIR",
+        "ELOOP",
+        "ETIMEDOUT",
+        "ECONNRESET",
+      ]),
+    }),
+    error,
+  );
+
+  return `QA evidence ${stage} failed (${parsed.success ? parsed.output.code : "unexpected_error"}).`;
 }
 
 async function removeArtifactDirectory(artifactDirectory: string): Promise<void> {
