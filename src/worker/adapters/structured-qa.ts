@@ -532,7 +532,7 @@ export function createQaPrompt(
           "- Do not use Playwright APIRequestContext, request.newContext, or browser-evaluated fetch as a substitute for the configured HTTP helper or UI evidence. Keep HTTP checks outside browser automation.",
           ...(input.runtimeSelection.backend === "staging"
             ? [
-                "- For authenticated browser flows that do not require account isolation, use the supplied default staging QA account.",
+                "- Use the supplied default staging QA account for authenticated browser flows unless the check tests behaviour that needs a new account.",
               ]
             : [
                 "- The staging QA account and its credentials are not authorized for the isolated local backend.",

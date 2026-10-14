@@ -64,7 +64,7 @@ In structured QA, actively solve setup and startup problems before deciding that
 
 ## Account and subscription setup
 
-- Use the shared staging QA account only when account isolation is unnecessary. Create as many isolated accounts as the selected checks require; verify signup succeeded and track their cleanup.
+- Use the shared staging QA account unless a check tests behaviour that needs a new account, such as signup, onboarding, plan or billing changes, or account deletion. Create only the accounts those checks require; verify signup succeeded and track their cleanup.
 - When the named-secret bridge is configured, fill authorized staging login/signup forms with the literal names `PRODUCT_STAGING_QA_EMAIL` and `PRODUCT_STAGING_QA_PASSWORD`. Playwright MCP substitutes the values; your shell is not the bridge.
 - For ordinary isolated staging signup, use a unique synthetic email such as `qa-<uuid>@example.com` and the named password. Staging bypasses email verification with this authorized QA password. This bypass grants neither a paid plan nor evidence that real email verification works.
 - Use AgentMail when checking delivery, verification or password reset, and exercise the real email flow for those contracts. After preserving required evidence, delete the test emails and any inboxes created for the attempt. Leave unrelated mail untouched.
