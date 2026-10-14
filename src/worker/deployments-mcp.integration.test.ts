@@ -104,6 +104,7 @@ test("deployment MCP reads through the private helper and captures sanitized rec
     params: {
       name?: string;
       arguments?: { repository: string; method?: string; url?: string; apiKey?: string };
+      _meta?: { "openai/readOnly"?: boolean; traceparent?: string };
     },
   ): Promise<string> {
     const id = ++sequence;
@@ -123,9 +124,14 @@ test("deployment MCP reads through the private helper and captures sanitized rec
     expect(tools).toContain("get_active_deployment");
     expect(tools).toContain("list_recent_deployments");
 
+    // Codex adds protocol metadata to every tool call; it must not invalidate the lookup.
     const proof = await call("tools/call", {
       name: "get_active_deployment",
       arguments: { repository: "client" },
+      _meta: {
+        "openai/readOnly": true,
+        traceparent: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+      },
     });
 
     expect(proof).toContain("dpl_active");
@@ -157,6 +163,7 @@ test("deployment MCP reads through the private helper and captures sanitized rec
 
     expect(evidence).toContain("dpl_active");
     expect(evidence).toContain("unconfigured");
+    expect(evidence).toContain('{"error":"invalid_call"}');
     expect(evidence).not.toContain(secret);
     expect(responses.join("\n") + stderr).not.toContain(secret);
 

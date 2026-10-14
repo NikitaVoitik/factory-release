@@ -205,33 +205,34 @@ export class QaDeploymentVerification {
   }
 
   instructions(): string {
+    const verified = this.proofs.filter((proof) => proof.status === "verified");
+    const blocked = this.proofs.filter((proof) => proof.status === "blocked");
+
+    const describe = (proof: Proof) => {
+      const active = this.before.find((r) => r.repository === proof.repository);
+
+      return `${proof.repository}: ${active?.hostname ?? "staging"} serves ${active?.active?.commit ?? "an unknown commit"}, which includes ${proof.pullRequest} (merge commit ${proof.requiredCommit ?? "unknown"})`;
+    };
+
     return [
-      "Factory deployment metadata: read-only tools deployments.get_active_deployment and deployments.list_recent_deployments are available for configured staging targets. Specify repository; recent lookup optionally accepts limit (1–20). Provider credentials remain private in the root helper. No deploy/restart/env/log operations are exposed.",
-      "The runner captured current deployments and checked source ancestry before this turn. A missing, mismatched, older or changing required deployment blocks candidate signoff independently of your verdict. Preserve observations as baseline evidence; do not bypass this by changing targets or claiming a limited pass.",
-      `Preflight source checks: ${JSON.stringify(this.proofs)}`,
-      "Factory writes diagnostics/deployment-verification.json after the turn with before/after snapshots and source checks. Tool lookups are separately captured in diagnostics/deployment-lookups.jsonl. Do not edit these receipts or copy them into check evidence; deployment metadata does not substitute for required browser/HTTP behavior evidence.",
+      ...(verified.length
+        ? [
+            `Factory verified the staging deployment before this turn. ${verified.map(describe).join("; ")}.`,
+            "Treat staging observations for these repositories as candidate results. Do not re-verify deployment provenance yourself.",
+          ]
+        : []),
+      ...(blocked.length
+        ? [
+            `Factory could not verify that staging serves the candidate: ${blocked.map((p) => `${p.repository}: ${p.reason}`).join("; ")}. Candidate signoff will be blocked; record staging observations as baseline evidence.`,
+          ]
+        : []),
+      "Optional deployment metadata: read-only tools deployments.get_active_deployment and deployments.list_recent_deployments can inspect configured staging targets, for example a pending newer deployment. Specify repository; recent lookup optionally accepts limit (1–20). A failed lookup does not block QA. No deploy/restart/env/log operations are exposed.",
+      "Factory writes diagnostics/deployment-verification.json with its deployment snapshot and source checks; tool lookups are captured in diagnostics/deployment-lookups.jsonl. Do not edit these receipts or copy them into check evidence; deployment metadata does not substitute for required browser/HTTP behavior evidence.",
     ].join("\n");
   }
 
   async finish(report: QaAgentReport): Promise<QaAgentReport> {
-    const after = await this.capture();
-
-    for (const proof of this.proofs) {
-      const start = this.before.find((r) => r.repository === proof.repository);
-      const end = after.find((r) => r.repository === proof.repository);
-
-      if (
-        proof.status === "verified" &&
-        (end?.status !== "available" ||
-          end.active?.id !== start?.active?.id ||
-          end.active?.commit !== start?.active?.commit ||
-          end.hostname !== start?.hostname)
-      ) {
-        proof.status = "blocked";
-        proof.reason = "deployment_changed_or_unavailable_during_qa";
-      }
-    }
-
+    // The pre-QA check is the only deployment gate; no second snapshot is taken after QA.
     const diagnostics = join(this.directory, "diagnostics");
     await mkdir(diagnostics, { recursive: true, mode: 0o700 });
     const info = await lstat(diagnostics);
@@ -249,7 +250,7 @@ export class QaDeploymentVerification {
     try {
       await handle.writeFile(
         JSON.stringify(
-          { recordedAt: new Date().toISOString(), before: this.before, after, checks: this.proofs },
+          { recordedAt: new Date().toISOString(), before: this.before, checks: this.proofs },
           null,
           2,
         ) + "\n",

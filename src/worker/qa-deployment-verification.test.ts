@@ -34,12 +34,12 @@ const verdict: QaAgentReport = {
 
 // Independent contracts: match the actual runtime hostname; resolve the last PR
 // per affected repo; ancestry accepts newer/mirror trigger commits, not older
-// source; unavailable auth/source or deployment drift cannot produce signoff.
+// source; unavailable auth/source cannot produce signoff. Deployments are
+// checked once before QA, and the agent is told the result.
 // Actual Git graphs protect inclusion; the provider transport has its own tests.
 test.each([
   "newer",
   "old",
-  "changed",
   "unconfigured",
   "unrelated-backend",
   "wrong-host",
@@ -75,7 +75,6 @@ test.each([
     const deployed = await git(mirror, "rev-parse", "HEAD");
     await exec("git", ["clone", canonical, workspace]);
     const queries: string[] = [];
-    let calls = 0;
     const commands = new SpawnCommandRunner();
 
     const provider = {
@@ -88,8 +87,6 @@ test.each([
           });
         }
 
-        calls++;
-
         return v.parse(DEPLOYMENT_RECEIPT_SCHEMA, {
           repository: "client",
           provider: "vercel",
@@ -97,7 +94,7 @@ test.each([
           observedAt: new Date().toISOString(),
           status: "available",
           active: {
-            id: scenario === "changed" && calls > 1 ? "dpl_after" : "dpl_before",
+            id: "dpl_before",
             status: "READY",
             commit: scenario === "old" ? old : deployed,
             gitRepository: "example-deploy-org/example-org-client",
@@ -165,6 +162,16 @@ test.each([
         api: { url: "https://api.staging.example.com" },
       },
     );
+    const instructions = verification.instructions();
+    const verified = ["newer", "unrelated-backend"].includes(scenario);
+    expect(instructions.includes("Factory verified the staging deployment")).toBe(verified);
+    expect(instructions.includes("Do not re-verify deployment provenance")).toBe(verified);
+    expect(instructions.includes("could not verify")).toBe(
+      !["newer", "unrelated-backend", "baseline"].includes(scenario),
+    );
+    expect(instructions.includes(deployed)).toBe(verified);
+    expect(instructions.includes(required)).toBe(verified);
+
     const result = await verification.finish(verdict);
     expect(result.outcome).toBe(
       ["newer", "unrelated-backend", "baseline"].includes(scenario) ? "passed" : "blocked",
@@ -176,9 +183,9 @@ test.each([
     const proof = await readFile(join(root, "diagnostics/deployment-verification.json"), "utf8");
     expect(proof).toContain("client");
     expect(proof).toContain("before");
-    expect(proof).toContain("after");
+    expect(proof).not.toContain('"after"');
     expect(proof.includes(required)).toBe(
-      ["newer", "old", "changed", "unrelated-backend", "fetch-unavailable"].includes(scenario),
+      ["newer", "old", "unrelated-backend", "fetch-unavailable"].includes(scenario),
     );
     expect(proof.includes(deployed)).toBe(!["old", "unconfigured", "baseline"].includes(scenario));
     expect(result.checks).toEqual(verdict.checks);

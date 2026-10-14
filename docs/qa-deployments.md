@@ -14,14 +14,16 @@ than choosing the newest successful preview. Render resolves the configured
 service, verifies its repository and optional custom hostname, and requires one
 live deployment. Failed or queued newer deployments remain visible in history.
 
-The QA runner captures active deployments before and after the agent turn. For
+The QA runner captures active deployments once, before the agent turn. For
 each affected staging repository it resolves the last linked PR's merge-result
 commit using GitHub, fetches both immutable commits and checks Git ancestry.
 This accepts newer deployments and the client's mirror workflow's extra empty
 trigger commit. It rejects older source, wrong hosts, incomplete source history,
-unavailable credentials and deployment changes during QA. Such a result is
-`blocked`, preserving behavior observations; it does not invent a product defect
-or start repair from a deployment mismatch.
+and unavailable credentials. Such a result is `blocked`, preserving behavior
+observations; it does not invent a product defect or start repair from a
+deployment mismatch. The runner states its result in the agent's instructions:
+when it verified the candidate, the agent treats staging observations as
+candidate results and does not re-verify provenance with the lookup tools.
 
 Open PRs keep the existing local routing. Only affected staging repositories
 require candidate proof; an unconfigured staging backend does not block a local
@@ -30,9 +32,9 @@ candidate source proof. Packages without their own deployment cannot be proven
 from an unrelated backend Git SHA; an affected staging package remains blocked
 until package provenance is available.
 
-This is control-plane evidence before and after testing. It is not a per-response
+This is control-plane evidence from before testing. It is not a per-response
 application version stamp, proof of browser behavior or detection of a deployment
-that briefly changed and reverted between the two snapshots. The agent still
+that changed during QA. The agent still
 runs when preflight is blocked so the existing conversation/checkpoint contract
 and diagnostic observations are retained.
 
@@ -111,8 +113,9 @@ IMDS/network isolation are needed for that stronger boundary.
 ## Evidence and local verification
 
 Tool calls are acknowledged after their sanitized query/receipt is appended and
-fsynced to `diagnostics/deployment-lookups.jsonl`. After the turn, the runner
-writes `diagnostics/deployment-verification.json` with before/after snapshots,
+fsynced to `diagnostics/deployment-lookups.jsonl`; a failed call records its
+reason (`invalid_call` or `helper_unavailable`) there too. After the turn, the
+runner writes `diagnostics/deployment-verification.json` with its pre-QA snapshot,
 required merge commits and ancestry results. The existing evidence collector
 includes these diagnostics in the manifest and S3 package. Provider env values,
 logs, tokens and raw API bodies are not retained.

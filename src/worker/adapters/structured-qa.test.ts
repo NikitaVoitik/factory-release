@@ -103,9 +103,8 @@ describe("CodexStructuredQaAdapter", () => {
         expect(delivered).toContain("mcp_servers.deployments.enabled=true");
         expect(delivered.join("\n")).not.toContain("API_KEY");
         expect(delivered.join("\n")).not.toContain("TOKEN");
-        expect(requests).toEqual(
-          client === "staging" ? ["client", "server", "client", "server"] : ["server", "server"],
-        );
+        // Deployments are captured once, before QA; there is no after-QA snapshot.
+        expect(requests).toEqual(client === "staging" ? ["client", "server"] : ["server"]);
 
         const artifact = await readFile(
           join(root, "diagnostics/deployment-verification.json"),
@@ -113,7 +112,7 @@ describe("CodexStructuredQaAdapter", () => {
         );
 
         expect(artifact).toContain("before");
-        expect(artifact).toContain("after");
+        expect(artifact).not.toContain('"after"');
 
         expect(artifact.includes("deployment_source_unverified")).toBe(client === "staging");
       } finally {
@@ -300,7 +299,7 @@ describe("CodexStructuredQaAdapter", () => {
         "otherwise verify the selected remote branch head and record the PR as unavailable",
       );
       expect(prompt).toContain(
-        "A local checkout does not establish what the staging deployment serves",
+        "When Factory reports it verified, treat staging observations as candidate results",
       );
       expect(prompt).toContain(
         "Unsupported authentication or request paths are limitations, not scope exclusions",

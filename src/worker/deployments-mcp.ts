@@ -14,7 +14,8 @@ const RPC = v.object({
   params: v.optional(v.unknown()),
 });
 
-const CALL = v.strictObject({
+// Clients may add protocol metadata such as `_meta`; only name and arguments are read.
+const CALL = v.object({
   name: v.picklist(["get_active_deployment", "list_recent_deployments"]),
   arguments: v.unknown(),
 });
@@ -167,12 +168,21 @@ async function main() {
         ...base,
         result: { isError: false, content: [{ type: "text", text: JSON.stringify(result) }] },
       });
-    } catch {
+    } catch (error) {
+      // Record why the lookup failed so a broken tool is diagnosable from the evidence package.
+      const reason = error instanceof v.ValiError ? "invalid_call" : "helper_unavailable";
+      await evidence.appendFile(JSON.stringify({ error: reason }) + "\n");
+      await evidence.sync();
       await reply({
         ...base,
         result: {
           isError: true,
-          content: [{ type: "text", text: '{"error":"deployment_lookup_unavailable_or_invalid"}' }],
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ error: "deployment_lookup_unavailable_or_invalid", reason }),
+            },
+          ],
         },
       });
     }
