@@ -58,6 +58,7 @@ test("native QA preauthorizes only Playwright and captures a real browser screen
     response.writeHead(200, { "content-type": "text/html" });
     response.end(`<!doctype html><title>QA readiness</title><h1>QA readiness fixture</h1>
       <button>Record synthetic microphone</button><h2>Microphone not recorded</h2>
+      <p id="clipboard">Review {{link}} for brand</p>
       <script>
         document.querySelector('button').onclick = async () => {
           let stream;
@@ -233,6 +234,39 @@ test("native QA preauthorizes only Playwright and captures a real browser screen
                 contentType: "audio/webm",
               });
 
+              // QA must be able to inspect what a keyboard copy actually placed on the clipboard.
+              await request(
+                "tools/call",
+                {
+                  name: "browser_evaluate",
+                  arguments: {
+                    function:
+                      "() => { const range = document.createRange(); range.selectNodeContents(document.getElementById('clipboard')); getSelection().removeAllRanges(); getSelection().addRange(range); }",
+                  },
+                },
+                toolSchema,
+              );
+
+              const copy = await request(
+                "tools/call",
+                { name: "browser_press_key", arguments: { key: "ControlOrMeta+c" } },
+                toolSchema,
+              );
+
+              expect(copy.isError, JSON.stringify(copy.content)).not.toBe(true);
+
+              const clipboard = await request(
+                "tools/call",
+                {
+                  name: "browser_evaluate",
+                  arguments: { function: "async () => navigator.clipboard.readText()" },
+                },
+                toolSchema,
+              );
+
+              expect(clipboard.isError, JSON.stringify(clipboard.content)).not.toBe(true);
+              expect(JSON.stringify(clipboard.content)).toContain("Review {{link}} for brand");
+
               const capture = await request(
                 "tools/call",
                 {
@@ -270,6 +304,7 @@ test("native QA preauthorizes only Playwright and captures a real browser screen
                     .update(recordedAudio ?? Buffer.alloc(0))
                     .digest("hex"),
                   microphoneRecordedNonSilentAudio: true,
+                  clipboardReadAfterKeyboardCopy: true,
                   runtimeUid: process.getuid?.(),
                   modelTurns: 0,
                   credentialsProvided: false,

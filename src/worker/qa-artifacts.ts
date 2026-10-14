@@ -327,7 +327,8 @@ export async function prepareQaArtifactDirectory(
         ],
       },
       contextOptions: {
-        permissions: ["microphone"],
+        // Clipboard access lets QA inspect copied payloads with navigator.clipboard.
+        permissions: ["microphone", "clipboard-read", "clipboard-write"],
         recordVideo: {
           dir: join(artifactDirectory, "video"),
           size: { width: 1440, height: 1000 },
