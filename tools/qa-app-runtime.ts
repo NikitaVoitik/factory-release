@@ -362,7 +362,7 @@ function endpoint(value: string, local: boolean): URL {
   if (local) {
     assert(
       url.protocol === "http:" &&
-        url.hostname === "127.0.0.1" &&
+        ["localhost", "127.0.0.1"].includes(url.hostname) &&
         Number(url.port) > 1024 &&
         url.pathname === "/",
     );

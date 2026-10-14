@@ -72,8 +72,11 @@ export function createProductRuntimeConfiguration(
     throw new Error("FACTORY_QA_LOCAL_WEB_PORT and FACTORY_QA_LOCAL_API_PORT must differ");
   }
 
-  const localWebUrl = `http://127.0.0.1:${localWebPort}`;
-  const localApiUrl = `http://127.0.0.1:${localApiPort}`;
+  // Next.js dev only accepts dev resources from localhost by default; from
+  // 127.0.0.1 it blocks HMR and the page never hydrates. Keep the API on the
+  // same host so local auth cookies stay same-site.
+  const localWebUrl = `http://localhost:${localWebPort}`;
+  const localApiUrl = `http://localhost:${localApiPort}`;
 
   const local = {
     web: { url: localWebUrl },

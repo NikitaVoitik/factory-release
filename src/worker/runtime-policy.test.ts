@@ -5,12 +5,12 @@ describe("ProductRuntimePolicy", () => {
   it.each([
     [
       { client: "local", backend: "local" } as const,
-      "http://127.0.0.1:3001",
-      "http://127.0.0.1:3000",
+      "http://localhost:3001",
+      "http://localhost:3000",
     ],
     [
       { client: "local", backend: "staging" } as const,
-      "http://127.0.0.1:3001",
+      "http://localhost:3001",
       "https://api.staging.test",
     ],
     [
@@ -43,8 +43,8 @@ describe("ProductRuntimePolicy", () => {
         FACTORY_QA_LOCAL_API_PORT: "43172",
       }).local,
     ).toEqual({
-      web: { url: "http://127.0.0.1:43171" },
-      api: { url: "http://127.0.0.1:43172" },
+      web: { url: "http://localhost:43171" },
+      api: { url: "http://localhost:43172" },
     });
   });
 
@@ -86,8 +86,8 @@ describe("ProductRuntimePolicy", () => {
 function configuration() {
   return {
     local: {
-      web: { url: "http://127.0.0.1:3001" },
-      api: { url: "http://127.0.0.1:3000" },
+      web: { url: "http://localhost:3001" },
+      api: { url: "http://localhost:3000" },
     },
     staging: {
       web: { url: "https://staging.test" },

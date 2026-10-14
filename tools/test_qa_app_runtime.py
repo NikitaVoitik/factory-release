@@ -97,8 +97,8 @@ class QaAppRuntimeContract(unittest.TestCase):
     def prepare(self, backend):
         reply = self.request(action="prepare", runId=self.run_id, ownerPid=os.getpid(),
                              workspace=str(self.workspace), client="local", backend=backend,
-                             webUrl="http://127.0.0.1:43871", apiUrl=(
-                                 "http://127.0.0.1:43872" if backend == "local"
+                             webUrl="http://localhost:43871", apiUrl=(
+                                 "http://localhost:43872" if backend == "local"
                                  else "https://api.staging.example.com"))
         self.assertTrue(reply["ok"], "Profile preparation must succeed")
         return reply["result"]
@@ -158,7 +158,7 @@ class QaAppRuntimeContract(unittest.TestCase):
         self.assertEqual(read.returncode, 0)
         self.assertIn("NEXT_PUBLIC_API_URL=/api/proxy", read.stdout)
         self.assertIn("BACKEND_URL=https://api.staging.example.com", read.stdout)
-        self.assertIn("NEXT_PUBLIC_APP_URL=http://127.0.0.1:43871", read.stdout)
+        self.assertIn("NEXT_PUBLIC_APP_URL=http://localhost:43871", read.stdout)
         self.assertNotIn(self.secret, read.stdout)
         self.assertNotIn("PRODUCT_STAGING_QA_PASSWORD", read.stdout)
         for code in ["open(sys.argv[1],'w').write('changed')", "os.unlink(sys.argv[1])"]:
