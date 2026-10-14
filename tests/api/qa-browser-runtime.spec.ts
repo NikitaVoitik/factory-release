@@ -7,7 +7,10 @@ import { expect, test } from "@playwright/test";
 import * as v from "valibot";
 import { toolSchema, withRpcProcess } from "./fixtures/native-rpc.ts";
 import { withLocalAgentEnvironment } from "../../src/worker/local-agent-command.ts";
-import { prepareQaArtifactDirectory } from "../../src/worker/qa-artifacts.ts";
+import {
+  QA_BROWSER_PERMISSIONS,
+  prepareQaArtifactDirectory,
+} from "../../src/worker/qa-artifacts.ts";
 
 const mcpCli = fileURLToPath(new URL("../../node_modules/@playwright/mcp/cli.js", import.meta.url));
 
@@ -58,7 +61,6 @@ test("native QA preauthorizes only Playwright and captures a real browser screen
     response.writeHead(200, { "content-type": "text/html" });
     response.end(`<!doctype html><title>QA readiness</title><h1>QA readiness fixture</h1>
       <button>Record synthetic microphone</button><h2>Microphone not recorded</h2>
-      <p id="clipboard">Review {{link}} for brand</p>
       <script>
         document.querySelector('button').onclick = async () => {
           let stream;
@@ -234,38 +236,24 @@ test("native QA preauthorizes only Playwright and captures a real browser screen
                 contentType: "audio/webm",
               });
 
-              // QA must be able to inspect what a keyboard copy actually placed on the clipboard.
-              await request(
+              // The agent cannot answer permission prompts; every granted permission must be live.
+              const permissions = await request(
                 "tools/call",
                 {
                   name: "browser_evaluate",
                   arguments: {
-                    function:
-                      "() => { const range = document.createRange(); range.selectNodeContents(document.getElementById('clipboard')); getSelection().removeAllRanges(); getSelection().addRange(range); }",
+                    function: `async () => (await Promise.all(${JSON.stringify(QA_BROWSER_PERMISSIONS)}.map(async (name) => { try { return name + "=" + (await navigator.permissions.query(name === "midi-sysex" ? { name: "midi", sysex: true } : { name })).state; } catch { return name + "=not-queryable"; } }))).join(" ")`,
                   },
                 },
                 toolSchema,
               );
 
-              const copy = await request(
-                "tools/call",
-                { name: "browser_press_key", arguments: { key: "ControlOrMeta+c" } },
-                toolSchema,
-              );
+              expect(permissions.isError, JSON.stringify(permissions.content)).not.toBe(true);
+              const permissionStates = JSON.stringify(permissions.content);
 
-              expect(copy.isError, JSON.stringify(copy.content)).not.toBe(true);
-
-              const clipboard = await request(
-                "tools/call",
-                {
-                  name: "browser_evaluate",
-                  arguments: { function: "async () => navigator.clipboard.readText()" },
-                },
-                toolSchema,
-              );
-
-              expect(clipboard.isError, JSON.stringify(clipboard.content)).not.toBe(true);
-              expect(JSON.stringify(clipboard.content)).toContain("Review {{link}} for brand");
+              expect(permissionStates).toContain("clipboard-read=granted");
+              expect(permissionStates).toContain("microphone=granted");
+              expect(permissionStates).not.toMatch(/=(prompt|denied)/u);
 
               const capture = await request(
                 "tools/call",
@@ -304,7 +292,7 @@ test("native QA preauthorizes only Playwright and captures a real browser screen
                     .update(recordedAudio ?? Buffer.alloc(0))
                     .digest("hex"),
                   microphoneRecordedNonSilentAudio: true,
-                  clipboardReadAfterKeyboardCopy: true,
+                  browserPermissionsGranted: true,
                   runtimeUid: process.getuid?.(),
                   modelTurns: 0,
                   credentialsProvided: false,

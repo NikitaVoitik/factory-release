@@ -79,6 +79,28 @@ const SANITIZABLE_TEXT_EXTENSIONS = new Set([
   ".yml",
 ]);
 
+// Every permission Playwright can grant in Chromium. The agent cannot answer browser
+// permission prompts, so an ungranted permission silently blocks the behavior under test.
+export const QA_BROWSER_PERMISSIONS = [
+  "accelerometer",
+  "ambient-light-sensor",
+  "background-sync",
+  "camera",
+  "clipboard-read",
+  "clipboard-write",
+  "geolocation",
+  "gyroscope",
+  "local-fonts",
+  "magnetometer",
+  "microphone",
+  "midi",
+  "midi-sysex",
+  "notifications",
+  "payment-handler",
+  "screen-wake-lock",
+  "storage-access",
+] as const;
+
 const PLAYWRIGHT_BASE_CONFIG_SCHEMA = v.strictObject({
   capabilities: v.array(v.string()),
   saveSession: v.boolean(),
@@ -327,8 +349,7 @@ export async function prepareQaArtifactDirectory(
         ],
       },
       contextOptions: {
-        // Clipboard access lets QA inspect copied payloads with navigator.clipboard.
-        permissions: ["microphone", "clipboard-read", "clipboard-write"],
+        permissions: [...QA_BROWSER_PERMISSIONS],
         recordVideo: {
           dir: join(artifactDirectory, "video"),
           size: { width: 1440, height: 1000 },
