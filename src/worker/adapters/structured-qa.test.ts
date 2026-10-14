@@ -677,7 +677,9 @@ describe("CodexStructuredQaAdapter", () => {
     expect(prompt).toContain("Do not use Playwright APIRequestContext");
     expect(prompt).toContain("UI behavior requires UI evidence; supported API setup is permitted");
     expect(prompt).not.toContain("never use them to set up or prove browser behavior");
-    expect(prompt).toContain("Use the configured Playwright MCP tools for all browser interaction");
+    expect(prompt).toContain("Use the configured Playwright MCP tools for browser evidence");
+    expect(prompt).toContain("write and run your own browser automation scripts");
+    expect(prompt).not.toContain("ad hoc browser");
     expect(prompt).toContain("Apply the QA playbook's explicit scope exclusions first");
     expect(prompt).toContain("tool path restrictions are limitations, not exclusions");
     expect(prompt).not.toContain("outside this backend request scope");

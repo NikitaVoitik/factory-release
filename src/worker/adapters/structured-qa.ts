@@ -537,7 +537,7 @@ export function createQaPrompt(
             : [
                 "- The staging QA account and its credentials are not authorized for the isolated local backend.",
               ]),
-          "- Use the configured Playwright MCP tools for all browser interaction and evidence. Do not write or run ad hoc browser automation scripts.",
+          "- Use the configured Playwright MCP tools for browser evidence. You may also write and run your own browser automation scripts against the same runtime when the MCP tools are not enough.",
           "- Keep direct API checks separate from browser checks, even when an API is used for supported browser setup.",
           "- Browser video is recorded automatically. Before completing each browser check, call browser_take_screenshot without a filename so MCP saves it in the attempt output directory.",
           "- Use browser_snapshot when it helps explain the observed state. Do not provide custom output filenames.",
@@ -565,7 +565,7 @@ export function createQaPrompt(
     '- Require method on every new check: "browser", "http", or "command", matching how the behavior is actually verified. Split checks when different methods require separate evidence.',
     '- After the actions and required captures finish, call qa_checks.complete_check with {"checkId":"same-id","status":"passed|failed|blocked","observed":"what happened","evidence":[]}. Only one check may be open at a time; await completion before starting another.',
     "- Match evidence to the method: browser video and screenshot for browser checks; take the screenshot while the check is open, before complete_check. Await HTTP requests so their full saved diagnostics/backend-network-requests.jsonl receipt intervals fall inside the open check. Earlier or later captures cannot prove a new check. For browser and HTTP checks, leave the evidence array empty; the factory associates runner captures with checks and assigns stable evidence IDs after the run.",
-    "- Command checks may capture nonsecret command output under the attempt diagnostics directory. For command checks, list the relative paths of the nonempty captured output in complete_check.evidence, such as diagnostics/command.log; internal files and browser/network captures are not command proof. Do not use command checks to run ad hoc browser scripts.",
+    "- Command checks may capture nonsecret command output under the attempt diagnostics directory. For command checks, list the relative paths of the nonempty captured output in complete_check.evidence, such as diagnostics/command.log; internal files and browser/network captures are not command proof.",
     "- The tools record exactly one check_started and one check_completed per unique checkId. Keep a logical check open while trying reasonable setup alternatives and record only its final result.",
     "- Once completed, a checkId is closed: after resolving setup, use a new checkId and link the earlier setup check in prose in observed. Distinguish setup checks from task acceptance checks in name and expected; successful setup does not establish acceptance. Never append blocked then passed completions for the same ID.",
     "- If a check tool refuses an operation, diagnose the error; never bypass it by editing the journal, inventing times, or replaying an ID. Unfinished checks and missing required evidence remain blocking.",
