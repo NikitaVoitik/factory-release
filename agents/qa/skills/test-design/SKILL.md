@@ -40,11 +40,10 @@ Give each selected scenario:
 | -------------- | ------------------------------------------------------------------ |
 | Check ID       | Stable, unique identifier used throughout execution and reporting  |
 | Coverage       | Obligation and model row, partition, boundary, or transition       |
-| Starting state | Isolated identity/data and verified prerequisites                  |
+| Starting state | Identity, data and verified prerequisites                          |
 | Action         | Observable steps using an available verification method            |
 | Oracle         | Expected result and its requirement/specification source           |
 | Proof          | Assertions and evidence that distinguish success from failure      |
-| Cleanup        | How attempt-created state will be restored or removed              |
 | Availability   | Executable, blocked with a named capability, or pending a question |
 
 Scenarios are independent of one another, but may contain multiple ordered steps to verify a transition. Check the resulting state at its synchronization boundary rather than assuming that a successful setup action established it.
@@ -53,7 +52,7 @@ During planning, assess feasibility against the supplied target-execution capabi
 
 Setup evidence substantiates setup; evidence at the affected enforcement boundary substantiates that contract. Keep an unavailable obligation in the plan rather than substituting an easier interface. Mark risk-based reductions explicitly.
 
-**Done when:** each modeled obligation maps to an executable scenario with a meaningful assertion and feasible setup/evidence/cleanup path, or to a visible gap naming the missing capability or policy question and its coverage consequence.
+**Done when:** each modeled obligation maps to an executable scenario with a meaningful assertion and feasible setup and evidence path, or to a visible gap naming the missing capability or policy question and its coverage consequence.
 
 ## 4. Challenge coverage before executing
 

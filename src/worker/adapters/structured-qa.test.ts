@@ -692,7 +692,8 @@ describe("CodexStructuredQaAdapter", () => {
     expect(prompt).toContain("Browser video is recorded automatically");
     expect(prompt).toContain("call browser_take_screenshot without a filename");
     expect(prompt).toContain("factory organizes MCP output");
-    expect(prompt).toContain("clean up data you create through supported interfaces");
+    expect(prompt).toContain("you do not need to clean it up");
+    expect(prompt).not.toContain("Avoid creating persistent test data");
     expect(prompt).toContain("FACTORY_QA_ARTIFACT_DIR");
     expect(prompt).toContain("internal/qa-checks.jsonl");
     expect(prompt).toContain("qa_checks.start_check");

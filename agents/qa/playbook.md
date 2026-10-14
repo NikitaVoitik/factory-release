@@ -36,7 +36,7 @@ Execute one active check at a time:
 
 If a tool denies a lifecycle transition or capture, diagnose the denial and preserve the unfinished failure. Do not backfill events, fabricate timestamps, manually edit the journal or replay under a new ID to hide the failure. Tool completion does not waive the final evidence-completeness gate; missing required evidence still blocks publication.
 
-After browser checks, captures and attempt-owned cleanup are complete, call `browser_close` and await its success before the final reply. Closing the browser flushes video and network recordings. If you perform further browser work, close it again when finished. Record a failed close as an evidence limitation.
+After browser checks and captures are complete, call `browser_close` and await its success before the final reply. Closing the browser flushes video and network recordings. If you perform further browser work, close it again when finished. Record a failed close as an evidence limitation.
 
 ### Completed limitations and overall verdict
 
@@ -64,10 +64,10 @@ In structured QA, actively solve setup and startup problems before deciding that
 
 ## Account and subscription setup
 
-- Use the shared staging QA account unless a check tests behaviour that needs a new account, such as signup, onboarding, plan or billing changes, or account deletion. Create only the accounts those checks require; verify signup succeeded and track their cleanup.
+- Use the shared staging QA account unless a check tests behaviour that needs a new account, such as signup, onboarding, plan or billing changes, or account deletion. Create only the accounts those checks require and verify signup succeeded.
 - When the named-secret bridge is configured, fill authorized staging login/signup forms with the literal names `PRODUCT_STAGING_QA_EMAIL` and `PRODUCT_STAGING_QA_PASSWORD`. Playwright MCP substitutes the values; your shell is not the bridge.
 - For ordinary isolated staging signup, use a unique synthetic email such as `qa-<uuid>@example.com` and the named password. Staging bypasses email verification with this authorized QA password. This bypass grants neither a paid plan nor evidence that real email verification works.
-- Use AgentMail when checking delivery, verification or password reset, and exercise the real email flow for those contracts. After preserving required evidence, delete the test emails and any inboxes created for the attempt. Leave unrelated mail untouched.
+- Use AgentMail when checking delivery, verification or password reset, and exercise the real email flow for those contracts. Leave unrelated mail untouched.
 - Establish isolated accounts' plans through supported setup: staging Stripe test-mode checkout, or a repository-documented supported API when available. Do not invent fixtures, entitlement setters or seed endpoints.
 - API plan setup does not establish Stripe checkout behavior; checkout requires evidence from the checkout flow.
 - In local/staging **Stripe test mode**, use card `4242 4242 4242 4242`, a future expiration date and any three-digit CVC. Never use test card data in production/live checkout.

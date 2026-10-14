@@ -156,10 +156,10 @@ export class CodexStructuredQaAdapter implements QaAgent {
           "Direct local backend request tool: configured as backend_requests.backend_request for the supplied loopback API URL. It uses an invocation-private local password, never staging credentials.",
           'Supported auth for in-scope HTTP checks: "none" for public routes and supported isolated signup; "jwt" for app endpoints; "api-key" for REST endpoints. Authenticated calls require email:"qa-<unique>@example.com" for an isolated local account.',
           'To create an isolated account via the supported product API, call {auth:"none",method:"POST",path:"auth/signup",email:"qa-<unique>@example.com",body:{email:"qa-<unique>@example.com",password:"PRODUCT_LOCAL_QA_PASSWORD",name:"QA"}}. The helper substitutes the password privately. Complete the product email verification flow when required; the helper does not bypass verification or create paid entitlements.',
-          'JWT calls log in through auth/login/v2 internally. API-key calls privately reuse GET user/api-key or POST only on confirmed key-not-found. Test issuance directly with {auth:"jwt",method:"POST",path:"user/api-key",email:"qa-<unique>@example.com"}. Use supported checkout/plan setup and clean up accounts through supported routes.',
+          'JWT calls log in through auth/login/v2 internally. API-key calls privately reuse GET user/api-key or POST only on confirmed key-not-found. Test issuance directly with {auth:"jwt",method:"POST",path:"user/api-key",email:"qa-<unique>@example.com"}. Use supported checkout/plan setup.',
           "For same-credential REST downgrade checks set reuseCredential:true on BOTH the initial allowed request and subsequent denied request. The helper retains exactly that REST API key in private process memory and does not reacquire/replace it after the plan change. Receipts identify credentialReused and acquisition statuses. Use unique emails to keep scenarios independent.",
           'Query parameters belong in query:{limit:2,...}, not path. Responses support assertions:[{path:["result","field"],equals:expected}]. Only status, schema and assertion matches are returned; passwords, keys, tokens, cookies, session IDs and response values remain private.',
-          "The factory records sanitized request receipts in diagnostics/backend-network-requests.jsonl. Reference them for HTTP checks. Account creation/login failures required for in-scope checks are setup blockers; HTTP 403 from the target with a retained credential is an observable product result. Track and clean up isolated data. Do not invent fixtures or entitlement setters.",
+          "The factory records sanitized request receipts in diagnostics/backend-network-requests.jsonl. Reference them for HTTP checks. Account creation/login failures required for in-scope checks are setup blockers; HTTP 403 from the target with a retained credential is an observable product result. Do not invent fixtures or entitlement setters.",
         ].join("\n")
       : backendRequestsConfigured
         ? [
@@ -589,7 +589,7 @@ export function createQaPrompt(
     "",
     "Factory-specific boundaries:",
     "- Do not update Notion, merge, commit, push, or open pull requests.",
-    "- Avoid creating persistent test data unless required; clean up data you create through supported interfaces, and never modify or delete pre-existing user data.",
+    "- Create any test data the checks need through supported interfaces; you do not need to clean it up. Never modify or delete pre-existing user data.",
     "- Do not manually save or export browser or HTTP evidence files. Use configured captures and let the factory package their output; only command checks may save sanitized command output as specified above.",
     "",
     "Your final response must be exactly one JSON object with no Markdown or extra text:",
