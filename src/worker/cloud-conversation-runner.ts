@@ -35,7 +35,7 @@ import { withInvocationDiagnostics } from "./invocation-diagnostic-storage.ts";
 const SESSION_REF =
   /^cloud:([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/iu;
 
-const TURN_WAIT_MS = 30 * 60_000;
+const TURN_WAIT_MS = 6 * 60 * 60_000;
 
 const ENVIRONMENT_WAIT_MS = 60_000;
 
