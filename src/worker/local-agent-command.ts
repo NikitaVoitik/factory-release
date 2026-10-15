@@ -9,8 +9,9 @@ import {
   type InvocationOutcome,
 } from "./agent-invocation-diagnostics.ts";
 import type { CommandRunner } from "./command-runner.ts";
+import { AGENT_TIMEOUT_MS } from "../agent-timeout.ts";
 
-const DEFAULT_RUN_MS = 2 * 60 * 60_000;
+const DEFAULT_RUN_MS = AGENT_TIMEOUT_MS;
 
 const STOP_GRACE_MS = 1_000;
 

@@ -31,11 +31,12 @@ import type {
   CloudFailureCategory,
 } from "./cloud-diagnostic-schema.ts";
 import { withInvocationDiagnostics } from "./invocation-diagnostic-storage.ts";
+import { AGENT_TIMEOUT_MS } from "../agent-timeout.ts";
 
 const SESSION_REF =
   /^cloud:([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/iu;
 
-const TURN_WAIT_MS = 6 * 60 * 60_000;
+const TURN_WAIT_MS = AGENT_TIMEOUT_MS;
 
 const ENVIRONMENT_WAIT_MS = 60_000;
 
