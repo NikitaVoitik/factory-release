@@ -124,8 +124,36 @@ const RPC_SCHEMA = v.object({
 });
 
 const CALL_SCHEMA = v.object({
-  name: v.literal("backend_request"),
+  name: v.picklist(["backend_request", "list_plans", "create_account"]),
   arguments: v.optional(JSON_SCHEMA),
+});
+
+const ACCOUNT_EMAIL = v.pipe(v.string(), v.regex(/^qa-[a-z0-9][a-z0-9-]{0,63}@example\.com$/));
+
+const CREATE_ACCOUNT_SCHEMA = v.strictObject({
+  email: ACCOUNT_EMAIL,
+  planId: v.optional(v.pipe(v.number(), v.integer(), v.minValue(1))),
+  admin: v.optional(v.boolean(), false),
+});
+
+const PLANS_SCHEMA = v.pipe(
+  v.array(
+    v.object({
+      id: v.number(),
+      name: v.string(),
+      period: v.nullish(v.string()),
+      type: v.nullish(v.string()),
+      mode: v.nullish(v.string()),
+      tokens: v.nullish(v.number()),
+    }),
+  ),
+  v.maxLength(200),
+);
+
+const PROFILE_SCHEMA = v.object({
+  isAdmin: v.boolean(),
+  hasSubscription: v.nullish(v.boolean()),
+  account: v.object({ emailVerified: v.nullish(v.boolean()) }),
 });
 
 const INITIALIZE_SCHEMA = v.object({
@@ -146,7 +174,7 @@ type McpResult =
       capabilities: { tools: JsonObject };
       serverInfo: { name: string; version: string };
     }
-  | { tools: (typeof TOOL)[] }
+  | { tools: Tool[] }
   | { content: { type: "text"; text: string }[]; isError: boolean }
   | JsonObject;
 
@@ -961,10 +989,194 @@ async function backendRequest(argumentsValue: Json | undefined): Promise<Receipt
   return receipt;
 }
 
+// Scripts run multi-step staging setup with the installed QA password, which
+// the agent never sees. Each HTTP step is receipted like backend_request.
+async function scriptStep(
+  config: Configuration,
+  method: (typeof METHODS)[number],
+  path: string,
+  options: { token?: string; body?: Json } = {},
+): Promise<Json | undefined> {
+  const receipt: Receipt = {
+    startedAt: new Date().toISOString(),
+    authScheme: options.token ? "JWT Bearer" : "None",
+    method,
+    path,
+  };
+
+  try {
+    const headers = new Headers();
+
+    if (options.token) {
+      headers.set("Authorization", `Bearer ${options.token}`);
+    }
+
+    const request: RequestInit = {
+      method,
+      headers,
+      redirect: "manual",
+      signal: AbortSignal.timeout(20_000),
+    };
+
+    if (options.body !== undefined) {
+      headers.set("Content-Type", "application/json");
+      request.body = JSON.stringify(options.body);
+    }
+
+    const response = await fetch(resolvePath(config.base, path), request);
+
+    receipt.response = {
+      status: response.status,
+      contentType: contentType(response),
+      schema: { type: "unavailable" },
+    };
+
+    const payload = await responsePayload(response, receipt.response);
+
+    if (!response.ok) {
+      fail(`${path.split("/").join("_")}_http_${response.status}`);
+    }
+
+    return payload;
+  } catch (error) {
+    receipt.error = error instanceof SafeFailure ? error.code : "request_failed";
+    throw error instanceof SafeFailure ? error : new SafeFailure("request_failed");
+  } finally {
+    receipt.finishedAt = new Date().toISOString();
+    await appendEvidence(config.evidence, receipt);
+  }
+}
+
+async function scriptLogin(config: Configuration, email: string, password: string) {
+  const login = v.safeParse(
+    LOGIN_SCHEMA,
+    await scriptStep(config, "POST", "auth/login/v2", { body: { email, password } }),
+  );
+
+  return login.success ? login.output.accessToken : fail("login_failed");
+}
+
+function stagingConfiguration(): Configuration {
+  const config = configuration();
+
+  return config.runtime === "staging" ? config : fail("staging_runtime_required");
+}
+
+async function listPlans(): Promise<JsonObject> {
+  const config = stagingConfiguration();
+  const installed = await credentials(config.secrets, "staging");
+  const token = await scriptLogin(config, installed.email, installed.password);
+
+  const plans = v.safeParse(
+    PLANS_SCHEMA,
+    await scriptStep(config, "GET", "subscription/shortened", { token }),
+  );
+
+  if (!plans.success) {
+    fail("invalid_response_json");
+  }
+
+  return {
+    plans: plans.output.map((plan) => ({
+      id: plan.id,
+      name: plan.name,
+      period: plan.period ?? null,
+      type: plan.type ?? null,
+      mode: plan.mode ?? null,
+      tokens: plan.tokens ?? null,
+    })),
+  };
+}
+
+async function createAccount(argumentsValue: Json | undefined): Promise<JsonObject> {
+  const parsed = v.safeParse(CREATE_ACCOUNT_SCHEMA, argumentsValue);
+
+  if (!parsed.success) {
+    fail("invalid_arguments");
+  }
+
+  const { email, planId, admin } = parsed.output;
+  const config = stagingConfiguration();
+  const { password } = await credentials(config.secrets, "staging");
+
+  // The staging QA password is the backend's admin signup password: the account
+  // starts verified and admin, which also authorizes granting its own plan.
+  await scriptStep(config, "POST", "auth/signup", { body: { email, password, name: "QA" } });
+  const token = await scriptLogin(config, email, password);
+
+  if (planId !== undefined) {
+    await scriptStep(config, "POST", "subscription/grant", {
+      token,
+      body: { email, subscriptionId: planId, count: 1 },
+    });
+  }
+
+  if (!admin) {
+    await scriptStep(config, "DELETE", "user/admin/self", { token });
+  }
+
+  // A fresh token carries the final plan and admin claims.
+  const fresh = await scriptLogin(config, email, password);
+
+  const profile = v.safeParse(
+    PROFILE_SCHEMA,
+    await scriptStep(config, "GET", "auth/profile", { token: fresh }),
+  );
+
+  if (!profile.success) {
+    fail("invalid_response_json");
+  }
+
+  return {
+    email,
+    planId: planId ?? null,
+    isAdmin: profile.output.isAdmin,
+    hasSubscription: profile.output.hasSubscription ?? false,
+    emailVerified: profile.output.account.emailVerified ?? false,
+    browserPassword: "PRODUCT_STAGING_QA_PASSWORD",
+  };
+}
+
+async function runScript(name: "list_plans" | "create_account", argumentsValue: Json | undefined) {
+  try {
+    return {
+      result: name === "list_plans" ? await listPlans() : await createAccount(argumentsValue),
+    };
+  } catch (error) {
+    return { error: error instanceof SafeFailure ? error.code : "request_failed" };
+  }
+}
+
+type Tool = { name: string; description: string; inputSchema: object };
+
+const SCRIPT_TOOLS: Tool[] = [
+  {
+    name: "list_plans",
+    description:
+      "Staging script: list subscription plans (id, name, period, type, mode, tokens) for create_account.",
+    inputSchema: { type: "object", additionalProperties: false, properties: {} },
+  },
+  {
+    name: "create_account",
+    description:
+      "Staging script: create a verified account for a new qa-<unique>@example.com email, optionally grant a plan by id from list_plans, and drop admin unless admin=true. Returns the final isAdmin, hasSubscription and emailVerified. Sign in through browser forms with the email and the literal PRODUCT_STAGING_QA_PASSWORD; backend_request accepts the same email.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["email"],
+      properties: {
+        email: { type: "string", description: "New qa-<unique>@example.com address." },
+        planId: { type: "integer", minimum: 1 },
+        admin: { type: "boolean", default: false },
+      },
+    },
+  },
+];
+
 const TOOL = {
   name: "backend_request",
   description:
-    "Fresh staging login and one backend HTTP request using jwt (default) or api-key. API-key auth privately retrieves the account key via GET user/api-key and creates via POST only when absent and an isolated email is selected; never overwrites. Shared-account key mutation is forbidden. To check creation directly, use jwt, POST user/api-key with an isolated qa-<unique>@example.com email. Public versioned routes include api/v1/board. Paths are relative to the configured API base. Local mode supports private signup using PRODUCT_LOCAL_QA_PASSWORD, none/jwt/api-key/mcp-oauth authentication, MCP JSON/SSE sessions and PKCE OAuth. Set reuseCredential=true to retain exactly the same key or MCP OAuth token across plan changes. Query parameters are separate from path. No custom headers or raw credentials. Returns status, types and assertion outcomes, never response values or credentials. Clean up isolated test data.",
+    "Fresh staging login and one backend HTTP request using jwt (default) or api-key. API-key auth privately retrieves the account key via GET user/api-key and creates via POST only when absent and an isolated email is selected; never overwrites. Shared-account key mutation is forbidden. To check creation directly, use jwt, POST user/api-key with an isolated qa-<unique>@example.com email. Public versioned routes include api/v1/board. Paths are relative to the configured API base. Local mode supports private signup using PRODUCT_LOCAL_QA_PASSWORD, none/jwt/api-key/mcp-oauth authentication, MCP JSON/SSE sessions and PKCE OAuth. Set reuseCredential=true to retain exactly the same key or MCP OAuth token across plan changes. Query parameters are separate from path. No custom headers or raw credentials. Returns status, types and assertion outcomes, never response values or credentials.",
   inputSchema: {
     type: "object",
     additionalProperties: false,
@@ -1062,6 +1274,7 @@ async function frame(line: Buffer): Promise<void> {
             },
           },
         },
+        ...(local ? [] : SCRIPT_TOOLS),
       ],
     };
   } else if (message.method === "tools/call") {
@@ -1073,10 +1286,14 @@ async function frame(line: Buffer): Promise<void> {
       return;
     }
 
-    const receipt = await backendRequest(call.output.arguments);
+    const reply =
+      call.output.name === "backend_request"
+        ? await backendRequest(call.output.arguments)
+        : await runScript(call.output.name, call.output.arguments);
+
     result = {
-      content: [{ type: "text", text: JSON.stringify(receipt) }],
-      isError: Boolean(receipt.error),
+      content: [{ type: "text", text: JSON.stringify(reply) }],
+      isError: Boolean(reply.error),
     };
   } else {
     await write({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });

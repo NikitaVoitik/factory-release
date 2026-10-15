@@ -88,7 +88,8 @@ const RPC_REPLY_SCHEMA = v.object({
     tools: v.optional(
       v.array(
         v.object({
-          inputSchema: v.object({ properties: v.object({ auth: v.unknown() }) }),
+          name: v.string(),
+          inputSchema: v.object({ properties: v.record(v.string(), v.unknown()) }),
         }),
       ),
       [],
@@ -97,6 +98,34 @@ const RPC_REPLY_SCHEMA = v.object({
 });
 
 type RpcReply = v.InferOutput<typeof RPC_REPLY_SCHEMA>;
+
+const PLAN_SCHEMA = v.strictObject({
+  id: v.number(),
+  name: v.string(),
+  period: v.nullable(v.string()),
+  type: v.nullable(v.string()),
+  mode: v.nullable(v.string()),
+  tokens: v.nullable(v.number()),
+});
+
+const SCRIPT_REPLY_SCHEMA = v.strictObject({
+  error: v.optional(v.string()),
+  result: v.optional(
+    v.union([
+      v.strictObject({ plans: v.array(PLAN_SCHEMA) }),
+      v.strictObject({
+        email: v.string(),
+        planId: v.nullable(v.number()),
+        isAdmin: v.boolean(),
+        hasSubscription: v.boolean(),
+        emailVerified: v.boolean(),
+        browserPassword: v.string(),
+      }),
+    ]),
+  ),
+});
+
+type ScriptArguments = { email?: string; planId?: number; admin?: boolean };
 
 type Arguments = {
   path: string;
@@ -329,7 +358,7 @@ afterEach(async ({ task }) => {
 
 async function rpc(
   method: string,
-  params?: { name: string; arguments: Arguments },
+  params?: { name: string; arguments: Arguments | ScriptArguments },
 ): Promise<RpcReply> {
   const id = ++nextId;
   const response = new Promise<RpcReply>((resolveReply) => pending.set(id, resolveReply));
@@ -343,6 +372,16 @@ async function call(args: Arguments): Promise<Receipt> {
   expect(reply.error).toBeUndefined();
 
   return v.parse(RECEIPT_SCHEMA, JSON.parse(reply.result.content[0].text));
+}
+
+async function script(
+  name: string,
+  args: ScriptArguments,
+): Promise<v.InferOutput<typeof SCRIPT_REPLY_SCHEMA>> {
+  const reply = await rpc("tools/call", { name, arguments: args });
+  expect(reply.error).toBeUndefined();
+
+  return v.parse(SCRIPT_REPLY_SCHEMA, JSON.parse(reply.result.content[0].text));
 }
 
 async function evidence(receipts: Receipt[]) {
@@ -365,6 +404,11 @@ async function evidence(receipts: Receipt[]) {
 
 test("advertises selector and preserves default JWT transport, assertions and private persisted receipts", async () => {
   const listing = await rpc("tools/list");
+  expect(listing.result.tools.map((tool) => tool.name)).toEqual([
+    "backend_request",
+    "list_plans",
+    "create_account",
+  ]);
   expect(listing.result.tools[0].inputSchema.properties.auth).toMatchObject({
     enum: ["jwt", "api-key"],
     default: "jwt",
@@ -1059,4 +1103,114 @@ test("local mode cannot use staging secrets, arbitrary passwords, default accoun
   receipts.push(staged);
   expect(seen).toEqual([]);
   await evidence(receipts);
+});
+
+test("staging scripts list plans and create a verified, subscribed non-admin account privately", async () => {
+  let admin = true;
+
+  const plan = {
+    id: 7,
+    name: "Pro Monthly",
+    period: "month",
+    type: "PRO",
+    mode: "SUBSCRIPTION",
+    tokens: 100,
+  };
+
+  route = (request) => {
+    switch (request.path) {
+      case "/auth/login/v2":
+        return { body: { accessToken: JWT } };
+      case "/subscription/shortened":
+        return { body: [plan] };
+      case "/auth/signup":
+      case "/subscription/grant":
+        return { status: 201, body: { success: true } };
+      case "/user/admin/self":
+        admin = false;
+
+        return { body: { message: "Admin permissions removed" } };
+      case "/auth/profile":
+        return {
+          body: {
+            isAdmin: admin,
+            hasSubscription: true,
+            account: { email: "qa-member@example.com", emailVerified: true },
+          },
+        };
+      default:
+        return { status: 404, body: {} };
+    }
+  };
+
+  expect(await script("list_plans", {})).toEqual({ result: { plans: [plan] } });
+  expect(await script("create_account", { email: "qa-member@example.com", planId: 7 })).toEqual({
+    result: {
+      email: "qa-member@example.com",
+      planId: 7,
+      isAdmin: false,
+      hasSubscription: true,
+      emailVerified: true,
+      browserPassword: "PRODUCT_STAGING_QA_PASSWORD",
+    },
+  });
+  expect(seen.map((request) => `${request.method} ${request.path}`)).toEqual([
+    "POST /auth/login/v2",
+    "GET /subscription/shortened",
+    "POST /auth/signup",
+    "POST /auth/login/v2",
+    "POST /subscription/grant",
+    "DELETE /user/admin/self",
+    "POST /auth/login/v2",
+    "GET /auth/profile",
+  ]);
+  expect(JSON.parse(seen[2].body)).toEqual({
+    email: "qa-member@example.com",
+    password: PASSWORD,
+    name: "QA",
+  });
+  expect(JSON.parse(seen[4].body)).toEqual({
+    email: "qa-member@example.com",
+    subscriptionId: 7,
+    count: 1,
+  });
+  expect(seen[4].jwt).toBe(`Bearer ${JWT}`);
+
+  const journal = await readFile(
+    join(directory, "diagnostics/backend-network-requests.jsonl"),
+    "utf8",
+  );
+
+  expect(journal.trim().split("\n")).toHaveLength(8);
+
+  for (const secret of [JWT, PASSWORD]) {
+    expect(output + errors + journal).not.toContain(secret);
+  }
+});
+
+test("account scripts stop on a failed step and reject shared, foreign or local use", async () => {
+  route = (request) =>
+    request.path === "/subscription/grant"
+      ? { status: 403, body: { message: "Forbidden" } }
+      : { status: 201, body: { accessToken: JWT } };
+
+  expect(await script("create_account", { email: "qa-member@example.com", planId: 7 })).toEqual({
+    error: "subscription_grant_http_403",
+  });
+  expect(seen.map((request) => request.path)).not.toContain("/user/admin/self");
+
+  seen = [];
+
+  for (const email of ["PRODUCT_STAGING_QA_EMAIL", "member@gmail.com", "qa-member@example.org"]) {
+    // eslint-disable-next-line no-await-in-loop -- The helper serializes calls on one stdio stream.
+    expect(await script("create_account", { email })).toEqual({ error: "invalid_arguments" });
+  }
+
+  expect(seen).toEqual([]);
+
+  await localHelper();
+  const listing = await rpc("tools/list");
+  expect(listing.result.tools.map((tool) => tool.name)).toEqual(["backend_request"]);
+  expect(await script("list_plans", {})).toEqual({ error: "staging_runtime_required" });
+  expect(seen).toEqual([]);
 });

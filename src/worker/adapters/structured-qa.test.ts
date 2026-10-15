@@ -363,6 +363,9 @@ describe("CodexStructuredQaAdapter", () => {
           ? "The helper retains exactly that REST API key in private process memory"
           : "Denied key acquisition is an observable product result with no target request",
       );
+      expect(prompt.includes("backend_requests.create_account creates a verified account")).toBe(
+        backend === "staging",
+      );
       expect(prompt).not.toContain("Initialize, send notifications/initialized");
       expect(prompt).not.toContain("unavailable product OAuth flows are setup blockers");
       expect(prompt).not.toContain("verify affected MCP/OAuth contracts");
