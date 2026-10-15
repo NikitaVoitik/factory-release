@@ -1,4 +1,4 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import { verifyAttemptCredential } from "../attempt-credential.ts";
 import { CONVERSATION_TEXT_BYTES } from "../payload-limits.ts";
 import { parseAgentConfigSnapshot, requireAgentInvocation } from "../worker/agent-config.ts";
@@ -31,6 +31,8 @@ export interface QaSessionReservation {
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+
+export const WORKER_BLOCKED_REPLY = "The worker reported a failed invocation and exited.";
 
 const QUARANTINE_RELEASE_REPLY =
   "Factory released a stopped quarantined worker; the held invocation did not resume.";
@@ -552,6 +554,21 @@ export class QaSessionStore {
 
       return true;
     });
+  }
+
+  /** The worker exits after reporting a failed invocation; it will never deliver this lease. */
+  markWorkerBlocked(lease: QaSessionLease): void {
+    this.database
+      .update(qaSessionLeases)
+      .set({ reply: WORKER_BLOCKED_REPLY })
+      .where(
+        and(
+          eq(qaSessionLeases.id, lease.id),
+          inArray(qaSessionLeases.status, ["reserved", "running", "blocked"]),
+          isNull(qaSessionLeases.reply),
+        ),
+      )
+      .run();
   }
 
   attemptStatus(attemptId: string): { taskId: string; status: string } | null {

@@ -745,3 +745,46 @@ test.each(["explicit", "home-fallback"])(
   // like the native guidance workflow above, rather than one isolated turn.
   30_000,
 );
+
+test("a turn interrupted by the run timeout resumes from the saved checkpoint", async () => {
+  const f = await fixture([]);
+
+  try {
+    const first = await f.run();
+    expect(first.code).toBe(0);
+    const checkpoint = first.output.result;
+
+    if (!checkpoint) {
+      throw new Error("Expected first checkpoint");
+    }
+
+    // A killed turn leaves an unfinished cache marker and an uncommitted rollout tail.
+    const cachePath = join(f.sessionDirectory, "checkpoint.json");
+
+    const cache = v.parse(
+      v.looseObject({ ready: v.boolean() }),
+      JSON.parse(await readFile(cachePath, "utf8")),
+    );
+
+    await writeFile(cachePath, JSON.stringify({ ...cache, ready: false }), { mode: 0o600 });
+
+    const rollout = join(f.sessionDirectory, "home", ".codex", checkpoint.snapshot.relativePath);
+    await writeFile(rollout, (await readFile(rollout, "utf8")) + '{"uncommitted":"KILLED_TURN"}\n');
+
+    const resumed = await f.run({
+      ...f.work,
+      version: 1,
+      threadId: checkpoint.threadId,
+      snapshot: checkpoint.snapshot,
+      message: "Continue after the interrupted turn.",
+    });
+
+    expect(resumed).toMatchObject({ code: 0, output: { result: { reply: "CONVERSATION_OK" } } });
+    expect(await readFile(rollout, "utf8")).not.toContain("KILLED_TURN");
+    expect((await f.trace()).filter((entry) => entry.args[0] === "exec")[1]?.args[1]).toBe(
+      "resume",
+    );
+  } finally {
+    await f.cleanup();
+  }
+}, 30_000);

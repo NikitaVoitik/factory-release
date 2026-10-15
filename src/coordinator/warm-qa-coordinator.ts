@@ -14,6 +14,7 @@ import { CONVERSATION_TEXT_BYTES } from "../payload-limits.ts";
 import type { FactoryDatabase } from "../persistence/database.ts";
 import {
   QaSessionStore,
+  WORKER_BLOCKED_REPLY,
   type QaSessionLease,
   type WarmQaSlot,
 } from "../persistence/qa-session-store.ts";
@@ -201,10 +202,11 @@ export class WarmQaCoordinator implements Dispatcher {
       if (observed.state !== "stopped") {
         this.stoppedQuarantine = null;
 
-        // A running attempt may still deliver its result; wait for it first.
+        // A running attempt may still deliver its result unless its worker
+        // already reported the failure and exited; otherwise wait for it.
         if (
           observed.state === "running" &&
-          attempt?.status !== "running" &&
+          (attempt?.status !== "running" || lease?.reply === WORKER_BLOCKED_REPLY) &&
           !this.quarantineStops.has(key)
         ) {
           this.quarantineStops.add(key);
@@ -913,6 +915,7 @@ export class WarmQaCoordinator implements Dispatcher {
         });
       } else {
         v.parse(v.strictObject({}), body);
+        this.sessions.markWorkerBlocked(lease);
         const slot = this.sessions.slot(lease.workerId);
 
         if (slot) {

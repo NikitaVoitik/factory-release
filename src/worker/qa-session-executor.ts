@@ -167,15 +167,12 @@ async function executeLocked(
   };
 
   let cached = false;
+  let stale = false;
 
   try {
-    const saved: unknown = JSON.parse(await readBounded(cachePath, CACHE_BYTES));
-
-    if (work.version === 0 || JSON.stringify(saved) !== JSON.stringify(expected)) {
-      throw new Error("QA cache is stale, changed or has an unfinished invocation");
-    }
-
-    cached = true;
+    const saved = await readBounded(cachePath, CACHE_BYTES);
+    cached = work.version !== 0 && sameCheckpoint(saved, expected);
+    stale = !cached;
   } catch (error) {
     if (!missing(error)) {
       throw error;
@@ -189,6 +186,18 @@ async function executeLocked(
   for (const path of [home, codexHome, workspace]) {
     // eslint-disable-next-line no-await-in-loop -- verify each owned path before descending
     await ensureDirectory(path, true);
+  }
+
+  if (stale) {
+    // An interrupted or superseded turn (for example one killed by the run
+    // timeout) leaves uncommitted local state. The coordinator checkpoint is
+    // authoritative: drop the local rollouts and restore from it below.
+    for (const rollout of await rolloutFiles(codexHome)) {
+      // eslint-disable-next-line no-await-in-loop -- remove each owned rollout before restoring
+      await rm(rollout);
+    }
+
+    await rm(cachePath);
   }
 
   await managedCodexLinks(codexHome, environment, !cached);
@@ -508,6 +517,14 @@ async function executeLocked(
   });
 
   return result;
+}
+
+function sameCheckpoint(saved: string, expected: CachedCheckpoint): boolean {
+  try {
+    return JSON.stringify(JSON.parse(saved)) === JSON.stringify(expected);
+  } catch {
+    return false;
+  }
 }
 
 // Filesystem errors are an untyped I/O boundary; only ENOENT permits creation.

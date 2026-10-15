@@ -569,12 +569,14 @@ test.each(["finished", "still running"] as const)(
       expect(blocked.status).toBe(204);
       expect(sessions.slot("qa")).toMatchObject({ state: "quarantined" });
 
-      // Stop the host only once no attempt can still deliver its report.
+      // The worker reported its failure and exited, so even a still-running
+      // attempt can never deliver: stop the abandoned host exactly once.
       describe.mockResolvedValue({ instanceId, state: "running" });
 
       await coordinator.reconcile();
+      await coordinator.reconcile();
 
-      expect(stop).toHaveBeenCalledTimes(attemptState === "finished" ? 1 : 0);
+      expect(stop).toHaveBeenCalledTimes(1);
 
       describe.mockResolvedValue({ instanceId, state: "stopped" });
       observe
