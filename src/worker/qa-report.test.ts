@@ -375,6 +375,52 @@ describe("QA reports", () => {
     ).toBe("blocked");
   });
 
+  it("keeps a failed verdict that also names blocked checks", () => {
+    const checks = journal(
+      {
+        event: "check_started",
+        checkId: "broken",
+        recordedAt: "2026-04-20T10:00:00.000Z",
+        name: "Broken",
+        expected: "It works.",
+      },
+      {
+        event: "check_completed",
+        checkId: "broken",
+        recordedAt: "2026-04-20T10:01:00.000Z",
+        status: "failed",
+        observed: "It did not work.",
+        evidence: [],
+      },
+      {
+        event: "check_started",
+        checkId: "unreachable",
+        recordedAt: "2026-04-20T10:02:00.000Z",
+        name: "Unreachable",
+        expected: "It loads.",
+      },
+      {
+        event: "check_completed",
+        checkId: "unreachable",
+        recordedAt: "2026-04-20T10:03:00.000Z",
+        status: "blocked",
+        observed: "No account could reach it.",
+        evidence: [],
+      },
+    );
+
+    const failed = assembleQaReport(
+      { outcome: "failed", summary: "It failed.", blockingReason: "One check was blocked." },
+      checks,
+    );
+
+    expect(failed).toMatchObject({ outcome: "failed", blockingReason: null });
+    expect(failed.checks.map((check) => check.status)).toEqual(["failed", "blocked"]);
+    expect(
+      assembleQaReport({ ...PASSED_VERDICT, blockingReason: "Contradictory." }, checks).outcome,
+    ).toBe("blocked");
+  });
+
   it("treats exact duplicate journal events as idempotent", () => {
     const started = {
       event: "check_started",

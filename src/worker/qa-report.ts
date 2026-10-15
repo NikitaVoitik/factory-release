@@ -249,6 +249,17 @@ export function assembleQaReport(
     );
   }
 
+  if (verdict.outcome === "failed" && verdict.blockingReason) {
+    // A confirmed product failure stands even when other checks were blocked;
+    // those checks keep their own reasons.
+    return v.parse(QA_AGENT_REPORT_SCHEMA, {
+      ...verdict,
+      blockingReason: null,
+      checks,
+      repositories,
+    });
+  }
+
   if (verdict.outcome !== "blocked" && verdict.blockingReason) {
     return blockedReport(
       verdict.summary,
