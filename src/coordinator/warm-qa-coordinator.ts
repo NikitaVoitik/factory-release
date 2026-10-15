@@ -85,6 +85,8 @@ export class WarmQaCoordinator implements Dispatcher {
   private readonly sessions: QaSessionStore;
   private readonly live = new Map<string, LiveInvocation>();
   private readonly idleStopWaiters = new Set<() => void>();
+  private readonly quarantineStops = new Set<string>();
+  private stoppedQuarantine: string | null = null;
   private readonly origin: string;
   private readonly idleTimeoutMs: number;
 
@@ -129,16 +131,24 @@ export class WarmQaCoordinator implements Dispatcher {
   }
 
   activeWorkerCount(): number {
-    const state = this.sessions.slot(this.options.workerId)?.state;
+    const slot = this.sessions.slot(this.options.workerId);
 
-    return state === "stopped" || state === "idle" ? 0 : 1;
+    if (!slot || slot.state === "stopped" || slot.state === "idle") {
+      return 0;
+    }
+
+    // A quarantined slot whose host was observed stopped runs nothing; it waits
+    // for release without holding deployments.
+    return slot.state === "quarantined" && this.stoppedQuarantine === quarantineKey(slot) ? 0 : 1;
   }
 
   async reconcile(): Promise<void> {
     const slot = this.sessions.slot(this.options.workerId);
     const lease = slot?.qaSessionLeaseId ? this.sessions.get(slot.qaSessionLeaseId) : null;
 
-    if (
+    if (slot?.state === "quarantined") {
+      await this.reconcileQuarantine(slot);
+    } else if (
       slot?.qaSessionLeaseId &&
       (!this.live.has(slot.qaSessionLeaseId) ||
         (slot.state === "starting" &&
@@ -156,6 +166,130 @@ export class WarmQaCoordinator implements Dispatcher {
       Date.now() - Date.parse(slot.updatedAt) >= this.idleTimeoutMs
     ) {
       await this.stopIdleWorker(slot);
+    }
+  }
+
+  /**
+   * A failed invocation leaves its slot quarantined: the worker reports it and
+   * exits. Stop that host once no attempt can still deliver a result, then
+   * release the slot when the host is confirmed stopped and its mailbox holds
+   * nothing but this lease's credential. Anything unexpected stays held for an
+   * operator.
+   */
+  private async reconcileQuarantine(slot: WarmQaSlot): Promise<void> {
+    // Legacy task-attempt workers keep their own recovery.
+    if (slot.attemptId !== null) {
+      return;
+    }
+
+    const lease = slot.qaSessionLeaseId ? this.sessions.get(slot.qaSessionLeaseId) : null;
+
+    if (slot.qaSessionLeaseId && lease?.status !== "blocked") {
+      return;
+    }
+
+    const attempt = lease?.taskAttemptId ? this.sessions.attemptStatus(lease.taskAttemptId) : null;
+    const key = quarantineKey(slot);
+
+    try {
+      const observed = await this.options.control.describeInstance(slot.instanceId);
+
+      if (!this.isCurrentSlot(slot) || observed?.instanceId !== slot.instanceId) {
+        return;
+      }
+
+      if (observed.state !== "stopped") {
+        this.stoppedQuarantine = null;
+
+        // A running attempt may still deliver its result; wait for it first.
+        if (
+          observed.state === "running" &&
+          attempt?.status !== "running" &&
+          !this.quarantineStops.has(key)
+        ) {
+          this.quarantineStops.add(key);
+          const accepted = await this.options.control.stopInstance(slot.instanceId);
+
+          if (accepted?.instanceId !== slot.instanceId) {
+            throw new Error("QA quarantine Stop did not identify the pinned host");
+          }
+        }
+
+        return;
+      }
+
+      this.stoppedQuarantine = key;
+      const mailbox = await this.options.mailbox.observeWarm(slot.workerId);
+
+      if (!this.isCurrentSlot(slot)) {
+        return;
+      }
+
+      let clearedVersion: number;
+
+      if ("inactive" in mailbox) {
+        if (
+          mailbox.version < Math.max(slot.clearedVersion ?? 0, (slot.bootstrapVersion ?? 0) + 1)
+        ) {
+          return;
+        }
+
+        clearedVersion = mailbox.version;
+      } else {
+        if (
+          !lease ||
+          mailbox.leaseId !== lease.id ||
+          (slot.bootstrapVersion !== null && mailbox.version !== slot.bootstrapVersion) ||
+          digestAttemptCredential(mailbox.bearerToken) !== lease.credentialDigest
+        ) {
+          return;
+        }
+
+        // Exactly one clear of this lease's credential, verified before any release.
+        clearedVersion = await this.options.mailbox.clear(slot.workerId, this.options.keyArn);
+        const readback = await this.options.mailbox.observeWarm(slot.workerId);
+
+        if (!("inactive" in readback) || readback.version !== clearedVersion) {
+          return;
+        }
+      }
+
+      const confirmed = await this.options.control.describeInstance(slot.instanceId);
+
+      if (
+        !this.isCurrentSlot(slot) ||
+        confirmed?.instanceId !== slot.instanceId ||
+        confirmed.state !== "stopped"
+      ) {
+        return;
+      }
+
+      const released = this.sessions.transaction(() => {
+        const current = lease?.taskAttemptId
+          ? this.sessions.attemptStatus(lease.taskAttemptId)
+          : null;
+
+        // The stopped host can no longer finish this attempt.
+        if (lease?.taskAttemptId && current?.status === "running") {
+          if (!this.options.store.failAttempt(current.taskId, lease.taskAttemptId, "qa").accepted) {
+            throw new Error("QA quarantine release could not block its attempt");
+          }
+        }
+
+        if (!this.sessions.releaseQuarantine(slot, clearedVersion)) {
+          throw new Error("QA quarantine release guards failed");
+        }
+
+        return true;
+      });
+
+      if (released) {
+        this.stoppedQuarantine = null;
+        this.quarantineStops.delete(key);
+        this.changed();
+      }
+    } catch {
+      // Unverified reads or writes keep the slot held; the next reconciliation retries.
     }
   }
 
@@ -860,6 +994,10 @@ export class WarmQaCoordinator implements Dispatcher {
     response.writeHead(status, { "cache-control": "no-store" });
     response.end();
   }
+}
+
+function quarantineKey(slot: WarmQaSlot): string {
+  return `${slot.workerId}:${slot.generation}:${slot.qaSessionLeaseId ?? "none"}`;
 }
 
 async function readBody(request: IncomingMessage): Promise<string> {

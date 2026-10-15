@@ -137,9 +137,19 @@ for (const recovery of [
     let snapshotKey = "";
     let snapshotBody = "";
     let version = 0;
+    let started = false;
     let stopRequested = false;
     let stopped = false;
     let child: ChildProcess | undefined;
+
+    // A started host runs until a Stop is requested and later observed stopped.
+    const instanceState = () => {
+      if (stopRequested) {
+        return stopped ? "stopped" : "stopping";
+      }
+
+      return started ? "running" : "stopped";
+    };
 
     const external = createServer((request, response) => {
       void (async () => {
@@ -208,11 +218,13 @@ for (const recovery of [
 
         if (action === "DescribeInstances") {
           response.end(
-            `<DescribeInstancesResponse><reservationSet><item><instancesSet><item><instanceId>${instanceId}</instanceId><instanceState><name>${stopRequested && !stopped ? "stopping" : "stopped"}</name></instanceState></item></instancesSet></item></reservationSet></DescribeInstancesResponse>`,
+            `<DescribeInstancesResponse><reservationSet><item><instancesSet><item><instanceId>${instanceId}</instanceId><instanceState><name>${instanceState()}</name></instanceState></item></instancesSet></item></reservationSet></DescribeInstancesResponse>`,
           );
         } else {
           if (action === "StopInstances") {
             stopRequested = true;
+          } else if (action === "StartInstances") {
+            started = true;
           }
 
           response.end(
@@ -528,7 +540,12 @@ process.stdout.write("[]");
 
         child = launch();
         await expect.poll(() => store.getReusableWorker(workerId)?.state).toBe("quarantined");
-        expect(events).toEqual(beforeRestart);
+        // Restart may only observe the still-running host; it never replays a
+        // Start, Stop, publication or mailbox clear.
+        expect(events.slice(0, beforeRestart.length)).toEqual(beforeRestart);
+        expect(
+          events.slice(beforeRestart.length).filter((event) => event !== "DescribeInstances"),
+        ).toEqual([]);
         expect(events).not.toContain("clear");
       } else if (recovery === "observe-stopped" || recovery === "restart-stopping") {
         expect((await callback("cleanup", { workerId, bootId: "boot-1" })).status).toBe(204);

@@ -32,6 +32,9 @@ export interface QaSessionReservation {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 
+const QUARANTINE_RELEASE_REPLY =
+  "Factory released a stopped quarantined worker; the held invocation did not resume.";
+
 /** SQLite is the sole admission gate, including legacy task-attempt reservations. */
 export class QaSessionStore {
   readonly conversations: ConversationStore;
@@ -545,6 +548,83 @@ export class QaSessionStore {
         .update(reusableWorkers)
         .set({ state: "stopped", updatedAt: new Date().toISOString() })
         .where(eq(reusableWorkers.workerId, slot.workerId))
+        .run();
+
+      return true;
+    });
+  }
+
+  attemptStatus(attemptId: string): { taskId: string; status: string } | null {
+    return (
+      this.database
+        .select({ taskId: attempts.taskId, status: attempts.status })
+        .from(attempts)
+        .where(eq(attempts.id, attemptId))
+        .get() ?? null
+    );
+  }
+
+  /**
+   * Return a quarantined slot to stopped once the caller has confirmed its host
+   * stopped and its mailbox holds no live credential. The held invocation never
+   * resumes: its lease retires and its conversation keeps its starting checkpoint.
+   */
+  releaseQuarantine(observed: WarmQaSlot, clearedVersion: number): boolean {
+    return this.transaction(() => {
+      const slot = this.slot(observed.workerId);
+
+      if (
+        slot?.state !== "quarantined" ||
+        slot.instanceId !== observed.instanceId ||
+        slot.generation !== observed.generation ||
+        slot.qaSessionLeaseId !== observed.qaSessionLeaseId ||
+        slot.attemptId !== null
+      ) {
+        return false;
+      }
+
+      if (slot.qaSessionLeaseId) {
+        const lease = this.get(slot.qaSessionLeaseId);
+
+        if (lease?.status !== "blocked") {
+          return false;
+        }
+
+        const saved = this.conversations.get(lease.conversationId);
+
+        if (saved?.claimId === lease.id) {
+          if (saved.version !== lease.expectedVersion) {
+            return false;
+          }
+
+          this.conversations.recover(lease.conversationId, saved.version, lease.id);
+        }
+
+        this.database
+          .update(qaSessionLeases)
+          .set({ status: "completed", reply: QUARANTINE_RELEASE_REPLY })
+          .where(and(eq(qaSessionLeases.id, lease.id), eq(qaSessionLeases.status, "blocked")))
+          .run();
+      }
+
+      this.database
+        .update(reusableWorkers)
+        .set({
+          state: "stopped",
+          qaSessionLeaseId: null,
+          attemptId: null,
+          bootId: null,
+          bootstrapVersion: null,
+          clearedVersion,
+          updatedAt: new Date().toISOString(),
+        })
+        .where(
+          and(
+            eq(reusableWorkers.workerId, slot.workerId),
+            eq(reusableWorkers.generation, slot.generation),
+            eq(reusableWorkers.state, "quarantined"),
+          ),
+        )
         .run();
 
       return true;

@@ -372,6 +372,7 @@ test.each(["publication failure", "blocked HTTP action"])(
       const heldSlot = sessions.slot("qa");
       const heldLease = sessions.get(published.leaseId);
 
+      // An unverified mailbox keeps the stopped slot held across reconciliations.
       await coordinator.reconcile();
       await coordinator.reconcile();
       expect(notifications).toBe(1);
@@ -382,16 +383,223 @@ test.each(["publication failure", "blocked HTTP action"])(
       );
       expect(await coordinator.dispatchNext()).toEqual({ type: "paused" });
       expect(publish).toHaveBeenCalledTimes(1);
-      expect(describe).toHaveBeenCalledTimes(1);
-
       expect(start).toHaveBeenCalledTimes(scenario === "blocked HTTP action" ? 1 : 0);
 
-      for (const call of [stop, clear, observe, restore]) {
+      for (const call of [stop, clear, restore]) {
         expect(call).not.toHaveBeenCalled();
       }
+
+      // A running host left by the failed invocation is stopped exactly once.
+      describe.mockResolvedValue({ instanceId, state: "running" });
+      stop.mockResolvedValue({ instanceId, state: "stopping" });
+      await coordinator.reconcile();
+      await coordinator.reconcile();
+      expect(stop).toHaveBeenCalledTimes(1);
+      expect(coordinator.activeWorkerCount()).toBe(1);
+      expect(sessions.slot("qa")).toEqual(heldSlot);
+
+      // A credential the slot does not own stays held, but a stopped host no
+      // longer blocks deployments.
+      describe.mockResolvedValue({ instanceId, state: "stopped" });
+      observe.mockResolvedValue({ leaseId: randomUUID(), bearerToken: "foreign", version: 1 });
+      await coordinator.reconcile();
+      expect(sessions.slot("qa")).toEqual(heldSlot);
+      expect(coordinator.activeWorkerCount()).toBe(0);
+      expect(clear).not.toHaveBeenCalled();
+
+      // Its own credential is cleared and verified, then the slot is released.
+      observe
+        .mockResolvedValueOnce({ ...published, version: 1 })
+        .mockResolvedValueOnce({ inactive: true, version: 2 });
+      clear.mockResolvedValue(2);
+      await coordinator.reconcile();
+      expect(clear).toHaveBeenCalledTimes(1);
+      expect(sessions.slot("qa")).toMatchObject({
+        state: "stopped",
+        qaSessionLeaseId: null,
+        bootstrapVersion: null,
+        clearedVersion: 2,
+      });
+      expect(sessions.get(published.leaseId)).toMatchObject({ status: "completed" });
+      expect(coordinator.activeWorkerCount()).toBe(0);
+      expect(notifications).toBe(2);
+      expect(errors).toEqual([]);
+      expect(restore).not.toHaveBeenCalled();
     } finally {
       runner.stop();
 
+      if (server.listening) {
+        await new Promise<void>((resolve, reject) =>
+          server.close((error) => (error ? reject(error) : resolve())),
+        );
+      }
+
+      vi.restoreAllMocks();
+      control.destroy();
+      mailbox.destroy();
+      database.$client.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test.each(["finished", "still running"] as const)(
+  "a failed structured QA invocation releases its stopped worker when its attempt is %s",
+  async (attemptState) => {
+    const root = await mkdtemp(join(tmpdir(), "factory-warm-qa-release-"));
+    const database = openFactoryDatabase(join(root, "factory.sqlite"));
+    const store = new TaskStore(database);
+    const sessions = new QaSessionStore(database);
+    const instanceId = "i-12345678";
+    const control = new Ec2WorkerControlPlane(instanceId, { region: "us-east-1" });
+    const mailbox = new WorkerBootstrapMailbox({ region: "us-east-1" });
+    const objects = new S3SessionStore("synthetic-bucket", "us-east-1");
+    const agentConfigRoot = fileURLToPath(new URL("../../agents/", import.meta.url));
+
+    const input = {
+      source: "notion" as const,
+      sourceId: "synthetic-release-page",
+      title: "Synthetic timed-out QA",
+      description: "Task-driven QA",
+      complexity: "S" as const,
+      taskTypes: [],
+    };
+
+    const describe = vi.spyOn(control, "describeInstance").mockResolvedValue({
+      instanceId,
+      state: "stopped",
+    });
+
+    vi.spyOn(control, "startInstance").mockResolvedValue({ instanceId });
+
+    const stop = vi
+      .spyOn(control, "stopInstance")
+      .mockResolvedValue({ instanceId, state: "stopping" });
+
+    let published: { leaseId: string; bearerToken: string } | undefined;
+
+    vi.spyOn(mailbox, "publishWarm").mockImplementation(async (_workerId, invocation) => {
+      published = invocation;
+
+      return 1;
+    });
+
+    const observe = vi.spyOn(mailbox, "observeWarm");
+    const clear = vi.spyOn(mailbox, "clear").mockResolvedValue(2);
+
+    const coordinator = new WarmQaCoordinator({
+      database,
+      store,
+      objects,
+      bucket: "synthetic-bucket",
+      region: "us-east-1",
+      workerId: "qa",
+      instanceId,
+      keyArn: "synthetic-key",
+      origin: "https://qa.invalid",
+      control,
+      mailbox,
+      agentConfigRoot,
+    });
+
+    const server = createServer((request, response) => {
+      void coordinator.handle(request, response, request.url ?? "/");
+    });
+
+    try {
+      const triggered = store.acceptNotionTrigger(input, "In QA", "2026-10-01T10:00:00.000Z");
+
+      if (triggered.outcome !== "accepted") {
+        throw new Error("Expected QA trigger");
+      }
+
+      const taskId = triggered.task.id;
+      expect((await coordinator.dispatchNext()).type).toBe("started");
+      const lease = published && sessions.get(published.leaseId);
+
+      if (!published || !lease?.taskAttemptId) {
+        throw new Error("Expected a published structured invocation");
+      }
+
+      sessions.boot(lease, "qa", "synthetic-boot", 1);
+      const running = sessions.get(lease.id);
+
+      if (!running) {
+        throw new Error("Expected running invocation");
+      }
+
+      sessions.fetchOnce(running);
+
+      // The worker delivers its timed-out report before posting /blocked.
+      const finished =
+        attemptState === "finished" &&
+        store.finishQaAttempt(taskId, lease.taskAttemptId, {
+          outcome: "blocked",
+          summary: "The QA agent invocation timed out.",
+          blockingReason: "The QA agent invocation timed out.",
+          checks: [],
+          repositories: [],
+          evidencePackage: {
+            status: "complete",
+            warnings: [],
+            directory: "synthetic",
+            report: "report.json",
+            manifest: "manifest.json",
+          },
+        }).accepted;
+
+      expect(finished).toBe(attemptState === "finished");
+
+      // The worker reports its failed invocation, then exits; its host keeps running.
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const address = v.parse(v.object({ port: v.number() }), server.address());
+
+      const blocked = await fetch(
+        `http://127.0.0.1:${address.port}/qa-sessions/${published.leaseId}/blocked`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${published.bearerToken}`,
+            "content-type": "application/json",
+          },
+          body: "{}",
+        },
+      );
+
+      expect(blocked.status).toBe(204);
+      expect(sessions.slot("qa")).toMatchObject({ state: "quarantined" });
+
+      // Stop the host only once no attempt can still deliver its report.
+      describe.mockResolvedValue({ instanceId, state: "running" });
+
+      await coordinator.reconcile();
+
+      expect(stop).toHaveBeenCalledTimes(attemptState === "finished" ? 1 : 0);
+
+      describe.mockResolvedValue({ instanceId, state: "stopped" });
+      observe
+        .mockResolvedValueOnce({ ...published, version: 1 })
+        .mockResolvedValueOnce({ inactive: true, version: 2 });
+      await coordinator.reconcile();
+
+      expect(clear).toHaveBeenCalledTimes(1);
+      expect(sessions.slot("qa")).toMatchObject({
+        state: "stopped",
+        qaSessionLeaseId: null,
+        clearedVersion: 2,
+      });
+      expect(sessions.get(lease.id)).toMatchObject({ status: "completed" });
+      expect(sessions.attemptStatus(lease.taskAttemptId)?.status).toBe("blocked");
+      expect(store.getTask(taskId)?.state).toBe("blocked");
+      expect(coordinator.activeWorkerCount()).toBe(0);
+
+      // The released slot takes the task's next QA run on a fresh boot.
+      expect(store.acceptNotionTrigger(input, "In QA", "2026-10-01T11:00:00.000Z").outcome).toBe(
+        "accepted",
+      );
+      observe.mockResolvedValue({ inactive: true, version: 2 });
+      expect((await coordinator.dispatchNext()).type).toBe("started");
+    } finally {
       if (server.listening) {
         await new Promise<void>((resolve, reject) =>
           server.close((error) => (error ? reject(error) : resolve())),
