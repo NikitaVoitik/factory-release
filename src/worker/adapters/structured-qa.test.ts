@@ -15,10 +15,9 @@ import type { ResolvedRuntime, RuntimePolicy } from "../runtime-policy.ts";
 describe("CodexStructuredQaAdapter", () => {
   afterEach(() => vi.unstubAllEnvs());
 
-  // Provider metadata must be delivered to the agent and captured by the runner;
-  // a model pass cannot waive missing source proof for an affected staging repo.
+  // Deployment provenance is the agent's job: Factory only delivers the tools.
   it.each(["staging", "local"] as const)(
-    "captures deployment metadata and gates candidate signoff for %s",
+    "gives the agent deployment tools without a Factory deployment check for %s",
     async (client) => {
       const root = await mkdtemp(join(tmpdir(), "qa-deployment-adapter-"));
       const socketPath = join(root, "helper.sock");
@@ -86,6 +85,8 @@ describe("CodexStructuredQaAdapter", () => {
         async (request) => {
           delivered = request.overrides ?? [];
           expect(request.prompt).toContain("deployments.get_active_deployment");
+          expect(request.prompt).toContain("Factory does not check deployments for you");
+          expect(request.prompt).toContain("wait for it: poll every minute or two");
 
           return passedVerdict();
         },
@@ -99,22 +100,14 @@ describe("CodexStructuredQaAdapter", () => {
           runtimeSelection: { client, backend: "staging" },
         });
 
-        expect(result.outcome).toBe(client === "staging" ? "blocked" : "passed");
+        expect(result.outcome).toBe("passed");
         expect(delivered).toContain("mcp_servers.deployments.enabled=true");
         expect(delivered.join("\n")).not.toContain("API_KEY");
         expect(delivered.join("\n")).not.toContain("TOKEN");
-        // Deployments are captured once, before QA; there is no after-QA snapshot.
-        expect(requests).toEqual(client === "staging" ? ["client", "server"] : ["server"]);
-
-        const artifact = await readFile(
-          join(root, "diagnostics/deployment-verification.json"),
-          "utf8",
-        );
-
-        expect(artifact).toContain("before");
-        expect(artifact).not.toContain('"after"');
-
-        expect(artifact.includes("deployment_source_unverified")).toBe(client === "staging");
+        expect(requests).toEqual([]);
+        await expect(
+          readFile(join(root, "diagnostics/deployment-verification.json"), "utf8"),
+        ).rejects.toThrow(/ENOENT/u);
       } finally {
         await new Promise<void>((resolveClose, reject) =>
           server.close((error) => (error ? reject(error) : resolveClose())),
@@ -299,7 +292,7 @@ describe("CodexStructuredQaAdapter", () => {
         "otherwise verify the selected remote branch head and record the PR as unavailable",
       );
       expect(prompt).toContain(
-        "When Factory reports it verified, treat staging observations as candidate results",
+        "For staging runtimes, confirm with the deployment tools that staging runs the selected changes",
       );
       expect(prompt).toContain(
         "Unsupported authentication or request paths are limitations, not scope exclusions",

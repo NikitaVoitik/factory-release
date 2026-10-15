@@ -31,9 +31,6 @@ import {
 import type { ResolvedRuntime, RuntimePolicy } from "../runtime-policy.ts";
 import { prepareAgentGuidance } from "../agent-guidance.ts";
 import { QaAppRuntime } from "../qa-app-runtime.ts";
-import { QaDeployments } from "../qa-deployments.ts";
-import { QaDeploymentVerification } from "../qa-deployment-verification.ts";
-import { LocalAgentCommand } from "../local-agent-command.ts";
 
 type ReadTextFile = (path: string) => Promise<string>;
 
@@ -52,6 +49,13 @@ const BACKEND_REQUESTS_MCP_PATH = fileURLToPath(
 );
 
 const QA_CHECKS_MCP_PATH = fileURLToPath(new URL("../qa-checks-mcp.ts", import.meta.url));
+
+const DEPLOYMENT_INSTRUCTIONS = [
+  "Deployment tools: deployments.get_active_deployment (repository) and deployments.list_recent_deployments (repository, optional limit 1-20) report the commit each staging service runs. Factory does not check deployments for you.",
+  "When a check depends on staging running a change, confirm it yourself: read the PR's merge commit with gh, fetch it and the active deployment's commit from that deployment's gitRepository (the client deploys from a mirror), then run git merge-base --is-ancestor.",
+  "If staging does not run the change yet but deployments.list_recent_deployments shows a newer deployment in progress (for example Vercel QUEUED or BUILDING, Render build_in_progress or update_in_progress), wait for it: poll every minute or two until it is active or fails, then check again before testing.",
+  "Lookups are recorded in diagnostics/deployment-lookups.jsonl; do not edit it. These tools cannot deploy, restart or change staging.",
+].join("\n");
 
 export class CodexStructuredQaAdapter implements QaAgent {
   private readonly workspaceResolver: QaWorkspaceResolver;
@@ -183,46 +187,7 @@ export class CodexStructuredQaAdapter implements QaAgent {
       throw new QaAgentFailure("invocation");
     }
 
-    const deploymentCommands = new LocalAgentCommand(
-      { ...this.environment, FACTORY_AGENT_RUN_TIMEOUT_MS: "60000" },
-      undefined,
-      "managed-qa",
-    );
-
-    const deployments =
-      deploymentsEnabled && appSocket
-        ? new QaDeploymentVerification(
-            new QaDeployments(appSocket),
-            {
-              read: async (executable, args) =>
-                (
-                  await deploymentCommands.read(executable, args, {
-                    maxBytes: 1024 * 1024,
-                    timeoutMs: 60000,
-                  })
-                ).trim(),
-              run: async (executable, args, stdin) =>
-                deploymentCommands.run(executable, args, stdin),
-            },
-            input.artifactDirectory,
-          )
-        : undefined;
-
-    if (deployments) {
-      const paths = Object.fromEntries(
-        PRODUCT_REPOSITORIES.map((repository) => [
-          repository,
-          prepared.repositories[repository]?.path,
-        ]),
-      );
-
-      await deployments.prepare(
-        input.runtimeSelection,
-        input.request.task.pullRequests,
-        paths,
-        runtime,
-      );
-    }
+    const deploymentSocket = deploymentsEnabled && appSocket ? appSocket : undefined;
 
     const appRuntime =
       appSocket && input.runtimeSelection.client === "local"
@@ -256,7 +221,7 @@ export class CodexStructuredQaAdapter implements QaAgent {
             appInstructions,
             loginBridgeInstructions,
             backendRequestInstructions,
-            ...(deployments ? [deployments.instructions()] : []),
+            ...(deploymentSocket ? [DEPLOYMENT_INSTRUCTIONS] : []),
             "Apply the QA playbook's scope exclusions before selecting HTTP checks. Unsupported authentication or request paths are limitations, not scope exclusions: investigate supported alternatives and reconcile completed blocked checks under the outcome rules below.",
             ...(playwrightConfigPath
               ? [
@@ -282,13 +247,13 @@ export class CodexStructuredQaAdapter implements QaAgent {
           `mcp_servers.qa_checks.args=${JSON.stringify([QA_CHECKS_MCP_PATH])}`,
           'mcp_servers.qa_checks.default_tools_approval_mode="approve"',
           `mcp_servers.qa_checks.env.FACTORY_QA_ARTIFACT_DIR=${JSON.stringify(input.artifactDirectory)}`,
-          ...(deployments && appSocket
+          ...(deploymentSocket
             ? [
                 "mcp_servers.deployments.enabled=true",
                 `mcp_servers.deployments.command=${JSON.stringify(process.execPath)}`,
                 `mcp_servers.deployments.args=${JSON.stringify([fileURLToPath(new URL("../deployments-mcp.ts", import.meta.url))])}`,
                 'mcp_servers.deployments.default_tools_approval_mode="approve"',
-                `mcp_servers.deployments.env.FACTORY_QA_APP_RUNTIME_SOCKET=${JSON.stringify(appSocket)}`,
+                `mcp_servers.deployments.env.FACTORY_QA_APP_RUNTIME_SOCKET=${JSON.stringify(deploymentSocket)}`,
                 `mcp_servers.deployments.env.FACTORY_QA_ARTIFACT_DIR=${JSON.stringify(input.artifactDirectory)}`,
               ]
             : []),
@@ -330,7 +295,7 @@ export class CodexStructuredQaAdapter implements QaAgent {
       };
     }
 
-    return deployments ? await deployments.finish(report) : report;
+    return report;
   }
 
   private async readRepositoryRevisions(prepared: PreparedQaWorkspaces): Promise<{
