@@ -33,6 +33,16 @@ const IMAGES = {
 
 const LIMIT = 4 * 1024 * 1024;
 
+// These repositories install private @example-org packages from GitHub Packages.
+const PACKAGE_REPOSITORIES: ReadonlySet<Repository> = new Set([
+  "server",
+  "parser",
+  "social-data-package",
+]);
+
+// npm still loads each checkout's project .npmrc (scope registry) beside this user config.
+const NPM_USERCONFIG = "/run/factory/npmrc";
+
 const CONFIG_SCHEMA = v.object({
   uid: v.number(),
   gid: v.number(),
@@ -389,6 +399,24 @@ async function base(repo: Repository): Promise<Env> {
   return values;
 }
 
+async function packagesToken(): Promise<string> {
+  // Installed beside the env snapshots by the worker's --qa-envs credential sync.
+  const file = await rootPath(path.join(config.baseRoot, "github-packages.token"));
+  const info = await fs.stat(file);
+  assert(
+    info.isFile() &&
+      info.nlink === 1 &&
+      (info.mode & 0o777) === 0o600 &&
+      info.size > 0 &&
+      info.size <= 4096,
+  );
+  const token = (await fs.readFile(file, "utf8")).trim();
+  // A strict token shape also prevents injecting other npmrc settings.
+  assert(/^(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,1024}$/u.test(token));
+
+  return token;
+}
+
 function clientProfile(
   values: Env,
   webUrl: string,
@@ -609,6 +637,8 @@ async function prepare(request: PrepareRequest): Promise<RuntimeResult> {
     REPOSITORIES.map(base),
   );
 
+  const token = await packagesToken();
+
   const bases = {
     client: clientBase,
     server: serverBase,
@@ -628,16 +658,19 @@ async function prepare(request: PrepareRequest): Promise<RuntimeResult> {
     profiles: {},
     apps: {},
     jobs: {},
-    secrets: Object.values(bases).flatMap((values) =>
-      Object.entries(values)
-        .filter(
-          ([key, value]) =>
-            !key.startsWith("NEXT_PUBLIC_") &&
-            /(KEY|SECRET|PASSWORD|TOKEN|PASS)/u.test(key) &&
-            value.length >= 4,
-        )
-        .map(([, value]) => value),
-    ),
+    secrets: [
+      token,
+      ...Object.values(bases).flatMap((values) =>
+        Object.entries(values)
+          .filter(
+            ([key, value]) =>
+              !key.startsWith("NEXT_PUBLIC_") &&
+              /(KEY|SECRET|PASSWORD|TOKEN|PASS)/u.test(key) &&
+              value.length >= 4,
+          )
+          .map(([, value]) => value),
+      ),
+    ],
     network: "factory-qa-" + id,
     backend: request.backend,
     webPort: web.port,
@@ -648,6 +681,12 @@ async function prepare(request: PrepareRequest): Promise<RuntimeResult> {
   try {
     await fs.mkdir(current().directory, { mode: 0o700 });
     await fs.writeFile(path.join(current().directory, "empty.env"), "", { mode: 0o600 });
+    // Root-only like backend profiles (app containers run as root); removed with this directory.
+    await fs.writeFile(
+      path.join(current().directory, "npmrc"),
+      `//npm.pkg.github.com/:_authToken=${token}\n`,
+      { mode: 0o600, flag: "wx" },
+    );
     await persist();
     await checked([
       "docker",
@@ -797,6 +836,8 @@ async function app(repo: Repository): Promise<string> {
   const port =
     repo === "client" ? current().webPort : repo === "server" ? current().apiPort : undefined;
 
+  const packages = PACKAGE_REPOSITORIES.has(repo);
+
   const host: DockerHost = {
     Mounts: [
       { Type: "bind", Source: current().workspace, Target: "/workspace" },
@@ -806,6 +847,16 @@ async function app(repo: Repository): Promise<string> {
         Target: `/workspace/${repository}/.env`,
         ReadOnly: true,
       })),
+      ...(packages
+        ? [
+            {
+              Type: "bind" as const,
+              Source: path.join(current().directory, "npmrc"),
+              Target: NPM_USERCONFIG,
+              ReadOnly: true,
+            },
+          ]
+        : []),
     ],
     CapDrop: ["ALL"],
     CapAdd: ["DAC_OVERRIDE", "FOWNER"],
@@ -824,7 +875,12 @@ async function app(repo: Repository): Promise<string> {
     container.ExposedPorts = { [port + "/tcp"]: {} };
   }
 
-  await create(name, IMAGES[repo], profile.values, { host, container });
+  // The token stays in the mounted user config, never in container env or repository envs.
+  const env = packages
+    ? { ...profile.values, NPM_CONFIG_USERCONFIG: NPM_USERCONFIG }
+    : profile.values;
+
+  await create(name, IMAGES[repo], env, { host, container });
   current().apps[repo] = name;
 
   return name;

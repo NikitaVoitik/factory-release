@@ -21,8 +21,11 @@ Workers install it beside runtime.env; no manual secrets-file path is required.
 qa-env/REPOSITORY.env files are operator-maintained product dotenv files. Optional
 worker --qa-envs and standalone download-qa-env install them root:root0600
 under /etc/factory-private/qa-env (root:root0700). It is never sourced, merged into
-the worker environment, or copied into a checkout. This protects the local file;
-the shared EC2 role is not an isolation boundary against agents fetching S3 again.
+the worker environment, or copied into a checkout. Worker --qa-envs also installs
+the already-downloaded github/token there as github-packages.token (root:root0600;
+needs read:packages) for the root QA app helper's per-run npm auth to private
+@example-org GitHub Packages; there is no extra S3 object. This protects the local
+file; the shared EC2 role is not an isolation boundary against agents fetching S3.
 operator-env/factory.env is a backup only; runtime roles are denied that prefix.
 
 Every downloaded payload is validated before local replacement. Replacement is
@@ -58,6 +61,7 @@ OBJECTS = (
     "operator-env/factory.env",
 ) + QA_ENV_OBJECTS
 QA_ENV_DIRECTORY = Path("/etc/factory-private/qa-env")
+QA_PACKAGES_TOKEN = "github-packages.token"
 QA_DEPLOYMENT_FILE = Path("/etc/factory-private/deployment-metadata/deployments.json")
 TLS_NAMES = {
     "tls/coordinator.crt": "server.cert.pem",
@@ -447,6 +451,7 @@ def download(args):
         paths.append(paths[0].parent / "playwright-secrets.env")
     if qa_env:
         paths.extend(QA_ENV_DIRECTORY / (repository + ".env") for repository in QA_REPOSITORIES)
+        paths.append(QA_ENV_DIRECTORY / QA_PACKAGES_TOKEN)
     if qa_deployments:
         paths.append(QA_DEPLOYMENT_FILE)
     require(all(a != b and a not in b.parents and b not in a.parents
@@ -489,10 +494,14 @@ def download(args):
             re.fullmatch(r"/etc/factory/tls/leaf-[a-f0-9]{32}", tls_directory) is not None
             if args.consumer == "coordinator" else tls_directory == "/etc/factory/tls"
         ), "TLS installer returned an invalid receipt.")
+        token = payloads["github/token"].decode().strip()
         if qa_env:
             for repository, key in zip(QA_REPOSITORIES, QA_ENV_OBJECTS):
                 install(QA_ENV_DIRECTORY / (repository + ".env"), payloads[key], 0, 0, 0o600,
                         dir_uid=0, dir_gid=0, dir_mode=0o700)
+            # Root app helper only: npm auth for private @example-org packages in app containers.
+            install(QA_ENV_DIRECTORY / QA_PACKAGES_TOKEN, token.encode(), 0, 0, 0o600,
+                    dir_uid=0, dir_gid=0, dir_mode=0o700)
         if qa_deployments:
             install(QA_DEPLOYMENT_FILE, payloads["worker/deployments.json"], 0, 0, 0o600,
                     dir_uid=0, dir_gid=0, dir_mode=0o700)
@@ -502,7 +511,6 @@ def download(args):
         if args.consumer == "worker":
             install(codex / "config.toml", payloads["worker/codex-config.toml"], uid, gid, 0o600, dir_uid=uid, dir_gid=gid, dir_mode=0o700)
             install(paths[4], payloads["worker/playwright-secrets.env"], uid, gid, 0o600, dir_uid=0, dir_gid=0, dir_mode=0o700, preserve_parent=True)
-        token = payloads["github/token"].decode().strip()
         hosts = ("github.com:\n    oauth_token: " + json.dumps(token) + "\n    git_protocol: https\n").encode()
         install(github / "hosts.yml", hosts, uid, gid, 0o600, dir_uid=uid, dir_gid=gid, dir_mode=0o700)
     print(json.dumps({
@@ -553,7 +561,7 @@ def main():
             child.add_argument("--tls-ca-sha256", help="Worker trust pin, delivered out-of-band; never derive it from the download")
             child.add_argument("--runtime-user", required=True)
             child.add_argument("--qa-deployments", action="store_true", help="Install worker/deployments.json root-only for the deployment metadata helper; worker consumer only.")
-            child.add_argument("--qa-envs", action="store_true", help="Also install the four product QA envs root-only; worker consumer only. Missing/invalid objects fail startup.")
+            child.add_argument("--qa-envs", action="store_true", help="Also install the four product QA envs and the QA app GitHub Packages token (from github/token) root-only; worker consumer only. Missing/invalid objects fail startup.")
         else:
             child.add_argument("--repository", choices=QA_REPOSITORIES, default="server")
     args = parser.parse_args()

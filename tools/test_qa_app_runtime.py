@@ -3,7 +3,8 @@
 Run with FACTORY_QA_APP_SMOKE=1 as root on an isolated Docker-capable host.
 Failure cases: wrong profile/ports, staging DB fallback, absent pgvector,
 unready services, readable backend secrets, editable envs, leaked logs,
-or dependencies left behind after release/crash. Existing credential-copy
+missing/editable/leaked GitHub Packages npm auth, or dependencies left behind
+after release/crash. Existing credential-copy
 tests cannot exercise these application and container lifecycle contracts.
 """
 
@@ -56,6 +57,10 @@ class QaAppRuntimeContract(unittest.TestCase):
                 "NEXT_PUBLIC_APP_URL=http://127.0.0.1:1\n"
             )
             base.chmod(0o600)
+        self.github_token = "ghp_" + uuid.uuid4().hex + uuid.uuid4().hex
+        token = self.bases / "github-packages.token"
+        token.write_text(self.github_token)
+        token.chmod(0o600)
         self.socket = self.root / "runtime.sock"
         self.config = self.root / "config.json"
         self.config.write_text(json.dumps({
@@ -92,6 +97,7 @@ class QaAppRuntimeContract(unittest.TestCase):
                 data += chunk
             reply = json.loads(data.split(b"\n", 1)[0])
         self.assertNotIn(self.secret, json.dumps(reply))
+        self.assertNotIn(self.github_token, json.dumps(reply))
         return reply
 
     def prepare(self, backend):
@@ -317,6 +323,82 @@ function get(host, port) {
                                 "label=product.factory.qa-run=" + self.run_id], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0)
             self.assertEqual(r.stdout.strip(), "")
+        self.contract_passed = True
+
+    def test_private_packages_npm_auth_is_read_only_redacted_and_backend_only(self):
+        self.prepare("local")
+        for repo in ("server", "parser", "social-data-package"):
+            # Candidate repositories keep their own scope registry in project config.
+            for name, text in ((".npmrc", "@example-org:registry=https://npm.pkg.github.com\n"),
+                               ("package.json", '{"name":"probe","private":true}\n')):
+                (self.workspace / repo / name).write_text(text)
+                os.chown(self.workspace / repo / name, 65534, 65534)
+        for repo in ("server", "parser", "social-data-package"):
+            with self.subTest(repo=repo):
+                def run(*command):
+                    reply = self.request(action="run", runId=self.run_id, repository=repo,
+                                         command=list(command))
+                    self.assertTrue(reply["ok"])
+                    return reply["result"]
+                userconfig = run("npm", "config", "get", "userconfig", "--update-notifier=false")
+                self.assertEqual(userconfig["exitCode"], 0)
+                self.assertEqual(userconfig["output"].strip(), "/run/factory/npmrc")
+                registry = run("npm", "config", "get", "@example-org:registry", "--update-notifier=false")
+                self.assertEqual(registry["exitCode"], 0)
+                self.assertTrue(registry["output"].strip().startswith("https://npm.pkg.github.com"))
+                content = run("sh", "-c", 'cat "$NPM_CONFIG_USERCONFIG"')
+                self.assertEqual(content["exitCode"], 0)
+                self.assertEqual(content["output"], "//npm.pkg.github.com/:_authToken=[REDACTED]\n")
+                write = run("sh", "-c", 'echo changed >> "$NPM_CONFIG_USERCONFIG"')
+                self.assertNotEqual(write["exitCode"], 0)
+                inspected = subprocess.run(["docker", "inspect", "qa-app-" + repo + "-" + self.run_id],
+                                           capture_output=True, text=True)
+                self.assertEqual(inspected.returncode, 0)
+                details = json.loads(inspected.stdout)[0]
+                self.assertNotIn(self.github_token, json.dumps(details["Config"]["Env"]))
+                self.assertIn("NPM_CONFIG_USERCONFIG=/run/factory/npmrc", details["Config"]["Env"])
+                mount = [m for m in details["Mounts"] if m["Destination"] == "/run/factory/npmrc"]
+                self.assertEqual(len(mount), 1)
+                self.assertFalse(mount[0]["RW"])
+                source = Path(mount[0]["Source"])
+                self.assertFalse(source.is_relative_to(self.workspace))
+                self.assertEqual(source.read_text(),
+                                 "//npm.pkg.github.com/:_authToken=" + self.github_token + "\n")
+                info = source.stat()
+                self.assertEqual((info.st_uid, info.st_mode & 0o777), (0, 0o600))
+        for repo in ("server", "parser", "social-data-package"):
+            self.assertNotIn(self.github_token, (self.workspace / repo / ".env").read_text())
+        client = self.request(action="run", runId=self.run_id, repository="client", command=[
+            "node", "-e", "console.log(process.env.NPM_CONFIG_USERCONFIG===undefined &&"
+            " !require('fs').existsSync('/run/factory/npmrc'))",
+        ])
+        self.assertEqual(client["result"]["output"].strip(), "true")
+        state = self.root / "state" / self.run_id
+        self.assertTrue((state / "npmrc").exists())
+        self.assertTrue(self.request(action="release", runId=self.run_id)["ok"])
+        self.assertFalse(state.exists(), "Release must remove the per-run npm auth file")
+        self.assertNotIn(self.github_token, (self.root / "service.log").read_text())
+        self.contract_passed = True
+
+    def test_missing_or_malformed_packages_token_fails_without_creating_services(self):
+        token = self.bases / "github-packages.token"
+        for hazard in ("missing", "malformed", "public"):
+            with self.subTest(hazard=hazard):
+                token.unlink(missing_ok=True)
+                if hazard != "missing":
+                    token.write_text(self.github_token + ("\n//evil.invalid/:_authToken=x"
+                                                          if hazard == "malformed" else ""))
+                    token.chmod(0o600 if hazard == "malformed" else 0o644)
+                result = self.request(action="prepare", runId=self.run_id, ownerPid=os.getpid(),
+                                      workspace=str(self.workspace), client="local", backend="local",
+                                      webUrl="http://127.0.0.1:43871", apiUrl="http://127.0.0.1:43872")
+                self.assertFalse(result["ok"])
+                self.assertFalse((self.workspace / "client/.env").exists())
+                self.assertFalse((self.root / "state" / self.run_id).exists())
+                listed = subprocess.run(["docker", "container", "ls", "-aq", "--filter",
+                                         "label=product.factory.qa-run=" + self.run_id],
+                                        capture_output=True, text=True)
+                self.assertEqual(listed.stdout.strip(), "")
         self.contract_passed = True
 
     def test_install_can_replace_a_checkout_owned_generated_file(self):

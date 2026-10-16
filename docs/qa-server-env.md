@@ -137,6 +137,16 @@ Factory supplies the manifest path, URLs and command syntax in each invocation.
 Commands run at `/workspace/REPOSITORY` in persistent per-run Node containers:
 Node 22 for client/server/social-data-package and Node 24 for parser. `npm` is
 available; agents can use the candidate's pinned package manager via `npx`.
+Server, parser and social-data-package containers install private `@example-org`
+packages from GitHub Packages: worker `--qa-envs` sync installs the existing
+`github/token` object (which must include `read:packages`) as root-only
+`/etc/factory-private/qa-env/github-packages.token`. Each prepare refuses a missing
+or malformed token, writes a root-only per-run npm user config containing only
+the `npm.pkg.github.com` auth token, mounts it read-only and sets
+`NPM_CONFIG_USERCONFIG`. The checkout's own `.npmrc` scope registry still applies.
+The token is never placed in repository envs or container env, helper output
+redacts it, and release removes the per-run file. The client has no private
+packages and receives none of this.
 App servers must bind `0.0.0.0`; only the selected `127.0.0.1` frontend/API ports
 are exposed to the native browser. Container-created files may be root-owned;
 agents modify them through the helper. Never change or override supplied envs,
