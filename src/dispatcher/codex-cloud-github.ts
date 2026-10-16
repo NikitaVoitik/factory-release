@@ -155,7 +155,7 @@ async function readCloudBranchPublications(ghExecutable: string, target: Softwar
         branch,
         url: normalizePullRequestUrl(repository, pr.html_url),
         headSha: pr.head.sha,
-        ownerTaskId: pr.body?.match(/^Factory task: ([^\s]+)$/mu)?.[1],
+        ownerTaskId: pr.body?.match(/^Factory task: ([^\s,;]+)/mu)?.[1],
       });
     }
   }

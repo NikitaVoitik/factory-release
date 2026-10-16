@@ -399,7 +399,7 @@ function cloudPrompt(
       ? [
           `The Cloud environment starts from ${baseBranch}; PR target bases follow the repository policy below, not this environment default.`,
           "Cloud invocation: publish/reuse the approved GitHub PRs as the output hook. No SSH, VM callback, or structured final answer is required. Report changes and validation normally; narrative alone never completes this work order.",
-          `Include the exact body marker Factory task: ${request.task.id}, task version ${request.task.version}, attempt ${request.attemptId}, the original task link when available, and commit/validation information in the PR handoff.`,
+          `Start every PR body with this exact line on its own: Factory task: ${request.task.id}. Below it, include task version ${request.task.version}, attempt ${request.attemptId}, the original task link when available, and commit/validation information in the PR handoff.`,
         ]
       : []),
     ...softwareTargetPrompt(target),

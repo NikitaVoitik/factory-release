@@ -821,6 +821,21 @@ test("short branch collisions cannot adopt another task's PR", async () => {
   }
 }, 30_000);
 
+test("a task marker followed by attempt details still identifies the owning task", async () => {
+  const f = await fixture(false);
+
+  try {
+    await f.stablePublication(
+      "b".repeat(40),
+      undefined,
+      "repair-task, task version 35, attempt c95a0ecc-5a4f-4b88-8a99-1ac55f3c1233",
+    );
+    expect((await f.dispatch()).type).toBe("started");
+  } finally {
+    await f.cleanup();
+  }
+}, 30_000);
+
 test("multiple linked branches select the last reference and retain history through submission", async () => {
   const f = await fixture(true, undefined, true, true);
 
