@@ -1,8 +1,13 @@
 import { createServer, type Server } from "node:http";
-import { eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, notExists, sql } from "drizzle-orm";
 import type { Dispatcher, DispatchResult } from "../dispatcher/local-dispatcher.ts";
 import type { FactoryDatabase } from "../persistence/database.ts";
-import { attempts, cloudConversations, conversationSessions } from "../persistence/schema.ts";
+import {
+  attempts,
+  cloudConversations,
+  conversationSessions,
+  workOrders,
+} from "../persistence/schema.ts";
 
 /** The coordinator owns admission; the deployer only observes its durable work. */
 export class DeploymentDrain implements Dispatcher {
@@ -73,7 +78,21 @@ export class DeploymentDrain implements Dispatcher {
       this.database
         .select({ count: sql<number>`count(*)` })
         .from(attempts)
-        .where(eq(attempts.status, "running"))
+        .where(
+          and(
+            eq(attempts.status, "running"),
+            // A quarantined work order is fenced for recovery, not live work;
+            // a new coordinator observes it exactly as the old one left it.
+            notExists(
+              this.database
+                .select({ attemptId: workOrders.attemptId })
+                .from(workOrders)
+                .where(
+                  and(eq(workOrders.attemptId, attempts.id), eq(workOrders.status, "quarantined")),
+                ),
+            ),
+          ),
+        )
         .get()?.count ?? 0;
 
     const localConversations =

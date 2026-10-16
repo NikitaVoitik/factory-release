@@ -107,6 +107,27 @@ test("drain completes owned QA cleanup and submitted Cloud work without new admi
   }
 });
 
+test("a quarantined Cloud work order is fenced history, not activity that blocks drain", async () => {
+  const f = await createFixture();
+
+  try {
+    f.store.createTask("cloud", software);
+    const started = await f.cloud.dispatchNext();
+
+    if (started.type !== "started") {
+      throw new Error("No Cloud submission");
+    }
+
+    f.drain.begin();
+    expect(f.drain.status()).toMatchObject({ ready: false, activeAttempts: 1 });
+    expect(f.store.quarantineCloudAttempt(started.attemptId)).toBe(true);
+    expect(f.drain.status()).toMatchObject({ ready: true, activeAttempts: 0 });
+    expect(f.store.getTask("cloud")?.state).toBe("implementing");
+  } finally {
+    await f.close();
+  }
+});
+
 test("drain begun during QA preflight prevents reservation, bootstrap and Start", async () => {
   const f = await createFixture();
   const entered = barrier();
