@@ -481,7 +481,7 @@ function get(host, port) {
         self.assertTrue(receipts[second["jobId"]]["oomKilled"])
         self.contract_passed = True
 
-    def test_interrupted_run_leaves_no_process_and_server_has_four_gibibytes(self):
+    def test_interrupted_run_leaves_no_process_and_server_has_six_gibibytes(self):
         # ECM-3207: an interrupted synchronous migration kept running in the server
         # container while the agent retried, until the stacked processes hit OOM.
         self.prepare("local")
@@ -565,7 +565,7 @@ function get(host, port) {
                                         "qa-app-" + repo + "-" + self.run_id], capture_output=True, text=True)
             self.assertEqual(inspected.returncode, 0)
             limits[repo] = int(inspected.stdout)
-        self.assertEqual(limits, {"server": 4 * 1024 ** 3, "parser": 3 * 1024 ** 3})
+        self.assertEqual(limits, {"server": 6 * 1024 ** 3, "parser": 3 * 1024 ** 3})
         # Release interrupts a foreground run instead of queuing behind it.
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=1) as executor:

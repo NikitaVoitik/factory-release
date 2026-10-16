@@ -861,8 +861,8 @@ async function app(repo: Repository): Promise<string> {
     CapDrop: ["ALL"],
     CapAdd: ["DAC_OVERRIDE", "FOWNER"],
     SecurityOpt: ["no-new-privileges"],
-    // Server migrations type-check through ts-node beside builds; 3 GiB was OOM-killed.
-    Memory: (repo === "client" ? 6 : repo === "server" ? 4 : 3) * 1024 ** 3,
+    // Server migrations and ts-jest type-check the whole project; 3 and 4 GiB were OOM-killed.
+    Memory: (repo === "client" || repo === "server" ? 6 : 3) * 1024 ** 3,
     PidsLimit: 1024,
   };
 
