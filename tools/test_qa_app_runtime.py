@@ -3,8 +3,9 @@
 Run with FACTORY_QA_APP_SMOKE=1 as root on an isolated Docker-capable host.
 Failure cases: wrong profile/ports, staging DB fallback, absent pgvector,
 unready services, readable backend secrets, editable envs, leaked logs,
-missing/editable/leaked GitHub Packages npm auth, or dependencies left behind
-after release/crash. Existing credential-copy
+missing/editable/leaked GitHub Packages npm auth, interrupted commands left
+running in app containers, or dependencies left behind after release/crash.
+Existing credential-copy
 tests cannot exercise these application and container lifecycle contracts.
 """
 
@@ -478,6 +479,103 @@ function get(host, port) {
         receipts = {item["jobId"]: item for item in released["result"]["jobs"]}
         self.assertEqual(receipts[first["jobId"]]["processExitCode"], 23)
         self.assertTrue(receipts[second["jobId"]]["oomKilled"])
+        self.contract_passed = True
+
+    def test_interrupted_run_leaves_no_process_and_server_has_four_gibibytes(self):
+        # ECM-3207: an interrupted synchronous migration kept running in the server
+        # container while the agent retried, until the stacked processes hit OOM.
+        self.prepare("local")
+        container = "qa-app-server-" + self.run_id
+        marker = "factory-run-leak-" + uuid.uuid4().hex
+        script = ("node -e \"require('fs').writeFileSync(process.argv[1],'');"
+                  "setInterval(()=>{},1000)\" /tmp/" + marker + ".$PHASE")
+        package = self.workspace / "server/package.json"
+        package.write_text(json.dumps({"name": "probe", "private": True, "scripts": {"probe": script}}))
+        os.chown(package, 65534, 65534)
+        manifest = self.workspace / ".qa-app-runtime.json"
+        manifest.write_text(json.dumps({"socket": str(self.socket), "runId": self.run_id}))
+        manifest.chmod(0o400)
+        os.chown(manifest, 65534, 65534)
+
+        def probe(phase):
+            # npm -> sh -> node mirrors `npm run migration:run` process ancestry.
+            return ["sh", "-c", "PHASE=" + phase + " exec npm run probe --update-notifier=false"]
+
+        def started(phase):
+            deadline = time.monotonic() + 60
+            while subprocess.run(["docker", "exec", container, "test", "-f", "/tmp/" + marker + "." + phase],
+                                 capture_output=True).returncode != 0:
+                if time.monotonic() >= deadline:
+                    self.fail("Probe never reached app execution: " + phase)
+                time.sleep(0.05)
+
+        def survivors():
+            # Requests are serialized: this receipt is ordered after the previous run's cleanup.
+            # The reversed marker keeps this scan and its wrapper out of its own matches.
+            scan = ("const fs=require('fs');const m=process.argv[1].split('').reverse().join('');"
+                    "const out=[];for(const p of fs.readdirSync('/proc')){if(!/^[0-9]+$/.test(p))continue;"
+                    "try{const s=fs.readFileSync('/proc/'+p+'/stat','utf8');"
+                    "if(s.slice(s.lastIndexOf(')')+2)[0]==='Z')continue;"
+                    "if(fs.readFileSync('/proc/'+p+'/cmdline','utf8').includes(m))out.push(p)}catch{}}"
+                    "console.log(JSON.stringify(out))")
+            reply = self.request(action="run", runId=self.run_id, repository="server",
+                                 command=["node", "-e", scan, marker[::-1]])
+            self.assertTrue(reply["ok"])
+            self.assertEqual(reply["result"]["exitCode"], 0)
+            return json.loads(reply["result"]["output"])
+
+        # A raw client closing its socket mid-run.
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(str(self.socket))
+            s.sendall(json.dumps({"action": "run", "runId": self.run_id, "repository": "server",
+                                  "command": probe("socket")}).encode() + b"\n")
+            started("socket")
+        self.assertEqual(survivors(), [])
+        # The agent's helper interrupted with Ctrl-C (exit 130), as in the incident.
+        def identity():
+            os.setgroups([])
+            os.setgid(65534)
+            os.setuid(65534)
+        helper = subprocess.Popen([shutil.which("node"), str(ROOT / "tools/qa-app-command.ts"),
+                                   "--manifest", str(manifest), "exec", "server", "--", *probe("helper")],
+                                  preexec_fn=identity, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            started("helper")
+            helper.send_signal(2)
+            self.assertNotEqual(helper.wait(timeout=30), 0)
+        finally:
+            if helper.poll() is None:
+                helper.kill()
+                helper.wait()
+        self.assertEqual(survivors(), [])
+        # Normal completion keeps its exit code and output but leaves no background process.
+        finished = self.request(action="run", runId=self.run_id, repository="server", command=[
+            "sh", "-c", "node -e 'setInterval(()=>{},1000)' " + marker + " >/dev/null 2>&1 & "
+            "echo run-output-verified; exit 7",
+        ])
+        self.assertTrue(finished["ok"])
+        self.assertEqual(finished["result"]["exitCode"], 7)
+        self.assertEqual(finished["result"]["output"], "run-output-verified\n")
+        self.assertEqual(survivors(), [])
+        limits = {}
+        for repo in ("server", "parser"):
+            self.assertTrue(self.request(action="run", runId=self.run_id, repository=repo,
+                                         command=["true"])["ok"])
+            inspected = subprocess.run(["docker", "inspect", "-f", "{{.HostConfig.Memory}}",
+                                        "qa-app-" + repo + "-" + self.run_id], capture_output=True, text=True)
+            self.assertEqual(inspected.returncode, 0)
+            limits[repo] = int(inspected.stdout)
+        self.assertEqual(limits, {"server": 4 * 1024 ** 3, "parser": 3 * 1024 ** 3})
+        # Release interrupts a foreground run instead of queuing behind it.
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            running = executor.submit(self.request, action="run", runId=self.run_id,
+                                      repository="server", command=probe("release"))
+            started("release")
+            released = self.request(action="release", runId=self.run_id)
+            self.assertTrue(released["ok"])
+            self.assertTrue(released["result"]["cleaned"])
+            self.assertNotEqual(running.result(timeout=30)["result"]["exitCode"], 0)
         self.contract_passed = True
 
     def test_owner_exit_cleans_dependencies_and_files(self):

@@ -861,7 +861,8 @@ async function app(repo: Repository): Promise<string> {
     CapDrop: ["ALL"],
     CapAdd: ["DAC_OVERRIDE", "FOWNER"],
     SecurityOpt: ["no-new-privileges"],
-    Memory: (repo === "client" ? 6 : 3) * 1024 ** 3,
+    // Server migrations type-check through ts-node beside builds; 3 GiB was OOM-killed.
+    Memory: (repo === "client" ? 6 : repo === "server" ? 4 : 3) * 1024 ** 3,
     PidsLimit: 1024,
   };
 
@@ -973,7 +974,70 @@ async function jobReceipts(repository?: Repository): Promise<JobStatus[]> {
   return await Promise.all(selected.map(async (jobId) => await jobStatus(jobId)));
 }
 
-async function handle(request: RuntimeRequest): Promise<RuntimeResult> {
+// Terminates every live process in a foreground run's session (setsid makes the wrapper
+// shell its leader, so npm/sh/node descendants share its session id), SIGTERM then SIGKILL.
+const REAPER = `const fs=require('node:fs');
+const file=process.argv[1];
+function read() { try { return Number(fs.readFileSync(file,'utf8')); } catch { return 0; } }
+function members(sid) {
+  const pids=[];
+  for (const name of fs.readdirSync('/proc')) {
+    if (!/^[0-9]+$/.test(name)) continue;
+    try {
+      const stat=fs.readFileSync('/proc/'+name+'/stat','utf8');
+      const fields=stat.slice(stat.lastIndexOf(')')+2).split(' ');
+      if (fields[0]!=='Z' && Number(fields[3])===sid) pids.push(Number(name));
+    } catch {}
+  }
+  return pids;
+}
+function signal(sid,name) { for (const pid of members(sid)) { try { process.kill(pid,name); } catch {} } }
+const sleep=(ms)=>new Promise((resolve)=>setTimeout(resolve,ms));
+(async()=>{
+  let sid=read();
+  // An interrupted docker exec client may race the wrapper's first write.
+  for (let waited=0; !(sid>1) && waited<2000; waited+=100) { await sleep(100); sid=read(); }
+  if (sid>1) {
+    signal(sid,'SIGTERM');
+    for (let waited=0; members(sid).length && waited<5000; waited+=100) await sleep(100);
+    signal(sid,'SIGKILL');
+    for (let waited=0; members(sid).length && waited<2000; waited+=100) await sleep(100);
+  }
+  fs.rmSync(file,{force:true});
+})();`;
+
+async function run(container: string, args: string[], cancel: AbortSignal) {
+  const pid = "/tmp/factory-qa-run-" + randomUUID() + ".pid";
+  const signal = AbortSignal.any([current().abort.signal, cancel]);
+
+  try {
+    return await command(
+      [
+        "docker",
+        "exec",
+        container,
+        "setsid",
+        "-w",
+        "sh",
+        "-c",
+        'pid="$1"; shift; printf "%s\\n" "$$" >"$pid"; "$@"; code=$?; exit "$code"',
+        "factory-run",
+        pid,
+        ...args,
+      ],
+      1200000,
+      signal,
+    );
+  } finally {
+    // docker exec only kills its local client. A run owns nothing after it returns, so
+    // timeouts, disconnects, releases and leftover background children all end here.
+    await command(["docker", "exec", container, "node", "-e", REAPER, pid], 30000).catch(
+      () => undefined,
+    );
+  }
+}
+
+async function handle(request: RuntimeRequest, cancel: AbortSignal): Promise<RuntimeResult> {
   if (request.action === "get_active_deployment" || request.action === "list_recent_deployments") {
     if (!config.deploymentConfigPath) {
       return {
@@ -1094,11 +1158,7 @@ async function handle(request: RuntimeRequest): Promise<RuntimeResult> {
     return { jobId };
   }
 
-  const result = await command(
-    ["docker", "exec", container, ...request.command],
-    1200000,
-    current().abort.signal,
-  );
+  const result = await run(container, request.command, cancel);
 
   return { ...result, output: redact(result.output) };
 }
@@ -1138,9 +1198,18 @@ async function main() {
   await fs.rm(config.socket, { force: true });
   server = net.createServer((socket) => {
     let input = "";
+    let received = false;
+    // Clients never half-close before the reply, so EOF or reset means the caller is gone.
+    const cancel = new AbortController();
     socket.setTimeout(1200000, () => socket.destroy());
     socket.on("error", () => {});
+    socket.on("close", () => cancel.abort());
     socket.on("data", (chunk) => {
+      // Keep reading after the request line so a disconnect is observed during execution.
+      if (received) {
+        return;
+      }
+
       input += chunk.toString("utf8");
 
       if (input.length > 262144) {
@@ -1153,10 +1222,24 @@ async function main() {
         return;
       }
 
-      socket.pause();
+      received = true;
+      let request: RuntimeRequest | undefined;
+
+      try {
+        request = v.parse(REQUEST_SCHEMA, JSON.parse(input.split("\n", 1)[0]));
+      } catch {
+        request = undefined;
+      }
+
+      if (request?.action === "release" && active?.id === request.runId) {
+        // Interrupt foreground execution before queuing ordered teardown.
+        active.abort.abort();
+      }
+
       serial = serial.then(async () => {
         try {
-          const result = await handle(v.parse(REQUEST_SCHEMA, JSON.parse(input.split("\n", 1)[0])));
+          assert(request !== undefined);
+          const result = await handle(request, cancel.signal);
           socket.end(JSON.stringify({ ok: true, result }) + "\n");
         } catch {
           socket.end(
