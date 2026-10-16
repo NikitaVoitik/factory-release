@@ -5,6 +5,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import * as v from "valibot";
 import { qaWorkerEnvironment } from "../dispatcher/local-qa-process-launcher.ts";
+import { CodexAuthWriteBack } from "../codex-auth-sync.ts";
 import { CONVERSATION_BODY_BYTES } from "../payload-limits.ts";
 import { requireReusableWorkerId } from "../reusable-worker-id.ts";
 import {
@@ -69,6 +70,8 @@ export async function runWarmQaWorker({
   }
 
   const bootId = randomUUID();
+  // Baseline is the login factory_credentials.py installed for this boot.
+  const codexAuth = await CodexAuthWriteBack.start();
   let consumedVersion = 0;
 
   // Invocation ownership is serialized. Parallel polling/execution would
@@ -113,7 +116,17 @@ export async function runWarmQaWorker({
         throw new Error("QA session work identity does not match");
       }
 
-      const result = await executeInvocation(work);
+      let result: QaSessionResult;
+
+      try {
+        result = await executeInvocation(work);
+      } finally {
+        // Codex CLI may have renewed the login during the turn. Publish it before
+        // cleanup is acknowledged: the coordinator then stops this instance and
+        // the next boot downloads S3 again. Advisory; it never throws.
+        await codexAuth.sync();
+      }
+
       await post(`${base}/complete`, bearerToken, result);
       await post(`${base}/cleanup`, bearerToken, { workerId, bootId });
     } catch {

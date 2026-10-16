@@ -457,6 +457,9 @@ def main():
             "GH_CONFIG_DIR": "/home/node/.config/gh",
             "AWS_REGION": configuration["region"],
             "AWS_EC2_METADATA_V1_DISABLED": "true",
+            # Expired local Codex logins are replaced from this pinned owner's
+            # codex/auth.json when a consumer wrote back a newer renewal.
+            "FACTORY_CREDENTIALS_ACCOUNT_ID": configuration["account_id"],
         })
         # Delivery is opt-in metadata, never inherited from credential runtime.env.
         # Remove both keys on a disabled rerun to avoid a stale public origin.

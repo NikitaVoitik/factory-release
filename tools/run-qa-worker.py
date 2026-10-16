@@ -205,6 +205,9 @@ def sync(config, startup):
         "AWS_DEFAULT_REGION": config["region"],
         "AWS_CONFIG_FILE": "/dev/null", "AWS_SHARED_CREDENTIALS_FILE": "/dev/null",
         "AWS_EC2_METADATA_DISABLED": "false", "AWS_EC2_METADATA_V1_DISABLED": "true",
+        # The supervisor writes a Codex-renewed login back to this pinned owner's
+        # codex/auth.json (conditional, never older) before acknowledging cleanup.
+        "FACTORY_CREDENTIALS_ACCOUNT_ID": config["account_id"],
         "FACTORY_QA_WORKSPACE_ROOT": config["workspace_root"],
         "FACTORY_QA_ARTIFACT_ROOT": config["artifact_root"],
         "FACTORY_AGENT_RUN_ROOT": config["agent_run_root"],

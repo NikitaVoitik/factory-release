@@ -1,12 +1,22 @@
 #!/usr/bin/env python3
 """Host-only private S3 credentials. Use --help; never run under shell tracing.
 
-Mac is the only publisher. Run real `codex login` with its file credential store,
-then publish that private auth.json. Runtime env files are Docker env-file syntax,
-not shell scripts. Downloads never publish CLI-refreshed tokens: simultaneous
-Codex consumers can invalidate shared refresh tokens. On expired/rejected auth,
-stop affected consumers, log in again on the Mac, republish, and restart them.
-There is no custom OAuth refresh or promise of indefinitely reusable auth.
+codex/auth.json in S3 is the single source of truth and holds the freshest login.
+The Mac is the bootstrap publisher: run real `codex login` with its file credential
+store, then publish that private auth.json; it is the only path for other objects
+and for a new login. Only the official Codex CLI renews its cache (rotating the
+refresh token); nothing here or in Factory implements OAuth refresh. Worker
+downloads accept an expired access token that has a refresh token: the first
+Codex call renews it in place. Consumers write back renewals (src/codex-auth-
+sync.ts) only if they are valid same-account logins with >60s left whose access
+token expires later than the stored object, with If-Match on the ETag read, so
+concurrent writers never regress it. The QA worker supervisor does so after each
+invocation. The coordinator adopts a newer stored login and, when both are
+expired, renews through its Codex CLI and writes back. Rotation still means a
+consumer renewing from a superseded copy can invalidate the chain. On rejected
+auth, stop affected consumers, log in again on the Mac, republish, restart them.
+There is no promise of indefinitely reusable auth. Runtime env files are Docker
+env-file syntax, not shell scripts.
 GitHub validation is syntactic only; a silent consumer CLI/API readiness check
 must establish that the token is authorized before the runtime enters service.
 
@@ -244,7 +254,7 @@ def validate_deployments(text):
         require(bool(value.get(provider + "Token")), "Missing deployment provider credential.")
 
 
-def validate(key, data):
+def validate(key, data, *, consumer=None):
     require(key in OBJECTS, "Unsupported credential object.")
     require(0 < len(data) <= LIMIT and b"\0" not in data, "Credential payload is empty, oversized or contains NUL.")
     try:
@@ -264,7 +274,13 @@ def validate(key, data):
             require(len(parts) == 3, "Codex token format is invalid; log in again on the Mac.")
             claims = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
             expiry = claims.get("exp") if isinstance(claims, dict) else None
-            require(isinstance(expiry, (int, float)) and not isinstance(expiry, bool) and math.isfinite(expiry) and expiry > time.time() + 60, "Codex auth expired or near expiry; log in again on the Mac and republish.")
+            require(isinstance(expiry, (int, float)) and not isinstance(expiry, bool) and math.isfinite(expiry), "Codex token format is invalid; log in again on the Mac.")
+            # The worker's first Codex call renews an expired access token in
+            # place and the supervisor writes it back; that needs a refresh token.
+            # Publication and the coordinator (which never runs this renewal at
+            # boot) still require a currently valid access token.
+            require(expiry > time.time() + 60 or (consumer == "worker" and bool(tokens.get("refresh_token"))),
+                    "Codex auth expired or near expiry; log in again on the Mac and republish.")
             # Same account/user identity rule as the factory native bridge.
             identity = claims.get("https://api.openai.com/auth")
             require(isinstance(identity, dict), "Codex token identity is missing.")
@@ -480,7 +496,7 @@ def download(args):
             target = Path(temp) / str(index)
             aws(args, "s3api", "get-object", "--bucket", args.bucket, "--key", key,
                 "--expected-bucket-owner", args.account_id, "--range", f"bytes=0-{LIMIT}", str(target))
-            payloads[key] = validate(key, read_private(str(target)))
+            payloads[key] = validate(key, read_private(str(target)), consumer=args.consumer)
         bundle = stage_tls(Path(temp), payloads)
         if args.consumer == "coordinator":
             tls_receipt = tls_tool("install-coordinator", "--bundle", str(bundle), "--hostname", args.tls_hostname)

@@ -120,6 +120,8 @@ class CoordinatorPreparationContracts(unittest.TestCase):
         self.assertEqual(enabled[ORIGIN_KEY], ORIGIN)
         self.assertEqual(enabled["FACTORY_QA_EVIDENCE_BUCKET"], "synthetic-evidence")
         self.assertEqual(enabled["SYNTHETIC_TOKEN"], SYNTHETIC_SECRET)
+        # The native Cloud bridge adopts renewed Codex logins from this pinned owner's bucket.
+        self.assertEqual(enabled["FACTORY_CREDENTIALS_ACCOUNT_ID"], "123456789012")
         for disabled in (metadata(), {**metadata(), "evidence_download_origin": None}):
             with self.subTest(metadata=disabled):
                 settings = self.prepare_runtime(disabled)

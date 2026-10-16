@@ -14,6 +14,9 @@ const HTTP_ROOT = "https://codex-cloud-backend.chatgpt.com";
 
 const WS_ROOT = "wss://codex-cloud-backend.chatgpt.com/";
 
+// Matches Codex CLI's own proactive-renewal window for ChatGPT access tokens.
+const REFRESH_WINDOW_SECONDS = 5 * 60;
+
 const ID = v.pipe(v.string(), v.regex(/^(?!-)(?!\.{1,2}$)[A-Za-z0-9_.~-]{1,512}$/u));
 
 const STRING = v.pipe(v.string(), v.nonEmpty());
@@ -176,24 +179,44 @@ function conversationReceipt(
   };
 }
 
+function parseCredentials(content: string) {
+  const auth = v.parse(AUTH, JSON.parse(content));
+  const payload = auth.tokens.access_token.split(".")[1];
+  const claims = v.parse(CLAIMS, JSON.parse(Buffer.from(payload, "base64url").toString("utf8")));
+
+  return { auth, claims };
+}
+
 async function credentials() {
+  const home = process.env.CODEX_HOME ?? join(homedir(), ".codex");
   let auth: v.InferOutput<typeof AUTH>;
   let claims: v.InferOutput<typeof CLAIMS>;
 
   try {
-    auth = v.parse(
-      AUTH,
-      JSON.parse(
-        await readFile(
-          join(process.env.CODEX_HOME ?? join(homedir(), ".codex"), "auth.json"),
-          "utf8",
-        ),
-      ),
-    );
-    const payload = auth.tokens.access_token.split(".")[1];
-    claims = v.parse(CLAIMS, JSON.parse(Buffer.from(payload, "base64url").toString("utf8")));
+    ({ auth, claims } = parseCredentials(await readFile(join(home, "auth.json"), "utf8")));
   } catch {
     return fail("cli-oauth-required: run codex login; file-backed ChatGPT OAuth is required");
+  }
+
+  // This bridge never refreshes OAuth itself. Adopt a newer login another
+  // consumer wrote back to S3; as a last resort the official Codex CLI renews it
+  // (from the freshest refresh token) and the renewal is written back.
+  if (claims.exp <= Date.now() / 1000 + REFRESH_WINDOW_SECONDS) {
+    const { refreshCodexLogin } = await import("../codex-auth-sync.ts");
+
+    const refreshed = await refreshCodexLogin(
+      home,
+      { expiresAt: claims.exp, accountId: auth.tokens.account_id },
+      Date.now() / 1000 + REFRESH_WINDOW_SECONDS,
+    );
+
+    if (refreshed) {
+      try {
+        ({ auth, claims } = parseCredentials(refreshed.toString("utf8")));
+      } catch {
+        fail("cli-oauth-required: run codex login; file-backed ChatGPT OAuth is required");
+      }
+    }
   }
 
   if (claims.exp <= Date.now() / 1000) {

@@ -264,6 +264,43 @@ it.each(["missing", "empty", "unsafe-auth", "managed-auth", "existing-log", "rea
   },
 );
 
+it("redacts a login that Codex renewed in place during the invocation", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "agent-diagnostics-test-")));
+  const directory = join(root, "bundle");
+  const auth = join(root, "installed", "auth.json");
+  // Not JWT- or key=value-shaped: only the learned credential set can redact it.
+  const renewed = ["synthetic", "renewed", "refresh"].join("-");
+
+  try {
+    await mkdir(join(root, "installed"), { mode: 0o700 });
+    await writeFile(auth, JSON.stringify({ tokens: { refresh_token: "synthetic-boot-refresh" } }));
+
+    const command = new LocalAgentCommand({ CODEX_HOME: root }, undefined, "managed-qa", {
+      directory,
+      identity: { kind: "qa" },
+      credentialHome: join(root, "installed"),
+    });
+
+    expect(
+      await command.run(
+        process.execPath,
+        [
+          "-e",
+          `require("node:fs").writeFileSync(${JSON.stringify(auth)}, JSON.stringify({ tokens: { refresh_token: ${JSON.stringify(renewed)} } }));
+process.stdout.write(${JSON.stringify(renewed)});`,
+        ],
+        "",
+      ),
+    ).toBe(true);
+
+    const stdout = await readFile(join(directory, "stdout.log"), "utf8");
+    expect(stdout).toContain("[REDACTED]");
+    expect(stdout).not.toContain(renewed);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it.each([
   "multiline",
   "encoded",

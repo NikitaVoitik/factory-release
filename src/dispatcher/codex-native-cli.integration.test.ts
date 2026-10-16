@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn } from "node:child_process";
@@ -11,8 +11,14 @@ import * as v from "valibot";
 // Failure matrix: browser fallback; missing/key-only/expired/mismatched cache;
 // login switch; leaked provider bodies; partial submission retried; config cursor
 // loops; missing auth headers; accepted turn identity lost; fresh tokens mistaken
-// for a new actor. Dispatcher restart/SQLite persistence has its separate owner.
+// for a new actor; an expired local login is not replaced by a newer S3 login, or
+// is replaced by an expired, invalid, foreign or unreadable one; a valid login
+// contacts S3. Dispatcher restart/SQLite persistence has its separate owner.
 const environment = "synthetic~asenvcfg_123";
+
+const credentialsAccount = "123456789012";
+
+const credentialsKey = `/factory-credentials-${credentialsAccount}-us-east-2/codex/auth.json`;
 
 const account = "account-a";
 
@@ -40,6 +46,19 @@ type FixtureResult = {
   }[];
 };
 
+// Private codex/auth.json object (ETag "v<version>") and each request's pins.
+interface CredentialBucket {
+  object?: string;
+  version: number;
+  denied: boolean;
+  requests: {
+    method: string;
+    owner?: string;
+    ifMatch?: string;
+    encryption?: string;
+  }[];
+}
+
 function token(exp = Math.floor(Date.now() / 1000) + 3600, accountId = account) {
   return `e30.${Buffer.from(
     JSON.stringify({
@@ -56,9 +75,63 @@ async function fixture(mode = "accepted") {
   const cache = { auth_mode: "chatgpt", tokens: { access_token: token(), account_id: account } };
   await writeFile(join(root, "auth.json"), JSON.stringify(cache));
 
+  const s3: CredentialBucket = { version: 1, denied: false, requests: [] };
+  // A fake Codex CLI ahead of any installed one: records the refresh token it
+  // starts from, then renews in place (truncating write) or fails.
+  const bin = await mkdtemp(join(tmpdir(), "native-cli-bin-"));
+
+  await writeFile(
+    join(bin, "codex"),
+    `#!${process.execPath}
+const fs = require("node:fs");
+const path = require("node:path");
+const auth = path.join(process.env.CODEX_HOME, "auth.json");
+fs.appendFileSync(process.env.FAKE_CODEX_LOG, JSON.stringify({
+  args: process.argv.slice(2),
+  refresh: JSON.parse(fs.readFileSync(auth, "utf8")).tokens.refresh_token ?? null,
+}) + "\\n");
+if (process.env.FAKE_CODEX_RENEWED) fs.writeFileSync(auth, process.env.FAKE_CODEX_RENEWED);
+process.exit(process.env.FAKE_CODEX_RENEWED ? 0 : 1);
+`,
+    { mode: 0o755 },
+  );
+
   const server = createServer((request, response) => {
-    httpAuth.push(request.headers.authorization ?? "");
     const url = new URL(request.url ?? "/", "http://fixture");
+
+    if (url.pathname === credentialsKey) {
+      // Credential bucket requests are signed SDK traffic, not provider calls.
+      s3.requests.push({
+        method: request.method ?? "",
+        owner: request.headers["x-amz-expected-bucket-owner"]?.toString(),
+        ifMatch: request.headers["if-match"]?.toString(),
+        encryption: request.headers["x-amz-server-side-encryption"]?.toString(),
+      });
+
+      const chunks: Buffer[] = [];
+      request.on("data", (chunk: Buffer) => chunks.push(chunk));
+      request.on("end", () => {
+        if (s3.denied || !s3.object || !["GET", "PUT"].includes(request.method ?? "")) {
+          response
+            .writeHead(403, { "content-type": "application/xml" })
+            .end("<Error><Code>AccessDenied</Code><Message>PRIVATE-S3-BODY</Message></Error>");
+        } else if (request.method === "GET") {
+          response.writeHead(200, { ETag: `"v${s3.version}"` }).end(s3.object);
+        } else if (request.headers["if-match"] !== `"v${s3.version}"`) {
+          response
+            .writeHead(412, { "content-type": "application/xml" })
+            .end("<Error><Code>PreconditionFailed</Code><Message>Changed</Message></Error>");
+        } else {
+          s3.object = Buffer.concat(chunks).toString("utf8");
+          s3.version += 1;
+          response.writeHead(200, { ETag: `"v${s3.version}"` }).end();
+        }
+      });
+
+      return;
+    }
+
+    httpAuth.push(request.headers.authorization ?? "");
     calls.push({ method: `GET ${url.pathname}` });
     response.setHeader("content-type", "application/json");
 
@@ -221,8 +294,26 @@ async function fixture(mode = "accepted") {
     calls,
     httpAuth,
     cache,
+    s3,
     save: () => writeFile(join(root, "auth.json"), JSON.stringify(cache)),
-    run(args: string[], prompt = "Synthetic pinned software instructions.") {
+    async renewals() {
+      const log = await readFile(join(bin, "renewals.jsonl"), "utf8").catch(() => "");
+
+      return log
+        .split("\n")
+        .filter(Boolean)
+        .map((line) =>
+          v.parse(
+            v.object({ args: v.array(v.string()), refresh: v.nullable(v.string()) }),
+            JSON.parse(line),
+          ),
+        );
+    },
+    run(
+      args: string[],
+      prompt = "Synthetic pinned software instructions.",
+      overrides: Record<string, string> = {},
+    ) {
       return new Promise<{ code: number | null; stdout: string; stderr: string }>(
         (done, reject) => {
           const child = spawn(
@@ -239,6 +330,19 @@ async function fixture(mode = "accepted") {
                 CODEX_HOME: root,
                 HELIUM_PROFILE: "/must-not-read-browser",
                 NATIVE_CLOUD_TEST_ORIGIN: origin,
+                // The SDK's own endpoint setting reaches this fixture; production
+                // containers configure only the region and instance-role access.
+                AWS_ENDPOINT_URL_S3: origin,
+                AWS_REGION: "us-east-2",
+                AWS_ACCESS_KEY_ID: "test-only",
+                AWS_SECRET_ACCESS_KEY: "test-only",
+                AWS_CONFIG_FILE: "/dev/null",
+                AWS_SHARED_CREDENTIALS_FILE: "/dev/null",
+                AWS_EC2_METADATA_DISABLED: "true",
+                FACTORY_CREDENTIALS_ACCOUNT_ID: credentialsAccount,
+                PATH: `${bin}:${process.env.PATH ?? ""}`,
+                FAKE_CODEX_LOG: join(bin, "renewals.jsonl"),
+                ...overrides,
               },
               stdio: "pipe",
             },
@@ -286,6 +390,7 @@ async function fixture(mode = "accepted") {
         JSON.stringify({ boundary: "cli-oauth-http-websocket", calls: calls.map((c) => c.method) }),
       );
       await rm(root, { recursive: true, force: true });
+      await rm(bin, { recursive: true, force: true });
     },
   };
 }
@@ -358,6 +463,7 @@ test("CLI-only discovery, submission and same-actor readback run through real tr
     expect(started.stdout + started.stderr + status.stdout + status.stderr).not.toContain(
       f.cache.tokens.access_token,
     );
+    expect(f.s3.requests).toEqual([]);
   } finally {
     await f.cleanup();
   }
@@ -496,6 +602,156 @@ test.each(["http-error", "cursor-loop", "partial"])(
       expect(r.stdout).not.toContain("turn_id");
 
       expect(f.calls.length).toBeLessThan(10);
+    } finally {
+      await f.cleanup();
+    }
+  },
+  30_000,
+);
+
+function login(
+  exp: number,
+  accountId = account,
+  accessToken = token(exp, accountId),
+  refresh = "test-only-refresh",
+) {
+  return JSON.stringify({
+    auth_mode: "chatgpt",
+    OPENAI_API_KEY: null,
+    tokens: { access_token: accessToken, refresh_token: refresh, account_id: accountId },
+  });
+}
+
+const seconds = () => Math.floor(Date.now() / 1000);
+
+test("an expired local login is replaced by a newer S3 login before any provider request", async () => {
+  const f = await fixture();
+
+  try {
+    f.cache.tokens.access_token = token(1);
+    await f.save();
+    const later = seconds() + 10 * 86_400;
+    const renewedToken = token(later);
+    const renewed = login(later, account, renewedToken);
+    f.s3.object = renewed;
+    const r = await f.run(["envs"]);
+
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.stdout)).toEqual([
+      { id: environment, name: "synthetic", auth_actor: actor },
+    ]);
+    expect(f.s3.requests).toEqual([{ method: "GET", owner: credentialsAccount }]);
+    expect(await f.renewals()).toEqual([]);
+    expect(await readFile(join(f.root, "auth.json"), "utf8")).toBe(renewed);
+    expect((await stat(join(f.root, "auth.json"))).mode & 0o777).toBe(0o600);
+    expect(f.httpAuth.length).toBeGreaterThan(0);
+    expect(f.httpAuth.every((header) => header === `Bearer ${renewedToken}`)).toBe(true);
+    expect(r.stdout + r.stderr).not.toContain("test-only-refresh");
+  } finally {
+    await f.cleanup();
+  }
+}, 30_000);
+
+test.each(["invalid", "foreign-account", "denied", "unconfigured"] as const)(
+  "an expired local login fails closed without renewal when S3 is not a usable source: %s",
+  async (mode) => {
+    const f = await fixture();
+
+    try {
+      await writeFile(join(f.root, "auth.json"), login(1));
+      const local = await readFile(join(f.root, "auth.json"), "utf8");
+      const later = seconds() + 10 * 86_400;
+
+      f.s3.object = {
+        invalid: login(later, account, "test-only-not-a-jwt"),
+        "foreign-account": login(later, "account-b"),
+        denied: login(later),
+        unconfigured: login(later),
+      }[mode];
+
+      f.s3.denied = mode === "denied";
+
+      const r = await f.run(
+        ["status", "thread-1", "--auth-actor", actor],
+        undefined,
+        mode === "unconfigured" ? { FACTORY_CREDENTIALS_ACCOUNT_ID: "" } : {},
+      );
+
+      expect(r.code).not.toBe(0);
+      expect(r.stderr).toContain("cli-oauth-expired");
+      expect(f.calls).toEqual([]);
+      // Renewing without knowing the freshest S3 refresh token could fork the chain.
+      expect(await f.renewals()).toEqual([]);
+      expect(f.s3.requests).toHaveLength(mode === "unconfigured" ? 0 : 1);
+      expect(await readFile(join(f.root, "auth.json"), "utf8")).toBe(local);
+      expect(r.stdout + r.stderr).not.toMatch(/PRIVATE-S3-BODY|test-only|AccessDenied/u);
+    } finally {
+      await f.cleanup();
+    }
+  },
+  30_000,
+);
+
+// Renewal starts from whichever expired login is newer, then the Codex result is
+// adopted and written back only if it is a usable, same-account, newer login.
+test.each([
+  { mode: "s3-newer", local: 1, remote: -60, renewal: "renewed", outcome: "renewed" },
+  { mode: "local-newer", local: -60, remote: 1, renewal: "renewed", outcome: "renewed" },
+  { mode: "codex-fails", local: 1, remote: -60, renewal: undefined, outcome: "expired" },
+  { mode: "still-expired", local: 1, remote: -60, renewal: "expired", outcome: "expired" },
+  { mode: "foreign-renewal", local: 1, remote: -60, renewal: "foreign", outcome: "expired" },
+] as const)(
+  "when local and S3 logins are both expired, Codex CLI renews and the result is written back: $mode",
+  async ({ local, remote, renewal, outcome }) => {
+    const f = await fixture();
+
+    try {
+      const relative = (offset: number) => (offset === 1 ? 1 : seconds() + offset);
+      const later = seconds() + 10 * 86_400;
+      const renewedToken = token(later, renewal === "foreign" ? "account-b" : account);
+      const remoteLogin = login(relative(remote), account, undefined, "test-only-s3");
+
+      const renewed = {
+        renewed: login(later, account, renewedToken, "test-only-renewed"),
+        expired: login(seconds() - 30, account, undefined, "test-only-renewed"),
+        foreign: login(later, "account-b", renewedToken, "test-only-renewed"),
+      };
+
+      await writeFile(
+        join(f.root, "auth.json"),
+        login(relative(local), account, undefined, "test-only-local"),
+      );
+
+      f.s3.object = remoteLogin;
+
+      const r = await f.run(
+        ["envs"],
+        undefined,
+        renewal ? { FAKE_CODEX_RENEWED: renewed[renewal] } : {},
+      );
+
+      expect(await f.renewals()).toEqual([
+        {
+          args: ["cloud", "list", "--limit", "1"],
+          refresh: relative(remote) > relative(local) ? "test-only-s3" : "test-only-local",
+        },
+      ]);
+      expect(r.stdout + r.stderr).not.toMatch(/test-only|PRIVATE-S3-BODY/u);
+
+      const succeeded = outcome === "renewed";
+      expect(r.code === 0).toBe(succeeded);
+      expect(r.stderr.includes("cli-oauth-expired")).toBe(!succeeded);
+      expect(f.calls.length > 0).toBe(succeeded);
+      expect(f.httpAuth.every((header) => header === `Bearer ${renewedToken}`)).toBe(true);
+      expect((await readFile(join(f.root, "auth.json"), "utf8")) === renewed.renewed).toBe(
+        succeeded,
+      );
+      expect(f.s3.object).toBe(succeeded ? renewed.renewed : remoteLogin);
+      expect(f.s3.requests.filter(({ method }) => method === "PUT")).toEqual(
+        succeeded
+          ? [{ method: "PUT", owner: credentialsAccount, ifMatch: '"v1"', encryption: "AES256" }]
+          : [],
+      );
     } finally {
       await f.cleanup();
     }

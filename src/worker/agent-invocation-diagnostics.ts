@@ -324,6 +324,7 @@ export class AgentInvocationDiagnostics {
   private readonly invocationId = randomUUID();
   private readonly secrets = new Set<string>();
   private redactionAvailable = true;
+  private credentialHome: string | undefined;
 
   private constructor(context: InvocationDiagnosticContext) {
     this.context = context;
@@ -349,10 +350,22 @@ export class AgentInvocationDiagnostics {
       }
     }
 
-    const home =
+    diagnostic.credentialHome =
       context.credentialHome ??
       environment.CODEX_HOME ??
       (environment.HOME ? join(environment.HOME, ".codex") : undefined);
+
+    await diagnostic.collectCredentialHome();
+
+    return diagnostic;
+  }
+
+  /**
+   * Codex CLI renews its login in place during a turn, so the cache is read at
+   * start and again before persistence; both generations are redacted.
+   */
+  private async collectCredentialHome(): Promise<void> {
+    const home = this.credentialHome;
 
     if (home) {
       try {
@@ -378,7 +391,7 @@ export class AgentInvocationDiagnostics {
           }
 
           const auth: unknown = JSON.parse(buffer.subarray(0, bytesRead).toString("utf8"));
-          diagnostic.collectAuth(auth);
+          this.collectAuth(auth);
         } finally {
           await file.close();
         }
@@ -386,21 +399,19 @@ export class AgentInvocationDiagnostics {
         // A genuinely absent file has no credentials to learn. Unsafe, invalid or
         // unreadable auth fails closed: no text retained, but metadata still works.
         if (!hasCode(error, "ENOENT")) {
-          diagnostic.redactionAvailable = false;
+          this.redactionAvailable = false;
         } else {
           try {
             await lstat(join(home, "auth.json"));
-            diagnostic.redactionAvailable = false; // dangling symlink
+            this.redactionAvailable = false; // dangling symlink
           } catch (missing) {
             if (!hasCode(missing, "ENOENT")) {
-              diagnostic.redactionAvailable = false;
+              this.redactionAvailable = false;
             }
           }
         }
       }
     }
-
-    return diagnostic;
   }
 
   private collect(value: string): void {
@@ -482,6 +493,7 @@ export class AgentInvocationDiagnostics {
 
   async finish(outcome: InvocationOutcome): Promise<void> {
     try {
+      await this.collectCredentialHome();
       await this.persist(outcome);
     } catch {
       // An unsafe/unwritable target has no safe reporting channel. Do not log its
