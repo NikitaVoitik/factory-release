@@ -164,6 +164,7 @@ class QaAppRuntimeContract(unittest.TestCase):
         read = self.as_agent("import sys; print(open(sys.argv[1]).read())", profile)
         self.assertEqual(read.returncode, 0)
         self.assertIn("NEXT_PUBLIC_API_URL=/api/proxy", read.stdout)
+        self.assertIn("NEXT_PUBLIC_REACT_SCAN_DISABLED=true", read.stdout)
         self.assertIn("BACKEND_URL=https://api.staging.example.com", read.stdout)
         self.assertIn("NEXT_PUBLIC_APP_URL=http://localhost:43871", read.stdout)
         self.assertNotIn(self.secret, read.stdout)

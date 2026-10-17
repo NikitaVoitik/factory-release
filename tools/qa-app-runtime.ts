@@ -439,6 +439,8 @@ function clientProfile(
     NEXT_PUBLIC_BACKEND_URL: apiUrl,
     NEXT_PUBLIC_API_URL: "/api/proxy",
     NEXT_PUBLIC_APP_URL: webUrl,
+    // React Scan's non-production overlay intercepts pointer input in QA browsers.
+    NEXT_PUBLIC_REACT_SCAN_DISABLED: "true",
   };
 }
 
