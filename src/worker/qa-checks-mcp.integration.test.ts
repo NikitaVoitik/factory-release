@@ -303,7 +303,7 @@ test("serialized calls reject invalid transitions and authored fields without jo
 
   expect((await call(c, "complete_check", complete())).result?.isError).toBe(true);
   expect(await journal()).toBe("");
-  receipt(await call(c, "start_check", start()));
+  receipt(await call(c, "start_check", start("check", "http")));
   const unchanged = await journal();
 
   const invalid = [
@@ -332,7 +332,7 @@ test("serialized calls reject invalid transitions and authored fields without jo
 
   const [completed, reuse] = await Promise.all([
     call(c, "complete_check", complete()),
-    call(c, "start_check", start()),
+    call(c, "start_check", start("check", "http")),
   ]);
 
   receipt(completed);
@@ -340,11 +340,26 @@ test("serialized calls reject invalid transitions and authored fields without jo
   const finalized = await journal();
   expect((await call(c, "complete_check", complete())).result?.isError).toBe(true);
   expect(await journal()).toBe(finalized);
-  receipt(await call(c, "start_check", start("new")));
+  receipt(await call(c, "start_check", start("new", "http")));
   receipt(await call(c, "complete_check", { ...complete("new"), status: "failed" }));
-  receipt(await call(c, "start_check", start("blocked")));
+  receipt(await call(c, "start_check", start("blocked", "http")));
   receipt(await call(c, "complete_check", { ...complete("blocked"), status: "blocked" }));
 });
+
+test.each(["passed", "failed", "blocked"])(
+  "command %s completion without evidence is refused and the check stays open",
+  async (status) => {
+    const c = client();
+    receipt(await call(c, "start_check", start()));
+    const previous = await journal();
+    const refused = await call(c, "complete_check", { ...complete(), status });
+    expect(refused.result?.isError).toBe(true);
+    expect(refused.result?.content?.[0]?.text).toContain("command_evidence_required");
+    expect(await journal()).toBe(previous);
+    await writeFile(join(root, "capture.log"), "setup output\n");
+    receipt(await call(c, "complete_check", { ...complete("check", ["capture.log"]), status }));
+  },
+);
 
 test("restart recovers exact active state preserving previous timestamps/events", async () => {
   const first = client();

@@ -114,7 +114,7 @@ const TOOLS = [
   {
     name: "complete_check",
     description:
-      "Complete the active check after action/capture. Browser and HTTP evidence is runner-owned. For command evidence supply fresh nonempty relative log files; Factory freezes their current bytes and returns the saved evidence paths.",
+      "Complete the active check after action/capture. Browser and HTTP evidence is runner-owned. Command checks, including setup, require evidence: supply fresh nonempty relative log files; Factory freezes their current bytes and returns the saved evidence paths.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -462,6 +462,11 @@ class Journal {
     this.validate(event);
 
     if (event.event === "check_completed") {
+      // The evidence package requires a command log; refuse now while the check can still attach one.
+      if (this.active?.method === "command" && event.evidence.length === 0) {
+        fail("command_evidence_required");
+      }
+
       try {
         await this.evidence(event.evidence);
 
