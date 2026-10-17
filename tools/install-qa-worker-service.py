@@ -58,7 +58,7 @@ directory. The installer publishes all code/config/vendor files behind the same
 installation fence; it does not start a QA or app service. Agent-selected commands
 receive a fixed app profile in isolated app containers; the native agent sees only
 the sanitized client env. Local-backend runs get fresh pgvector PostgreSQL and
-two Redis caches; the agent still chooses migrations, seeds, builds and startup.
+one shared Redis; the agent still chooses migrations, seeds, builds and startup.
 Do not add the worker to the docker group. Stop/reconcile before maintenance.
 There is no separate warm/one-shot lifecycle. Failure never acknowledges cleanup.
 systemctl stop is emergency process termination, NOT verified cleanup. Never

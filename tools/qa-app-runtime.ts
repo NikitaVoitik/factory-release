@@ -702,8 +702,7 @@ async function prepare(request: PrepareRequest): Promise<RuntimeResult> {
 
     if (request.backend === "local") {
       const postgres = "qa-pg-" + id,
-        redis = "qa-redis-" + id,
-        parserRedis = "qa-parser-redis-" + id;
+        redis = "qa-redis-" + id;
 
       const password = randomBytes(32).toString("hex");
       current().secrets.push(password);
@@ -729,7 +728,6 @@ async function prepare(request: PrepareRequest): Promise<RuntimeResult> {
         },
       );
       await create(redis, IMAGES.redis, {});
-      await create(parserRedis, IMAGES.redis, {});
       await ready(postgres, [
         "psql",
         "-U",
@@ -742,8 +740,7 @@ async function prepare(request: PrepareRequest): Promise<RuntimeResult> {
         "CREATE EXTENSION IF NOT EXISTS vector",
       ]);
       await ready(redis, ["redis-cli", "ping"]);
-      await ready(parserRedis, ["redis-cli", "ping"]);
-      dependencies = ["postgres", "redis", "parser-redis"];
+      dependencies = ["postgres", "redis"];
       await mountedProfile("server", {
         ...bases.server,
         DB_HOST: postgres,
@@ -766,7 +763,8 @@ async function prepare(request: PrepareRequest): Promise<RuntimeResult> {
       });
       await mountedProfile("parser", {
         ...bases.parser,
-        REDIS_HOST: parserRedis,
+        // The server enqueues parser-transcribe on its Redis; the parser must read it there.
+        REDIS_HOST: redis,
         REDIS_PORT: "6379",
         REDIS_PASSWORD: "",
         REDIS_MAIN_SERVICE_HOST: redis,

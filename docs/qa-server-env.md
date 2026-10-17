@@ -88,11 +88,11 @@ this does not prove that a particular live S3 object has been published.
 
 ## Per-invocation application runtime
 
-| Selected setup                  | Client profile                           | Factory dependencies                                  |
-| ------------------------------- | ---------------------------------------- | ----------------------------------------------------- |
-| Staging frontend and backend    | No local env or app                      | None                                                  |
-| Local frontend, staging backend | Same-origin `/api/proxy`, staging API    | None                                                  |
-| Local frontend and backend      | Same-origin proxy to the isolated server | PostgreSQL 17 with pgvector, main Redis, parser Redis |
+| Selected setup                  | Client profile                           | Factory dependencies                                               |
+| ------------------------------- | ---------------------------------------- | ------------------------------------------------------------------ |
+| Staging frontend and backend    | No local env or app                      | None                                                               |
+| Local frontend, staging backend | Same-origin `/api/proxy`, staging API    | None                                                               |
+| Local frontend and backend      | Same-origin proxy to the isolated server | PostgreSQL 17 with pgvector, one Redis shared by server and parser |
 
 The client app container has a 6 GiB memory budget; other app containers retain
 3 GiB. Budget these together with the native worker, browser and local dependency
@@ -117,9 +117,10 @@ each app container. Docker socket access stays with the root helper.
 Local DB host/user/name/password, SSL settings, Redis hosts/ports/passwords,
 server port, client/server URLs and cookie domain are Factory-owned overrides.
 They replace downloaded staging settings before both build and runtime. The
-parser receives its own Redis plus the server's Redis for shared jobs. PostgreSQL
-uses a fresh volume and `CREATE EXTENSION vector`; both Redis caches must answer
-before the helper admits commands. `DB_SYNC=false`: the agent chooses and runs
+parser's `REDIS_HOST` and `REDIS_MAIN_SERVICE_HOST` both point at the server's
+Redis: the server enqueues `parser-transcribe` there and reads parser results
+from it. PostgreSQL uses a fresh volume and `CREATE EXTENSION vector`; Redis must
+answer before the helper admits commands. `DB_SYNC=false`: the agent chooses and runs
 the candidate's migrations and seeds. There is no staging database copy or
 automatic entitlement/auth bypass.
 

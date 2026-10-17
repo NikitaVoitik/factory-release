@@ -224,7 +224,7 @@ console.log('worker-handoff-and-release-verified');
 
     def test_local_services_override_staging_and_are_private_then_cleaned_up(self):
         receipt = self.prepare("local")
-        self.assertEqual(set(receipt["dependencies"]), {"postgres", "redis", "parser-redis"})
+        self.assertEqual(set(receipt["dependencies"]), {"postgres", "redis"})
         read = self.as_agent("import sys; open(sys.argv[1]).read()", self.workspace / "server/.env")
         self.assertNotEqual(read.returncode, 0)
         for repo in ("server", "parser"):
@@ -281,14 +281,14 @@ function get(host, port) {
  if (!process.versions.node.startsWith('24.')) process.exit(45);
  const local = await get(process.env.REDIS_HOST,process.env.REDIS_PORT);
  const main = await get(process.env.REDIS_MAIN_SERVICE_HOST,process.env.REDIS_MAIN_SERVICE_PORT);
- if (local !== '$-1\r\n' || main !== '$8\r\nisolated\r\n') process.exit(46);
- console.log('parser-cache-isolation-verified');
+ if (local !== '$8\r\nisolated\r\n' || main !== '$8\r\nisolated\r\n') process.exit(46);
+ console.log('parser-shares-server-cache-verified');
 })().catch(()=>process.exit(47));
 """,
         ])
         self.assertTrue(parser["ok"])
         self.assertEqual(parser["result"]["exitCode"], 0)
-        self.assertIn("parser-cache-isolation-verified", parser["result"]["output"])
+        self.assertIn("parser-shares-server-cache-verified", parser["result"]["output"])
         other_env = self.request(action="run", runId=self.run_id, repository="client", command=[
             "node", "-e", "process.stdout.write(require('fs').readFileSync('/workspace/server/.env','utf8'))",
         ])
