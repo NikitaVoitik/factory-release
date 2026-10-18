@@ -2,7 +2,9 @@
 
 Failure inventory: metadata fails to enable both download keys, stale credential
 keys survive disabled metadata, unsafe origins reach preparation, or refusal
-prints credential-bearing input. Host identity and external commands are mocked;
+prints credential-bearing input; an optional control panel env is not installed
+privately, survives removal of its S3 object, or is installed with a management
+token that differs from the coordinator's runtime.env. Host identity and external commands are mocked;
 metadata parsing, env parsing, merging, and configuration publication are real.
 """
 
@@ -13,6 +15,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import stat
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -25,6 +28,7 @@ ORIGIN = "https://synthetic-evidence.s3.eu-west-1.amazonaws.com"
 BUCKET_KEY = "FACTORY_QA_EVIDENCE_DOWNLOAD_BUCKET"
 ORIGIN_KEY = "FACTORY_QA_EVIDENCE_DOWNLOAD_ORIGIN"
 SYNTHETIC_SECRET = "synthetic-secret-not-a-credential"
+PANEL_TOKEN = "synthetic-management-token-not-a-credential"
 
 
 def metadata():
@@ -51,7 +55,7 @@ class CoordinatorPreparationContracts(unittest.TestCase):
     def write_metadata(self, item):
         self.resources.write_text(json.dumps({"factory_runtime_resources": {"value": item}}))
 
-    def prepare_runtime(self, item):
+    def prepare_runtime(self, item, panel_token=None, runtime_token=PANEL_TOKEN):
         self.write_metadata(item)
         base = self.root / "factory"
         base.mkdir(mode=0o700, exist_ok=True)
@@ -90,9 +94,21 @@ class CoordinatorPreparationContracts(unittest.TestCase):
                     "FACTORY_CODEX_CLOUD_BASE_BRANCH=main\n"
                     f"SYNTHETIC_TOKEN={SYNTHETIC_SECRET}\n"
                     f"{BUCKET_KEY}=stale-bucket\n{ORIGIN_KEY}=https://stale.invalid\n"
+                    f"FACTORY_CONTROL_PLANE_TOKEN={runtime_token}\n"
+                    "FACTORY_CONTROL_PLANE_PORT=4000\n"
                 )
                 staged.chmod(0o600)
-                return json.dumps({"tls_directory": str(tls)})
+                receipt = {"tls_directory": str(tls)}
+                if "--control-panel-env" in arguments:
+                    panel = Path(arguments[arguments.index("--control-panel-env") + 1])
+                    self.assertEqual(panel.parent, staged.parent)
+                    receipt["control_panel_env"] = None
+                    if panel_token is not None:
+                        panel.write_text(f"FACTORY_UI_URL=https://factory.example.test\n"
+                                         f"FACTORY_CONTROL_PLANE_TOKEN={panel_token}\n")
+                        panel.chmod(0o600)
+                        receipt["control_panel_env"] = str(panel)
+                return json.dumps(receipt)
             raise AssertionError("Unexpected host command")
 
         output = io.StringIO()
@@ -111,7 +127,10 @@ class CoordinatorPreparationContracts(unittest.TestCase):
         ):
             prepare.main()
         self.assertNotIn(SYNTHETIC_SECRET, output.getvalue())
-        self.assertEqual(json.loads(output.getvalue())["status"], "prepared-not-deployed")
+        self.assertNotIn(PANEL_TOKEN, output.getvalue())
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["status"], "prepared-not-deployed")
+        self.panel_status = result["control_panel"]
         return dict(line.split("=", 1) for line in (base / "runtime.env").read_text().splitlines())
 
     def test_preparation_enables_metadata_pair_and_reruns_remove_stale_delivery(self):
@@ -128,6 +147,24 @@ class CoordinatorPreparationContracts(unittest.TestCase):
                 self.assertNotIn(BUCKET_KEY, settings)
                 self.assertNotIn(ORIGIN_KEY, settings)
                 self.assertEqual(settings["FACTORY_QA_EVIDENCE_BUCKET"], "synthetic-evidence")
+
+    def test_optional_control_panel_env_is_private_token_matched_and_removable(self):
+        panel = self.root / "factory" / "control-panel.env"
+        self.prepare_runtime(metadata(), panel_token=PANEL_TOKEN)
+        self.assertEqual(self.panel_status, "configured")
+        self.assertIn(f"FACTORY_CONTROL_PLANE_TOKEN={PANEL_TOKEN}", panel.read_text())
+        self.assertEqual(stat.S_IMODE(panel.stat().st_mode), 0o600)
+        settings = self.prepare_runtime(metadata(), panel_token=PANEL_TOKEN)
+        # deploy-host.sh owns the listener address; runtime.env keeps only the shared token.
+        self.assertEqual(settings["FACTORY_CONTROL_PLANE_TOKEN"], PANEL_TOKEN)
+        self.assertNotIn("FACTORY_CONTROL_PLANE_PORT", settings)
+        with self.assertRaises(prepare.Refusal) as refused:
+            self.prepare_runtime(metadata(), panel_token=PANEL_TOKEN, runtime_token="other-token")
+        self.assertEqual(str(refused.exception), "control-panel-token-mismatch")
+        self.assertIn(PANEL_TOKEN, panel.read_text())
+        self.prepare_runtime(metadata())
+        self.assertEqual(self.panel_status, "not-configured")
+        self.assertFalse(panel.exists())
 
     def test_plan_refuses_unsafe_origin_without_echo_or_provider_access(self):
         for origin in (

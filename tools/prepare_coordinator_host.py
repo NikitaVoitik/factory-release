@@ -331,6 +331,7 @@ def main():
             "worker_origin": configuration["worker_origin"],
             "runtime_env": str(base / "runtime.env"),
             "mounts": str(base / "mounts.conf"),
+            "control_panel_env": str(base / "control-panel.env") + " (optional S3 object)",
             "image": args.image,
             "requires": "inactive coordinator, prepared volume, image-user AWS role access",
         }))
@@ -419,6 +420,7 @@ def main():
         root_managed_tool(helper.with_name("private_tls.py"))
         with tempfile.TemporaryDirectory(prefix=".prepare-", dir=base) as staging:
             staged_env = Path(staging) / "runtime.env"
+            staged_panel = Path(staging) / "control-panel.env"
             receipt = json.loads(run([
                 sys.executable, str(helper), "download",
                 "--account-id", configuration["account_id"],
@@ -427,8 +429,20 @@ def main():
                 "--codex-dir", str(base / "codex"), "--github-dir", str(base / "github"),
                 "--runtime-user", "1000", "--tls-dir", str(base / "tls"),
                 "--tls-hostname", hostname,
+                "--control-panel-env", str(staged_panel),
             ], environment, timeout=180))
             settings = docker_environment(regular_file(staged_env, private=True))
+            # Optional console: absent object means not configured (and any old copy goes).
+            panel = None
+            if receipt.get("control_panel_env") is not None:
+                require(receipt["control_panel_env"] == str(staged_panel), "control-panel-receipt")
+                panel = regular_file(staged_panel, private=True)
+                tokens = [line.partition("=")[2] for line in panel.splitlines()
+                          if line.startswith("FACTORY_CONTROL_PLANE_TOKEN=")]
+                require(
+                    len(tokens) == 1 and settings.get("FACTORY_CONTROL_PLANE_TOKEN") == tokens[0],
+                    "control-panel-token-mismatch",
+                )
         tls = Path(receipt["tls_directory"])
         require(
             tls.parent == base / "tls"
@@ -436,6 +450,9 @@ def main():
             "tls-install-receipt",
         )
         settings.pop("FACTORY_CODEX_NEW_CLOUD_EXECUTABLE", None)
+        # deploy-host.sh owns the control-plane listener address (published to host loopback).
+        settings.pop("FACTORY_CONTROL_PLANE_HOST", None)
+        settings.pop("FACTORY_CONTROL_PLANE_PORT", None)
         settings.update({
             "FACTORY_EXECUTION_MODE": "codex-cloud-ec2",
             "FACTORY_CODEX_CLOUD_BACKEND": "codex-new-cloud",
@@ -481,7 +498,16 @@ def main():
             "".join(name + "=" + value + "\n" for name, value in sorted(settings.items())),
             mount_configuration(base, tls),
         )
-    print(json.dumps({"status": "prepared-not-deployed", "worker_origin": configuration["worker_origin"]}))
+        panel_path = base / "control-panel.env"
+        if panel is not None:
+            atomic_private(panel_path, panel)
+        elif panel_path.exists() or panel_path.is_symlink():
+            panel_path.unlink()
+            sync_directory(base)
+    print(json.dumps({
+        "status": "prepared-not-deployed", "worker_origin": configuration["worker_origin"],
+        "control_panel": "configured" if panel is not None else "not-configured",
+    }))
 
 
 if __name__ == "__main__":

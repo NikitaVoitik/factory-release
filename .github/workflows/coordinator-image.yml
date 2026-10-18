@@ -106,10 +106,11 @@ jobs:
           node-version: 22.21.1
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter factory-client exec playwright install --with-deps chromium
       - run: pnpm check
   container-validation:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -129,6 +130,10 @@ jobs:
         run: python3 -B -m unittest discover -s tools -p 'test_release_tools.py'
       - name: Verify private QA env installation and Unix permissions
         run: sudo python3 -B -m unittest discover -s tools -p 'test_qa_env.py'
+      - name: Verify coordinator preparation and the optional control panel env
+        run: |
+          python3 -B -m unittest discover -s tools -p 'test_prepare_coordinator_host.py'
+          sudo python3 -B -m unittest discover -s tools -p 'test_control_panel_env.py'
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - name: Build coordinator image

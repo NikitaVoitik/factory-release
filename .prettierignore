@@ -23,3 +23,7 @@ reports/
 test-results/
 tools/oxlint/anti-slop/
 workers/
+
+.next/
+.vercel/
+next-env.d.ts

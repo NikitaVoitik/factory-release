@@ -28,7 +28,12 @@ test("deployment plan and rejected mutable images never contact SSM", async ({
   ];
 
   const plan = await execute(process.execPath, [...args, image, "--plan"], { env });
-  expect(JSON.parse(plan.stdout)).toMatchObject({ plan: true, image, mode: "first-install" });
+  expect(JSON.parse(plan.stdout)).toMatchObject({
+    plan: true,
+    image,
+    mode: "first-install",
+    controlPanelConfig: "/etc/factory/control-panel.env",
+  });
 
   const restoreArgs = args.map((argument) =>
     argument === "--first-install" ? "--restore-host" : argument,

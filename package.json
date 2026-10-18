@@ -9,13 +9,13 @@
     "node": ">=22.12"
   },
   "scripts": {
-    "check": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test:coverage",
+    "check": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test:coverage && pnpm --filter factory-client check",
     "factory": "node src/cli/main.ts",
     "factory:server": "node src/api/main.ts",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "lint": "oxlint --deny-warnings .",
-    "lint:fix": "oxlint --fix .",
+    "lint": "oxlint --disable-nested-config --deny-warnings . && pnpm --filter factory-client lint",
+    "lint:fix": "oxlint --disable-nested-config --fix . && pnpm --filter factory-client lint:fix",
     "prepare": "lefthook install",
     "report": "playwright show-report",
     "test": "vitest run",
@@ -29,7 +29,10 @@
     "test:e2e:web": "playwright test --project=web-chromium",
     "test:mutation": "stryker run",
     "test:watch": "vitest",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && pnpm --filter factory-client typecheck",
+    "client": "pnpm --filter factory-client dev",
+    "client:check": "pnpm --filter factory-client check",
+    "client:demo:backend": "node tools/control-plane-demo.ts"
   },
   "dependencies": {
     "@aws-sdk/client-ec2": "3.1140.0",

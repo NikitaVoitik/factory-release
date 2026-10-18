@@ -1,0 +1,11 @@
+.next/
+.vercel/
+.stryker-tmp/
+blob-report/
+coverage/
+next-env.d.ts
+node_modules/
+playwright-report/
+reports/
+test-results/
+*.tsbuildinfo

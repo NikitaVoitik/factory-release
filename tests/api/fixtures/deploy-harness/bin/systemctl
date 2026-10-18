@@ -21,6 +21,8 @@ case "$1" in
   stop)
     docker stop --time 10 factory-coordinator >/dev/null 2>&1 || true
     docker rm factory-coordinator >/dev/null 2>&1 || true
+    # Mirrors the unit's ExecStopPost: the panel and its TLS front stop with the service.
+    docker rm -f factory-control-panel factory-control-panel-tls >/dev/null 2>&1 || true
     ;;
   daemon-reload|enable|reset-failed) ;;
   *) exit 1;;

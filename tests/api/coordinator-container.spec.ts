@@ -114,6 +114,23 @@ test("a versioned coordinator image retains SQLite tasks across container replac
 
     expect(safeDefault).toBe("yes");
 
+    // The same digest carries the control panel's standalone server, outside the coordinator
+    // runtime: /app keeps only the root production dependencies, never Next.js.
+    expect(
+      await docker(
+        "run",
+        "--rm",
+        "--platform",
+        "linux/amd64",
+        "--network",
+        "none",
+        image,
+        "sh",
+        "-c",
+        "test -f /opt/factory-control-panel/client/server.js && test -d /opt/factory-control-panel/client/.next/static && test ! -e /app/node_modules/next && test ! -e /app/client && echo packaged",
+      ),
+    ).toBe("packaged");
+
     // Packaging is an offline image-user contract, independent of operator authentication.
     const runtimeTools = v.parse(
       v.object({

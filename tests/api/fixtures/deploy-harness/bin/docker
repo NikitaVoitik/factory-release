@@ -2,8 +2,12 @@
 set -euo pipefail
 args=()
 for arg in "$@"; do
+  # Bind sources are host paths: map Caddy's state before the SQLite volume prefix.
+  arg="${arg//source=\/var\/lib\/factory-caddy/source=$PROOF_CADDY_SOURCE}"
   arg="${arg//source=\/var\/lib\/factory/source=$PROOF_DATA_SOURCE}"
   [[ "$arg" != factory-coordinator ]] || arg="$PROOF_COORDINATOR"
+  [[ "$arg" != factory-control-panel ]] || arg="$PROOF_COORDINATOR-panel"
+  [[ "$arg" != factory-control-panel-tls ]] || arg="$PROOF_COORDINATOR-panel-tls"
   [[ "$arg" != 127.0.0.1:3210:3210 ]] || arg=127.0.0.1::3210
   args+=("$arg")
 done

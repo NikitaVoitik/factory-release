@@ -232,6 +232,13 @@ requires the EC2 session worker. See [startup validation](src/api/main.ts),
   [Read-only deployment metadata](docs/qa-deployments.md) describes the optional
   `--qa-deployments` tools, private provider configuration and automatic staging
   source checks. Missing or changing required source blocks candidate signoff.
+- **Control panel (optional):** the operator console in [client/](client/README.md) ships in
+  the coordinator image and runs on the coordinator host at `https://factory.example.com`
+  behind Caddy when `/etc/factory/control-panel.env` exists (installed from the
+  `coordinator/control-panel.env` credential object). The coordinator needs the matching
+  `FACTORY_CONTROL_PLANE_TOKEN` in its runtime env; its authenticated control-plane API listens
+  on loopback port 3213 only. See [control panel deployment](docs/control-panel.md) for the
+  container layout, env keys, DNS/security-group prerequisites and verification.
 
 [.env.example](.env.example) lists common settings. The complete validation lives in
 [API startup](src/api/main.ts), [configuration values](src/config-values.ts),

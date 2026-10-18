@@ -38,6 +38,14 @@ needs read:packages) for the root QA app helper's per-run npm auth to private
 file; the shared EC2 role is not an isolation boundary against agents fetching S3.
 operator-env/factory.env is a backup only; runtime roles are denied that prefix.
 
+coordinator/control-panel.env is the optional operator console's Docker env file
+(exactly the CONTROL_PANEL_KEYS below, loopback API origin, no other settings). The
+coordinator download installs it root:root 0600 only when --control-panel-env is
+given. A missing object means "panel not configured": nothing is installed and an
+existing local copy is removed. The coordinator role has no s3:ListBucket, so S3
+reports a missing key as AccessDenied; both NoSuchKey and AccessDenied are treated
+as absence, while any other failure still fails the download.
+
 Every downloaded payload is validated before local replacement. Replacement is
 atomic per file, NOT across a set: stop runtimes before changing credentials/TLS.
 No secret payload, subprocess stderr, provider response or source path is logged.
@@ -68,8 +76,19 @@ OBJECTS = (
     "codex/auth.json", "github/token", "coordinator/runtime.env",
     "worker/codex-config.toml", "worker/playwright-secrets.env", "worker/deployments.json",
     "worker/runtime.env", "tls/coordinator.crt", "tls/coordinator.key", "tls/ca.crt",
-    "operator-env/factory.env",
+    "operator-env/factory.env", "coordinator/control-panel.env",
 ) + QA_ENV_OBJECTS
+CONTROL_PANEL_OBJECT = "coordinator/control-panel.env"
+CONTROL_PANEL_KEYS = frozenset({
+    "FACTORY_UI_URL", "FACTORY_UI_GOOGLE_CLIENT_ID", "FACTORY_UI_GOOGLE_CLIENT_SECRET",
+    "FACTORY_UI_SESSION_SECRET", "FACTORY_API_ORIGIN", "FACTORY_CONTROL_PLANE_TOKEN",
+})
+# The panel runs on the coordinator host and reaches the control plane over loopback.
+CONTROL_PANEL_API_ORIGIN = "http://127.0.0.1:3213"
+# deploy-host.sh re-validates with the same value alphabet before starting the panel.
+CONTROL_PANEL_VALUE = r"[A-Za-z0-9_.:/+=~-]+"
+CONTROL_PANEL_SECRET = r"[A-Za-z0-9_.~+/=-]{32,512}"
+ABSENT_OBJECT = re.compile(rb"An error occurred \((?:NoSuchKey|AccessDenied|404|403)\)")
 QA_ENV_DIRECTORY = Path("/etc/factory-private/qa-env")
 QA_PACKAGES_TOKEN = "github-packages.token"
 QA_DEPLOYMENT_FILE = Path("/etc/factory-private/deployment-metadata/deployments.json")
@@ -94,17 +113,26 @@ def require(condition, message):
         raise CredentialError(message)
 
 
-def run(command, *, limit=LIMIT, allowed_returncodes=(0,)):
-    """Keep all child output private; bound time and the output we read."""
-    with tempfile.TemporaryFile(dir=temporary_root()) as output:
+def run(command, *, limit=LIMIT, allowed_returncodes=(0,), absent=False):
+    """Keep all child output private; bound time and the output we read.
+
+    With absent=True a provider "missing/denied object" error returns None. Only the
+    fixed AWS error code is matched; the error text is never displayed or stored.
+    """
+    root = temporary_root()
+    with tempfile.TemporaryFile(dir=root) as output, tempfile.TemporaryFile(dir=root) as errors:
         try:
             result = subprocess.run(
                 command, stdin=subprocess.DEVNULL, stdout=output,
-                stderr=subprocess.DEVNULL, timeout=60, check=False,
+                stderr=errors if absent else subprocess.DEVNULL, timeout=60, check=False,
                 env={**os.environ, "AWS_PAGER": "", "AWS_CLI_AUTO_PROMPT": "off"},
             )
         except (OSError, subprocess.TimeoutExpired):
             raise CredentialError("Required host tool failed or timed out.") from None
+        if absent and result.returncode not in allowed_returncodes:
+            errors.seek(0)
+            if ABSENT_OBJECT.search(errors.read(4096)):
+                return None
         require(result.returncode in allowed_returncodes, "Provider/tool operation failed; check access and renew credentials if expired.")
         require(output.tell() <= limit, "Provider/tool output exceeded the size limit.")
         output.seek(0)
@@ -226,6 +254,34 @@ def validate_playwright_secrets(text):
             "Playwright secrets require both named staging QA values.")
 
 
+def validate_control_panel(text):
+    """Docker env-file data for the panel container only; never shell code."""
+    require(all(ord(char) >= 32 or char == "\n" for char in text), "Control panel env contains unsupported control characters.")
+    settings = {}
+    for line in text.split("\n"):
+        if not line or line.startswith("#"):
+            continue
+        match = re.fullmatch(r"([A-Z][A-Z0-9_]*)=(" + CONTROL_PANEL_VALUE + ")", line)
+        require(match is not None, "Control panel env must use KEY=value lines without quotes, spaces or indentation.")
+        name, value = match.groups()
+        require(name in CONTROL_PANEL_KEYS or name == "FACTORY_UI_DEMO", "Control panel env contains an unsupported setting.")
+        require(name not in settings, "Control panel env contains duplicate keys.")
+        settings[name] = value
+    require(CONTROL_PANEL_KEYS <= set(settings), "Control panel env is missing required settings.")
+    require(settings.get("FACTORY_UI_DEMO", "0") == "0", "Control panel preview sign-in must stay disabled.")
+    require(settings["FACTORY_API_ORIGIN"] == CONTROL_PANEL_API_ORIGIN, "Control panel API origin must be " + CONTROL_PANEL_API_ORIGIN + ".")
+    require(re.fullmatch(r"https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+", settings["FACTORY_UI_URL"]) is not None,
+            "Control panel URL must be a bare https:// hostname origin.")
+    require(re.fullmatch(r"[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com", settings["FACTORY_UI_GOOGLE_CLIENT_ID"]) is not None,
+            "Control panel Google client ID format is invalid.")
+    require(re.fullmatch(r"[A-Za-z0-9_-]{16,256}", settings["FACTORY_UI_GOOGLE_CLIENT_SECRET"]) is not None,
+            "Control panel Google client secret format is invalid.")
+    for name in ("FACTORY_UI_SESSION_SECRET", "FACTORY_CONTROL_PLANE_TOKEN"):
+        require(re.fullmatch(CONTROL_PANEL_SECRET, settings[name]) is not None, "Control panel secrets need 32-512 URL/base64-safe characters.")
+    require(settings["FACTORY_UI_SESSION_SECRET"] != settings["FACTORY_CONTROL_PLANE_TOKEN"], "Control panel session secret must differ from the management token.")
+    return settings
+
+
 def validate_deployments(text):
     value = json.loads(text)
     require(isinstance(value, dict) and set(value) <= {"vercelToken", "renderToken", "targets"}, "Invalid deployment configuration.")
@@ -300,6 +356,8 @@ def validate(key, data, *, consumer=None):
             pass
         elif key == "worker/playwright-secrets.env":
             validate_playwright_secrets(text)
+        elif key == CONTROL_PANEL_OBJECT:
+            validate_control_panel(text)
         elif key.endswith("/runtime.env"):
             require(all(ord(char) >= 32 or char in "\r\n" for char in text)
                     and "\r" not in text.replace("\r\n", ""), "Runtime env contains unsupported control characters.")
@@ -325,11 +383,11 @@ def validate(key, data, *, consumer=None):
     return data
 
 
-def aws(args, *command, allowed_returncodes=(0,)):
+def aws(args, *command, allowed_returncodes=(0,), absent=False):
     options = ["aws", "--region", args.region, "--no-cli-pager", "--output", "json"]
     if args.profile:
         options += ["--profile", args.profile]
-    return run([*options, *command], allowed_returncodes=allowed_returncodes)
+    return run([*options, *command], allowed_returncodes=allowed_returncodes, absent=absent)
 
 
 def check_target(args):
@@ -455,6 +513,18 @@ def install(path, data, uid, gid, mode, *, dir_uid, dir_gid, dir_mode, preserve_
                 pass
 
 
+def remove_private(path):
+    """Unconfigure an optional file: unlink a regular file or stray symlink, never follow it."""
+    with directory(path.parent) as parent:
+        try:
+            current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        require(stat.S_ISREG(current.st_mode) or stat.S_ISLNK(current.st_mode), "Optional credential destination must be a file.")
+        os.unlink(path.name, dir_fd=parent)
+        os.fsync(parent)
+
+
 def download(args):
     require(os.geteuid() == 0, "Credential downloads require root for private runtime-user installation.")
     uid, gid = runtime_identity(args.runtime_user)
@@ -462,6 +532,8 @@ def download(args):
     qa_deployments = getattr(args, "qa_deployments", False)
     require(not qa_deployments or args.consumer == "worker", "Deployment credentials are worker-only downloads.")
     require(not qa_env or args.consumer == "worker", "QA envs are worker-only downloads.")
+    control_panel = getattr(args, "control_panel_env", None)
+    require(not control_panel or args.consumer == "coordinator", "The control panel env is a coordinator-only download.")
     paths = [private_path(value) for value in (args.runtime_env, args.codex_dir, args.github_dir, args.tls_dir)]
     if args.consumer == "worker":
         paths.append(paths[0].parent / "playwright-secrets.env")
@@ -470,6 +542,9 @@ def download(args):
         paths.append(QA_ENV_DIRECTORY / QA_PACKAGES_TOKEN)
     if qa_deployments:
         paths.append(QA_DEPLOYMENT_FILE)
+    if control_panel:
+        control_panel = private_path(control_panel)
+        paths.append(control_panel)
     require(all(a != b and a not in b.parents and b not in a.parents
                 for i, a in enumerate(paths) for b in paths[i + 1:]), "Credential destination paths must be separate, nonoverlapping locations.")
     require(args.tls_dir == "/etc/factory/tls", "TLS installation is pinned to /etc/factory/tls.")
@@ -497,6 +572,14 @@ def download(args):
             aws(args, "s3api", "get-object", "--bucket", args.bucket, "--key", key,
                 "--expected-bucket-owner", args.account_id, "--range", f"bytes=0-{LIMIT}", str(target))
             payloads[key] = validate(key, read_private(str(target)), consumer=args.consumer)
+        panel_payload = None
+        if control_panel:
+            target = Path(temp) / "control-panel"
+            fetched = aws(args, "s3api", "get-object", "--bucket", args.bucket, "--key", CONTROL_PANEL_OBJECT,
+                          "--expected-bucket-owner", args.account_id, "--range", f"bytes=0-{LIMIT}", str(target),
+                          absent=True)
+            if fetched is not None:
+                panel_payload = validate(CONTROL_PANEL_OBJECT, read_private(str(target)))
         bundle = stage_tls(Path(temp), payloads)
         if args.consumer == "coordinator":
             tls_receipt = tls_tool("install-coordinator", "--bundle", str(bundle), "--hostname", args.tls_hostname)
@@ -529,9 +612,15 @@ def download(args):
             install(paths[4], payloads["worker/playwright-secrets.env"], uid, gid, 0o600, dir_uid=0, dir_gid=0, dir_mode=0o700, preserve_parent=True)
         hosts = ("github.com:\n    oauth_token: " + json.dumps(token) + "\n    git_protocol: https\n").encode()
         install(github / "hosts.yml", hosts, uid, gid, 0o600, dir_uid=uid, dir_gid=gid, dir_mode=0o700)
+        if panel_payload is not None:
+            # Root-only: deploy-host.sh hands it to the panel container as --env-file.
+            install(control_panel, panel_payload, 0, 0, 0o600, dir_uid=0, dir_gid=0, dir_mode=0o700, preserve_parent=True)
+        elif control_panel:
+            remove_private(control_panel)
     print(json.dumps({
         "consumer": args.consumer, "runtime_env": str(env), "codex_dir": str(codex),
         "github_dir": str(github), "tls_directory": tls_directory,
+        **({"control_panel_env": str(control_panel) if panel_payload is not None else None} if control_panel else {}),
     }))
 
 
@@ -577,6 +666,7 @@ def main():
             child.add_argument("--tls-ca-sha256", help="Worker trust pin, delivered out-of-band; never derive it from the download")
             child.add_argument("--runtime-user", required=True)
             child.add_argument("--qa-deployments", action="store_true", help="Install worker/deployments.json root-only for the deployment metadata helper; worker consumer only.")
+            child.add_argument("--control-panel-env", help="Coordinator only: install optional coordinator/control-panel.env here root-only 0600; an absent object removes this file and leaves the panel unconfigured.")
             child.add_argument("--qa-envs", action="store_true", help="Also install the four product QA envs and the QA app GitHub Packages token (from github/token) root-only; worker consumer only. Missing/invalid objects fail startup.")
         else:
             child.add_argument("--repository", choices=QA_REPOSITORIES, default="server")

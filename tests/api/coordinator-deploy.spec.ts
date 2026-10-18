@@ -28,13 +28,16 @@ test("factory host command switches SQLite safely and restores only a pre-admiss
   request: _request,
 }, testInfo) => {
   test.skip(process.env.FACTORY_DEPLOY_SMOKE !== "1", "Opt in to isolated Docker socket harness");
-  test.setTimeout(15 * 60_000);
+  test.setTimeout(20 * 60_000);
   const id = randomUUID();
   const registry = `factory-deploy-registry-${id}`;
   const registryVolume = `factory-deploy-registry-data-${id}`;
   const harness = `factory-deploy-harness-${id}`;
   const coordinator = `factory-deploy-coordinator-${id}`;
   const volume = `factory-deploy-data-${id}`;
+  const caddyVolume = `factory-deploy-caddy-${id}`;
+  const panel = `${coordinator}-panel`;
+  const panelTls = `${coordinator}-panel-tls`;
   const base = process.env.FACTORY_CONTAINER_IMAGE ?? `factory-deploy-base:${id}`;
   const harnessImage = `factory-deploy-harness:${id}`;
   const root = await mkdtemp(join(tmpdir(), "factory-deploy-"));
@@ -56,6 +59,7 @@ test("factory host command switches SQLite safely and restores only a pre-admiss
     restartResumeAcknowledgementLostFailsClosed: false,
     stageFlushFailurePreservedPausedAdmission: false,
     healthyStartupSerializedWithDeployment: false,
+    controlPanelLockstep: false,
   };
 
   try {
@@ -125,7 +129,17 @@ test("factory host command switches SQLite safely and restores only a pre-admiss
 
     const unhealthy = await publish("unhealthy", 'CMD ["node","-e","process.exit(1)"]');
     await docker("volume", "create", volume);
+    await docker("volume", "create", caddyVolume);
     const source = await docker("volume", "inspect", volume, "--format", "{{.Mountpoint}}");
+
+    const caddySource = await docker(
+      "volume",
+      "inspect",
+      caddyVolume,
+      "--format",
+      "{{.Mountpoint}}",
+    );
+
     await docker(
       "run",
       "-d",
@@ -135,8 +149,12 @@ test("factory host command switches SQLite safely and restores only a pre-admiss
       "/var/run/docker.sock:/var/run/docker.sock",
       "-v",
       `${volume}:/var/lib/factory`,
+      "-v",
+      `${caddyVolume}:/var/lib/factory-caddy`,
       "-e",
       `PROOF_DATA_SOURCE=${source}`,
+      "-e",
+      `PROOF_CADDY_SOURCE=${caddySource}`,
       "-e",
       `PROOF_COORDINATOR=${coordinator}`,
       harnessImage,
@@ -405,6 +423,173 @@ test("factory host command switches SQLite safely and restores only a pre-admiss
       )
       .toBe("false");
 
+    // The optional control panel: absent configuration starts nothing; a configured panel
+    // runs from the same digest on host loopback behind Caddy and stops with the service.
+    await expect(docker("inspect", panel)).rejects.toThrow();
+    await expect(docker("inspect", panelTls)).rejects.toThrow();
+    expect(await host("cat", "/etc/systemd/system/factory-coordinator.service")).toContain(
+      "ExecStopPost=-/usr/bin/docker rm -f factory-control-panel factory-control-panel-tls",
+    );
+    const managementToken = "synthetic-management-token-for-deploy-proof-123456";
+
+    const panelEnv = (token: string, extra = "") =>
+      host(
+        "sh",
+        "-c",
+        'printf "%s" "$1" > /etc/factory/control-panel.env && chmod 600 /etc/factory/control-panel.env',
+        "proof",
+        [
+          "FACTORY_UI_URL=https://factory.localhost",
+          "FACTORY_UI_GOOGLE_CLIENT_ID=123-synthetic.apps.googleusercontent.com",
+          "FACTORY_UI_GOOGLE_CLIENT_SECRET=GOCSPX-synthetic-client-secret",
+          "FACTORY_UI_SESSION_SECRET=synthetic-session-secret-for-deploy-proof-1234",
+          "FACTORY_API_ORIGIN=http://127.0.0.1:3213",
+          `FACTORY_CONTROL_PLANE_TOKEN=${token}`,
+          "FACTORY_UI_DEMO=0",
+          extra,
+        ].join("\n"),
+      );
+
+    await host(
+      "sh",
+      "-c",
+      `printf 'FACTORY_CONTROL_PLANE_TOKEN=${managementToken}\\n' >> /etc/factory/runtime.env`,
+    );
+
+    for (const [token, extra, mode] of [
+      [managementToken, "", "644"],
+      [managementToken, "NODE_OPTIONS=--require=/tmp/x.js", "600"],
+      [managementToken.replace("123456", "654321"), "", "600"],
+    ]) {
+      // eslint-disable-next-line no-await-in-loop -- each case rewrites the same host file
+      await panelEnv(token, extra);
+      // eslint-disable-next-line no-await-in-loop -- sequential host state
+      await host("chmod", mode, "/etc/factory/control-panel.env");
+      // eslint-disable-next-line no-await-in-loop -- refusal must precede any drain
+      await expect(deploy(next, "replace")).rejects.toThrow(
+        'FACTORY_DEPLOY={"status":"control-panel-configuration"}',
+      );
+    }
+
+    expect(await docker("inspect", coordinator, "--format", "{{.Config.Image}}")).toBe(next);
+    await panelEnv(managementToken);
+    await deploy(next, "replace");
+
+    const inspect = async (name: string) =>
+      v.parse(
+        v.object({
+          Config: v.object({ Image: v.string(), User: v.string(), Env: v.array(v.string()) }),
+          HostConfig: v.object({ NetworkMode: v.string() }),
+        }),
+        JSON.parse(await docker("inspect", name, "--format", "{{json .}}")),
+      );
+
+    const panelState = await inspect(panel);
+    expect(panelState.Config.Image).toBe(next);
+    expect(panelState.Config.User).toBe("1000:1000");
+    expect(panelState.HostConfig.NetworkMode).toBe("host");
+    expect(panelState.Config.Env).toContain("FACTORY_API_ORIGIN=http://127.0.0.1:3213");
+    expect(panelState.Config.Env.join("\n")).not.toContain("FACTORY_EXECUTION_MODE");
+    const tlsState = await inspect(panelTls);
+    expect(tlsState.Config.Image).toMatch(/^docker\.io\/library\/caddy@sha256:[0-9a-f]{64}$/u);
+    expect(tlsState.HostConfig.NetworkMode).toBe("host");
+
+    // Every probe exits on its own: an unread keep-alive response must never hang `docker run`.
+    const onHost = (script: string) =>
+      docker(
+        "run",
+        "--rm",
+        "--network",
+        "host",
+        next,
+        "node",
+        "--input-type=module",
+        "-e",
+        `try { ${script} } catch (error) { console.log(error.cause?.code ?? error.code ?? error.message) } finally { process.exit(0) }`,
+      );
+
+    const panelDiagnostics = async () => {
+      const lines: string[] = [];
+
+      for (const name of [panelTls, panel]) {
+        // eslint-disable-next-line no-await-in-loop -- bounded diagnostics for two containers
+        const state = await docker(
+          "inspect",
+          name,
+          "--format",
+          "{{.State.Status}} restarts={{.RestartCount}} exit={{.State.ExitCode}} error={{.State.Error}}",
+        ).catch((error: Error) => error.message);
+
+        // eslint-disable-next-line no-await-in-loop -- bounded diagnostics for two containers
+        const logs = await execute("docker", ["logs", "--tail", "80", name], {
+          timeout: 30_000,
+          maxBuffer: 8 * 1024 * 1024,
+        }).then(
+          (result) => result.stdout + result.stderr,
+          (error: Error) => error.message,
+        );
+
+        lines.push(`== ${name}: ${state}`, logs);
+      }
+
+      await testInfo.attach("control-panel-diagnostics", {
+        body: lines.join("\n"),
+        contentType: "text/plain",
+      });
+    };
+
+    try {
+      // Loopback HTTP to the panel, HTTPS through Caddy (internal CA for *.localhost), and the
+      // coordinator's loopback control plane requiring its own token.
+      await expect
+        .poll(
+          async () =>
+            onHost(
+              'const r=await fetch("http://127.0.0.1:3100/login",{signal:AbortSignal.timeout(5000)});console.log(r.status)',
+            ).catch(() => ""),
+          { timeout: 60_000 },
+        )
+        .toBe("200");
+      await expect
+        .poll(
+          async () =>
+            onHost(
+              'const {request}=await import("node:https");const r=await new Promise((ok,no)=>request({host:"127.0.0.1",port:443,path:"/login",servername:"factory.localhost",headers:{host:"factory.localhost"},rejectUnauthorized:false,agent:false,timeout:5000},ok).on("timeout",function(){this.destroy(new Error("timeout"))}).on("error",no).end());r.destroy();console.log(r.statusCode)',
+            ).catch(() => ""),
+          { timeout: 90_000 },
+        )
+        .toBe("200");
+      expect(
+        await onHost(
+          `const a=await fetch("http://127.0.0.1:3213/control-plane/v1/snapshot");const b=await fetch("http://127.0.0.1:3213/control-plane/v1/snapshot",{headers:{authorization:"Bearer ${managementToken}"}});console.log(a.status,b.status)`,
+        ),
+      ).toBe("401 200");
+    } catch (error) {
+      await panelDiagnostics();
+      throw error;
+    }
+
+    await host("systemctl", "stop", "factory-coordinator.service");
+    await expect(docker("inspect", panel)).rejects.toThrow();
+    await expect(docker("inspect", panelTls)).rejects.toThrow();
+    await host("systemctl", "start", "factory-coordinator.service");
+    await expect
+      .poll(
+        async () =>
+          docker("inspect", panel, "--format", "{{.Config.Image}} {{.State.Running}}").catch(
+            () => "",
+          ),
+        { timeout: 60_000 },
+      )
+      .toBe(`${next} true`);
+
+    await host("rm", "/etc/factory/control-panel.env");
+    await startupSettled();
+    await deploy(next, "replace");
+    await expect(docker("inspect", panel)).rejects.toThrow();
+    await expect(docker("inspect", panelTls)).rejects.toThrow();
+    receipt.controlPanelLockstep = true;
+
     // Hold the healthy-start service at its last health gate while a replacement is submitted.
     await startupSettled();
     await docker("exec", harness, "mkfifo", "/tmp/health-release");
@@ -524,16 +709,19 @@ test("factory host command switches SQLite safely and restores only a pre-admiss
   } finally {
     const errors: string[] = [];
 
-    await docker("rm", "-f", coordinator, harness, registry).catch(() => undefined);
+    await docker("rm", "-f", coordinator, panel, panelTls, harness, registry).catch(
+      () => undefined,
+    );
 
     await docker("volume", "rm", volume).catch(() => undefined);
+    await docker("volume", "rm", caddyVolume).catch(() => undefined);
     await docker("volume", "rm", registryVolume).catch(() => undefined);
 
     await docker("image", "rm", ...images.toReversed()).catch(() => undefined);
     await rm(root, { recursive: true, force: true });
     const remaining = await docker("ps", "-a", "--format", "{{.Names}}");
 
-    for (const name of [coordinator, harness, registry]) {
+    for (const name of [coordinator, panel, panelTls, harness, registry]) {
       if (remaining.includes(name)) {
         errors.push(name);
       }
@@ -546,7 +734,7 @@ test("factory host command switches SQLite safely and restores only a pre-admiss
     ).split("\n");
 
     errors.push(
-      ...[volume, registryVolume].filter((name) => remainingVolumes.includes(name)),
+      ...[volume, caddyVolume, registryVolume].filter((name) => remainingVolumes.includes(name)),
       ...images.filter((image) => remainingImages.includes(image)),
     );
 

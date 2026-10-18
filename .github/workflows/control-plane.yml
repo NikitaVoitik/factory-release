@@ -1,0 +1,55 @@
+name: Factory control plane
+on:
+  pull_request:
+    paths:
+      [
+        "client/**",
+        "src/control-plane/**",
+        "src/api/main.ts",
+        "tools/control-plane-demo.ts",
+        "tools/oxlint/**",
+        "package.json",
+        "pnpm-lock.yaml",
+        "pnpm-workspace.yaml",
+        ".github/workflows/control-plane.yml",
+      ]
+  push:
+    branches: [main]
+    paths:
+      [
+        "client/**",
+        "src/control-plane/**",
+        "tools/control-plane-demo.ts",
+        "package.json",
+        "pnpm-lock.yaml",
+        "pnpm-workspace.yaml",
+        ".github/workflows/control-plane.yml",
+      ]
+permissions:
+  contents: read
+jobs:
+  console:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
+        with:
+          version: 11.0.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.21.1
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter factory-client exec playwright install --with-deps chromium
+      - run: pnpm client:check
+      - run: pnpm exec playwright test tests/api/control-plane.spec.ts --project=api --workers=1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: control-plane-evidence
+          path: |
+            client/playwright-report/
+            client/test-results/
+            test-results/
+          retention-days: 14

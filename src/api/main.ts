@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { S3Client } from "@aws-sdk/client-s3";
 import { config as loadDotenv } from "dotenv";
@@ -50,6 +51,8 @@ import { QaTurnWorkflow } from "../worker/qa-turn-workflow.ts";
 import { AgentTurnRunner } from "../worker/agent-turn-runner.ts";
 import { SlackTurnExecutor } from "../slack/turn-executor.ts";
 import { SlackTurnStatus } from "../slack/turn-status.ts";
+import { createControlPlaneHandler } from "../control-plane/handler.ts";
+import { controlAgents } from "../control-plane/agents.ts";
 
 loadDotenv({ quiet: true });
 
@@ -635,6 +638,69 @@ const deploymentServer =
         () => slackRouter?.stop(),
       );
 
+const controlPlaneToken = process.env.FACTORY_CONTROL_PLANE_TOKEN;
+
+const controlHandler = controlPlaneToken
+  ? createControlPlaneHandler({
+      database,
+      store,
+      drain,
+      token: controlPlaneToken,
+      agents: controlAgents,
+      connections: () => ({
+        slack: Boolean(slackConfig),
+        notion: Boolean(notion),
+        github: "Runtime credentials",
+        evidence: Boolean(qaEvidenceDownload),
+      }),
+      changed: stateChanged,
+      pause: () => slackRouter?.stop(),
+      resume: () => slackRouter?.start(),
+      notion,
+      syncEvidence: qaEvidenceDelivery ? () => qaEvidenceDelivery.sync() : undefined,
+    })
+  : undefined;
+
+// The operator API listens on loopback only. The control panel runs on the same host
+// and reaches it over loopback; workers and the worker HTTPS listener never route it.
+const controlServer = controlHandler
+  ? createServer((request, response) => {
+      void controlHandler(
+        request,
+        response,
+        new URL(request.url ?? "/", "http://control.local").pathname,
+      ).then((handled) => {
+        if (!handled) {
+          response.writeHead(404).end();
+        }
+
+        return null;
+      });
+    })
+  : undefined;
+
+const controlPort = Number(process.env.FACTORY_CONTROL_PLANE_PORT ?? 3213);
+
+if (controlServer && (!Number.isInteger(controlPort) || controlPort < 1 || controlPort > 65535)) {
+  throw new Error("Invalid control-plane port");
+}
+
+// Inside the deployed container this is 0.0.0.0, published only to host loopback.
+const controlHost = process.env.FACTORY_CONTROL_PLANE_HOST ?? "127.0.0.1";
+
+if (controlServer && controlHost !== "127.0.0.1" && controlHost !== "0.0.0.0") {
+  throw new Error("Control-plane host must be 127.0.0.1 or 0.0.0.0");
+}
+
+if (
+  controlServer &&
+  (controlPort === port || controlPort === deploymentPort || controlPort === workerHttpsPort)
+) {
+  throw new Error("Control-plane port must differ from the other Factory listeners");
+}
+
+controlServer?.listen(controlPort, controlHost);
+
 const workerHttpsServer =
   workerHttpsPort !== undefined && workerTlsCertPath && workerTlsKeyPath
     ? createWorkerHttpsServer(
@@ -685,6 +751,7 @@ server.once("close", () => {
   });
   runner?.stop();
   deploymentServer?.close();
+  controlServer?.close();
   workerHttpsServer?.close();
   sessionClient?.destroy();
   qaEvidenceClient?.destroy();

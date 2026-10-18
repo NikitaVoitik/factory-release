@@ -1,3 +1,6 @@
+packages:
+  - client
+
 allowBuilds:
   better-sqlite3: true
   lefthook: true

@@ -14,6 +14,14 @@ admission=0
 qa_backup=''
 qa_backup_ready=0
 qa_phase=preflight
+# Optional operator console: same image digest, its own private env file, behind Caddy.
+panel_env=/etc/factory/control-panel.env
+panel=factory-control-panel
+panel_tls=factory-control-panel-tls
+panel_host=''
+# Official caddy:2.11.7 multi-arch index. Certificates persist outside the SQLite volume.
+caddy_image=docker.io/library/caddy@sha256:685ae3d7c34d9b5f8caeddc5d14051db7bbd88ff1f5a2fa0c16bd8ca328fb7af
+caddy_root=/var/lib/factory-caddy
 
 receipt() { printf 'FACTORY_DEPLOY={"status":"%s"}\n' "$1"; }
 fail() { receipt "$1"; exit 1; }
@@ -51,7 +59,7 @@ worker_configuration() {
   address="${settings[FACTORY_WORKER_HTTPS_BIND_IP]:-}"
   if [[ "$configured" == 0 ]]; then return; fi
   [[ "$worker_port" =~ ^[1-9][0-9]{0,4}$ ]] || fail worker-https-port
-  (( worker_port <= 65535 && worker_port != 3210 && worker_port != 3211 )) || fail worker-https-port
+  (( worker_port <= 65535 && worker_port != 3210 && worker_port != 3211 && worker_port != 3213 )) || fail worker-https-port
   [[ "${settings[FACTORY_WORKER_HTTPS_HOST]:-127.0.0.1}" == 127.0.0.1 ||
      "${settings[FACTORY_WORKER_HTTPS_HOST]:-}" == 0.0.0.0 ]] || fail worker-https-host
   for value in "$worker_cert" "$worker_key"; do
@@ -163,6 +171,67 @@ preflight() {
     tls_mount_file "$worker_cert"
     tls_mount_file "$worker_key"
   fi
+}
+# Absent file: panel not configured (status 0, empty host). Present: a private Docker
+# env file with only the panel's keys, loopback API origin, and the coordinator's token.
+panel_configuration() {
+  local line name value token='' url secret key
+  declare -A settings=()
+  panel_host=''
+  [[ -e "$panel_env" || -L "$panel_env" ]] || return 0
+  private_file "$panel_env" || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -n "$line" && "$line" != \#* ]] || continue
+    name="${line%%=*}"
+    value="${line#*=}"
+    case "$name" in
+      FACTORY_UI_URL|FACTORY_UI_GOOGLE_CLIENT_ID|FACTORY_UI_GOOGLE_CLIENT_SECRET|FACTORY_UI_SESSION_SECRET|FACTORY_API_ORIGIN|FACTORY_CONTROL_PLANE_TOKEN|FACTORY_UI_DEMO) ;;
+      *) return 1 ;;
+    esac
+    [[ "$line" == *=* && -z "${settings[$name]+present}" && "$value" =~ ^[A-Za-z0-9_.:/+=~-]+$ ]] || return 1
+    settings["$name"]="$value"
+  done < "$panel_env"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ "$line" == FACTORY_CONTROL_PLANE_TOKEN=* ]] || continue
+    [[ -z "$token" ]] || return 1
+    token="${line#*=}"
+  done < /etc/factory/runtime.env
+  url="${settings[FACTORY_UI_URL]:-}"
+  secret="${settings[FACTORY_UI_SESSION_SECRET]:-}"
+  key="${settings[FACTORY_CONTROL_PLANE_TOKEN]:-}"
+  [[ "${settings[FACTORY_API_ORIGIN]:-}" == http://127.0.0.1:3213 &&
+     "${settings[FACTORY_UI_DEMO]:-0}" == 0 &&
+     -n "${settings[FACTORY_UI_GOOGLE_CLIENT_ID]:-}" &&
+     -n "${settings[FACTORY_UI_GOOGLE_CLIENT_SECRET]:-}" &&
+     ${#secret} -ge 32 && ${#key} -ge 32 && "$secret" != "$key" && "$token" == "$key" ]] || return 1
+  [[ "$url" =~ ^https://([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+)$ ]] || return 1
+  panel_host="${BASH_REMATCH[1]}"
+}
+stop_panel() { docker rm -f "$panel" "$panel_tls" >/dev/null || true; }
+panel_image() {
+  docker run --rm --network none --platform linux/amd64 "$1" test -f /opt/factory-control-panel/client/server.js
+}
+# Host networking: the panel binds 127.0.0.1:3100 and reaches the coordinator's
+# loopback-published control plane; only Caddy listens publicly (80/443).
+start_panel() {
+  stop_panel
+  [[ -n "$panel_host" ]] || return 0
+  panel_image "$1" &&
+    install -d -m 700 "$caddy_root" "$caddy_root/data" &&
+    printf '{\n\tadmin off\n\tpersist_config off\n}\n%s {\n\treverse_proxy 127.0.0.1:3100\n}\n' \
+      "$panel_host" > "$caddy_root/Caddyfile" &&
+    docker run -d --init --name "$panel" --platform linux/amd64 --restart on-failure:5 \
+      --network host --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
+      --env-file "$panel_env" -e NODE_ENV=production -e HOSTNAME=127.0.0.1 -e PORT=3100 \
+      -e NEXT_TELEMETRY_DISABLED=1 --workdir /opt/factory-control-panel/client \
+      "$1" node server.js >/dev/null &&
+    docker run -d --name "$panel_tls" --platform linux/amd64 --restart on-failure:5 \
+      --network host --cap-drop ALL --cap-add NET_BIND_SERVICE --security-opt no-new-privileges \
+      --read-only --tmpfs /config --tmpfs /tmp \
+      --mount "type=bind,source=$caddy_root/Caddyfile,target=/etc/caddy/Caddyfile,readonly" \
+      --mount "type=bind,source=$caddy_root/data,target=/data" "$caddy_image" >/dev/null
 }
 dependencies() {
   command -v docker >/dev/null || fail docker-missing
@@ -354,6 +423,7 @@ qa_recover() {
     }
   admission=1
   resume || { receipt qa-migration-rollback-resume-uncertain; exit 1; }
+  start_panel "$previous" || true
   receipt qa-migration-restored-previous-pre-resume
   exit 1
 }
@@ -411,6 +481,7 @@ qa_deploy() {
   admission=1
   qa_phase=resume
   resume
+  start_panel "$image" || { receipt healthy-control-panel-start-failed; exit 1; }
   receipt healthy
 }
 recover() {
@@ -427,6 +498,7 @@ recover() {
       systemctl start "$service"
       if wait_health; then
         resume || { receipt rollback-resume-uncertain; exit 1; }
+        start_panel "$previous" || true
         receipt restored-previous-pre-admission
         exit 1
       fi
@@ -443,6 +515,8 @@ case "${1:-}" in
     exec 9>&-
     preflight
     dependencies
+    # A broken panel file never blocks the coordinator; the panel just stays down.
+    panel_configuration || panel_host=''
     boot_stage="$(cat "$state/stage")"
     exec 9>/run/lock/factory-deployment.lock
     case "$boot_stage" in
@@ -476,16 +550,21 @@ case "${1:-}" in
       [[ "$(docker inspect --format '{{.State.Running}}' "$container")" == false ]] || fail existing-running-container
       docker rm "$container" >/dev/null
     fi
+    stop_panel
     docker run -d --init --name "$container" --platform linux/amd64 \
       --env-file /etc/factory/runtime.env "${mounts[@]}" \
       --mount type=bind,source=/var/lib/factory,target=/var/lib/factory \
       -e FACTORY_DATABASE_PATH=/var/lib/factory/factory.sqlite \
       -e FACTORY_HOST=0.0.0.0 -e FACTORY_PORT=3210 \
       -e FACTORY_DEPLOY_PORT=3211 -e FACTORY_START_DRAINED=1 \
-      -p 127.0.0.1:3210:3210 "${worker_publish[@]}" "${worker_env[@]}" "$selected" >/dev/null
+      -e FACTORY_CONTROL_PLANE_HOST=0.0.0.0 -e FACTORY_CONTROL_PLANE_PORT=3213 \
+      -p 127.0.0.1:3210:3210 -p 127.0.0.1:3213:3213 \
+      "${worker_publish[@]}" "${worker_env[@]}" "$selected" >/dev/null
     if [[ "$boot_stage" == healthy ]]; then
       wait_health || fail restart-health
       resume || fail restart-resume
+      # Admission is open; the deployer starts the panel itself after a verify-stage boot.
+      start_panel "$selected" || true
     fi
     # Only startup/admission owns the deployment lock, never the long-running Docker wait.
     exec 9>&-
@@ -502,6 +581,7 @@ case "${1:-}" in
     exec 9>/run/lock/factory-deployment.lock
     flock -n 9 || fail deployment-locked
     preflight
+    panel_configuration || fail control-panel-configuration
     if [[ "$mode" == first-install || "$mode" == restore-host ]]; then
       [[ ! -e "$state/selected" &&
          ! -e /etc/systemd/system/"$service" ]] || fail existing-installation
@@ -537,6 +617,10 @@ case "${1:-}" in
     docker --config "$auth" pull --platform linux/amd64 "$image" >/dev/null || fail image-pull
     [[ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" == linux/amd64 ]] || fail image-platform
     worker_tls_check "$image"
+    if [[ -n "$panel_host" ]]; then
+      panel_image "$image" || fail control-panel-image
+      docker pull --platform linux/amd64 "$caddy_image" >/dev/null || fail control-panel-tls-image-pull
+    fi
     candidate_migrations="$(image_check "$image")"
     [[ "$candidate_migrations" =~ ^[0-9a-f]{64}$ ]] || fail image-migrations
     if [[ "$mode" == restore-host ]]; then
@@ -588,6 +672,8 @@ StartLimitBurst=3
 Type=simple
 ExecStart=/usr/local/lib/factory/deploy-host.sh serve
 ExecStop=/usr/bin/docker stop --time 30 factory-coordinator
+# The control panel and its TLS front live and die with the coordinator.
+ExecStopPost=-/usr/bin/docker rm -f factory-control-panel factory-control-panel-tls
 # Node's default SIGTERM exit is 128 + 15; other failures remain failures.
 SuccessExitStatus=143
 Restart=always
@@ -612,6 +698,7 @@ UNIT
     # From here a lost response may mean work started. Never automatically image-rollback.
     admission=1
     resume
+    start_panel "$image" || { receipt healthy-control-panel-start-failed; exit 1; }
     receipt healthy
     ;;
   *) fail arguments ;;

@@ -43,10 +43,30 @@ FROM software-tools AS dependencies
 
 WORKDIR /app
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY client/package.json ./client/package.json
+# The coordinator runtime installs only the root package's production dependencies;
+# Next.js and the console's toolchain stay in the control-panel build stage.
 RUN node -e 'if (require("./package.json").packageManager !== "pnpm@" + require("child_process").execFileSync("pnpm", ["--version"], {encoding:"utf8"}).trim()) process.exit(1)' \
-    && pnpm install --prod --frozen-lockfile --ignore-scripts \
+    && pnpm --filter software-factory install --prod --frozen-lockfile --ignore-scripts \
     && pnpm rebuild better-sqlite3 \
     && node -e 'require("better-sqlite3")(":memory:").close()'
+
+# The control panel's traced standalone output is plain JavaScript (the build fails if
+# a native addon is traced), so build it on the native builder platform.
+FROM --platform=$BUILDPLATFORM node:22.21.1-bookworm-slim AS control-panel
+
+WORKDIR /build
+ENV NEXT_TELEMETRY_DISABLED=1
+RUN npm install --global --ignore-scripts --no-audit --no-fund pnpm@11.0.0 \
+    && npm cache clean --force
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY client/package.json ./client/package.json
+RUN pnpm install --frozen-lockfile --ignore-scripts
+COPY src/control-plane/contracts.ts ./src/control-plane/contracts.ts
+COPY client ./client
+RUN pnpm --filter factory-client build \
+    && test -f client/.next/standalone/client/server.js \
+    && test -z "$(find client/.next/standalone -name '*.node' -print -quit)"
 
 FROM software-tools
 
@@ -64,6 +84,8 @@ COPY --from=dependencies /app/node_modules ./node_modules
 COPY package.json ./
 COPY src ./src
 COPY agents ./agents
+# Same digest, separate container: deploy-host.sh runs the panel from here, never /app.
+COPY --from=control-panel --chown=0:0 /build/client/.next/standalone /opt/factory-control-panel
 
 # Mount a persistent volume here. Do not keep the authoritative DB in the image.
 RUN mkdir -p /var/lib/factory /home/node/.codex /home/node/.config/gh \

@@ -101,6 +101,8 @@ export async function runDeployCli(
         plan: true,
         runtimeConfig: "/etc/factory/runtime.env",
         mounts: "/etc/factory/mounts.conf",
+        // Optional: present means the panel and its Caddy TLS front run in lockstep.
+        controlPanelConfig: "/etc/factory/control-panel.env",
         service: "factory-coordinator.service",
         data: "/var/lib/factory",
         rollback: values["qa-idle-stop-migration"]
