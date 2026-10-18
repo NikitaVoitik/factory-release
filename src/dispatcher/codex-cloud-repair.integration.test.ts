@@ -267,11 +267,10 @@ process.stdout.write(JSON.stringify(endpoint.includes("?") ? [pr && pr.state ===
         JSON.stringify(
           repositories.map((repository, index) => ({
             html_url: `https://github.com/example-org/${repository}/pull/${100 + index}`,
-            body: "Factory task: repair-task",
             state: "open",
             user: { login: "NikitaVoitik" },
             head: {
-              ref: "feat/readable-repair-task",
+              ref: "feat/readable-repair-task-repairta",
               sha: "b".repeat(40),
               repo: { full_name: `example-org/${repository}` },
             },
@@ -281,7 +280,7 @@ process.stdout.write(JSON.stringify(endpoint.includes("?") ? [pr && pr.state ===
       );
     },
     diverged: () => writeFile(comparisonPath, JSON.stringify({ status: "diverged" })),
-    stablePublication(headSha: string, url?: string, owner = "repair-task") {
+    stablePublication(headSha: string, url?: string, ref?: string) {
       return writeFile(
         githubPath,
         JSON.stringify([
@@ -292,11 +291,10 @@ process.stdout.write(JSON.stringify(endpoint.includes("?") ? [pr && pr.state ===
               (repair && failure !== "closed"
                 ? refs[0].url
                 : "https://github.com/example-org/client/pull/99"),
-            body: "Factory task: " + owner,
             state: "open",
             head: {
               ...prs[0].head,
-              ref: repair ? refs[0].branch : "feat/readable-repair-task",
+              ref: ref ?? (repair ? refs[0].branch : "feat/readable-repair-task-repairta"),
               sha: headSha,
             },
           },
@@ -643,9 +641,9 @@ test("Cloud new tasks use a readable stable branch rather than an attempt UUID",
     }
 
     expect(f.store.getCloudSnapshot(result.attemptId)?.softwareBranch).toBe(
-      "feat/readable-repair-task",
+      "feat/readable-repair-task-repairta",
     );
-    expect((await f.prompts())[0]).toContain("feat/readable-repair-task");
+    expect((await f.prompts())[0]).toContain("feat/readable-repair-task-repairta");
   } finally {
     await f.cleanup();
   }
@@ -754,7 +752,7 @@ test("a same-task software retry keeps its readable branch without colliding wit
     }
 
     expect(f.store.getCloudSnapshot(second.attemptId)?.softwareBranch).toBe(
-      "feat/readable-repair-task",
+      "feat/readable-repair-task-repairta",
     );
     expect(await f.prompts()).toHaveLength(2);
   } finally {
@@ -809,28 +807,32 @@ test("imported QA failure without historical PRs still reaches submission", asyn
   }
 }, 30_000);
 
-test("short branch collisions cannot adopt another task's PR", async () => {
+test("a same-titled task's PR on its own branch is not adopted as this task's source", async () => {
   const f = await fixture(false);
 
   try {
-    await f.stablePublication("b".repeat(40), undefined, "another-task");
-    await expect(f.dispatch()).rejects.toThrow("Short branch already has an unrelated PR");
-    expect(await f.prompts()).toEqual([]);
+    await f.stablePublication("b".repeat(40), undefined, "feat/readable-repair-task-othertas");
+    const result = await f.dispatch();
+
+    if (result.type !== "started") {
+      throw new Error("No attempt");
+    }
+
+    expect(f.store.getCloudSnapshot(result.attemptId)?.softwareBranchHeads).toEqual([]);
+    expect((await f.prompts())[0]).toContain("feat/readable-repair-task-repairta");
   } finally {
     await f.cleanup();
   }
 }, 30_000);
 
-test("a task marker followed by attempt details still identifies the owning task", async () => {
+test("the Cloud prompt names the task branch and asks for no Factory task marker", async () => {
   const f = await fixture(false);
 
   try {
-    await f.stablePublication(
-      "b".repeat(40),
-      undefined,
-      "repair-task, task version 35, attempt c95a0ecc-5a4f-4b88-8a99-1ac55f3c1233",
-    );
     expect((await f.dispatch()).type).toBe("started");
+    const [prompt] = await f.prompts();
+    expect(prompt).toContain("use the branch feat/readable-repair-task-repairta exactly as given");
+    expect(prompt).not.toContain("Factory task:");
   } finally {
     await f.cleanup();
   }

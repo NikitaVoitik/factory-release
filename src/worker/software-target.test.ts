@@ -8,8 +8,9 @@ function request(
   pullRequests: LaunchRequest["task"]["pullRequests"] = [],
   title = "Pro AI",
   taskTypes: LaunchRequest["task"]["taskTypes"] = [],
+  externalId: string | null = "ECM-3200",
 ) {
-  return { task: { id: "a-long-task-uuid", title, pullRequests, taskTypes } };
+  return { task: { id: "a-long-task-uuid", title, pullRequests, taskTypes, externalId } };
 }
 
 const original = {
@@ -71,15 +72,29 @@ describe("software branch policy", () => {
     },
   );
   it.each([
-    ["Pro AI", [], "feat/pro-ai"],
-    ["", [], "feat/task"],
-    ["Allow API to be used only on Pro Agency", [], "feat/allow-api-to-be"],
-    ["Board access", ["Bug"], "fix/board-access"],
-    ["Fix API access", [], "fix/fix-api-access"],
-    ["Repair board access", [], "fix/repair-board-access"],
-    ["Refactor token storage", [], "refactor/refactor-token-storage"],
-  ] as const)("uses a short readable branch for new work: %s", (title, taskTypes, branch) => {
+    ["Pro AI", [], "feat/ecm-3200-pro-ai"],
+    ["", [], "feat/ecm-3200"],
+    ["[ECM-3200] Pro AI", [], "feat/ecm-3200-pro-ai"],
+    ["Allow API to be used only on Pro Agency", [], "feat/ecm-3200-allow-api-to-be"],
+    ["Board access", ["Bug"], "fix/ecm-3200-board-access"],
+    ["Fix API access", [], "fix/ecm-3200-fix-api-access"],
+    ["Repair board access", [], "fix/ecm-3200-repair-board-access"],
+    ["Refactor token storage", [], "refactor/ecm-3200-refactor-token-storage"],
+  ] as const)("names new work after its ticket and title: %s", (title, taskTypes, branch) => {
     expect(softwareTarget(request([], title, [...taskTypes])).branch).toBe(branch);
+  });
+  it("gives same-titled tasks distinct branches", () => {
+    const first = softwareTarget(request([], "Fix chat tools menu keyboard", [], "ECM-1"));
+    const second = softwareTarget(request([], "Fix chat tools menu scrolling", [], "ECM-2"));
+
+    expect(first.branch).toBe("fix/ecm-1-fix-chat-tools-menu");
+    expect(second.branch).toBe("fix/ecm-2-fix-chat-tools-menu");
+  });
+  it.each([
+    ["Pro AI", "feat/pro-ai-alongtas"],
+    ["", "feat/task-alongtas"],
+  ])("suffixes the task ID when there is no ticket: %s", (title, branch) => {
+    expect(softwareTarget(request([], title, [], null)).branch).toBe(branch);
   });
   it.each([
     "factory/already-reserved",

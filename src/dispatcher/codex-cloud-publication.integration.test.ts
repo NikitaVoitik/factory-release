@@ -111,7 +111,7 @@ process.stdout.write(JSON.stringify([entries[endpoint.split("/")[2]] ?? []]));
   }
 
   const attemptId = started.attemptId;
-  const branch = "feat/synthetic-delayed-publication";
+  const branch = "feat/synthetic-delayed-publication-publicat";
   const preflightReads = (await readFile(ghLog, "utf8")).split("\n").filter(Boolean).length;
 
   return {
@@ -135,7 +135,6 @@ process.stdout.write(JSON.stringify([entries[endpoint.split("/")[2]] ?? []]));
     validPr: () => ({
       html_url: "https://github.com/example-org/client/pull/51",
       state: "open",
-      body: "Factory task: publication",
       head: { ref: branch, sha: "a".repeat(40), repo: { full_name: "example-org/client" } },
       base: { repo: { full_name: "example-org/client" } },
     }),
@@ -194,7 +193,7 @@ test("ready absence remains fenced pending, restart keeps grace and cadence, lat
     expect(f.store.getTask("publication")?.pullRequests).toEqual([
       expect.objectContaining({
         repository: "client",
-        branch: "feat/synthetic-delayed-publication",
+        branch: "feat/synthetic-delayed-publication-publicat",
         url: "https://github.com/example-org/client/pull/51",
         published: true,
       }),

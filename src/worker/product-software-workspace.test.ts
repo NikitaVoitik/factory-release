@@ -47,7 +47,7 @@ describe("ProductSoftwareWorkspace", () => {
       expect(Object.keys(prepared.repositories)).toEqual(SOFTWARE_REPOSITORIES);
       expect(repositories.client.prepareRequests).toEqual([
         {
-          taskId: "change-products",
+          taskId: "change-products-task1",
           pullRequestBranch: "older-client",
           pullRequestUrl: "https://github.com/example-org/client/pull/41",
           createNewBranch: false,
@@ -55,7 +55,7 @@ describe("ProductSoftwareWorkspace", () => {
       ]);
       expect(repositories.server.prepareRequests).toEqual([
         {
-          taskId: "change-products",
+          taskId: "change-products-task1",
           pullRequestBranch: "original-server",
           pullRequestUrl: "https://github.com/example-org/server/pull/42",
           createNewBranch: false,

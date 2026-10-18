@@ -14,7 +14,6 @@ import { softwareRepositoryTarget, type SoftwareTarget } from "../worker/softwar
 const PR = v.object({
   html_url: v.string(),
   state: v.string(),
-  body: v.optional(v.nullable(v.string())),
   head: v.object({
     ref: v.string(),
     sha: v.optional(v.pipe(v.string(), v.regex(/^[0-9a-f]{40}$/u))),
@@ -127,7 +126,6 @@ async function readCloudBranchPublications(ghExecutable: string, target: Softwar
     branch: string;
     url: string;
     headSha?: string;
-    ownerTaskId?: string;
   }[] = [];
 
   for (const repository of SOFTWARE_REPOSITORIES) {
@@ -155,7 +153,6 @@ async function readCloudBranchPublications(ghExecutable: string, target: Softwar
         branch,
         url: normalizePullRequestUrl(repository, pr.html_url),
         headSha: pr.head.sha,
-        ownerTaskId: pr.body?.match(/^Factory task: ([^\s,;]+)/mu)?.[1],
       });
     }
   }
@@ -230,20 +227,6 @@ export async function verifiedCloudBranchHeads(
       });
     } else if (observed.url !== pr.html_url && pr.state === "open") {
       throw new Error("Cloud original publication identity disappeared or changed");
-    }
-  }
-
-  if (branch.taskId) {
-    for (const publication of current) {
-      if (branch.repositories.some((source) => source.repository === publication.repository)) {
-        continue;
-      }
-
-      if (publication.ownerTaskId !== branch.taskId) {
-        throw new Error(
-          "Short branch already has an unrelated PR; choose a distinct task title before dispatch",
-        );
-      }
     }
   }
 

@@ -15,7 +15,7 @@ test.each([false, true])(
     const root = await mkdtemp(join(tmpdir(), "factory-branch-callback-"));
     const db = openFactoryDatabase(join(root, "factory.sqlite"));
     const store = new TaskStore(db);
-    const branch = linked ? "feat/original-pro-ai" : "feat/pro-ai";
+    const branch = linked ? "feat/original-pro-ai" : "feat/pro-ai-task";
 
     const source = {
       repository: "server" as const,

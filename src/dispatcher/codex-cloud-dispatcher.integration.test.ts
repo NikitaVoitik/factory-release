@@ -395,7 +395,7 @@ process.stdout.write(JSON.stringify([entries[endpoint.split("/")[2]] ?? []]));
     }
 
     expect(restarted.getCloudAttempt(second.attemptId)?.status).toBe("submitted");
-    const branch = "feat/cross-repo-synthetic-task";
+    const branch = "feat/cross-repo-synthetic-task-confirme";
     await writeFile(
       listPath,
       JSON.stringify({
@@ -413,7 +413,6 @@ process.stdout.write(JSON.stringify([entries[endpoint.split("/")[2]] ?? []]));
 
     const pr = (repository: string, number: number) => ({
       html_url: `https://github.com/example-org/${repository}/pull/${number}`,
-      body: "Factory task: confirmed",
       state: "open",
       head: { ref: branch, sha: "a".repeat(40), repo: { full_name: `example-org/${repository}` } },
       base: { repo: { full_name: `example-org/${repository}` } },

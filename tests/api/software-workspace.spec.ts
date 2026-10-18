@@ -279,8 +279,8 @@ for (const scenario of ["new-work", "legacy-reservation"] as const) {
       );
 
       for (const [receipt, branch] of [
-        [firstProof, "feat/job-a"],
-        [secondProof, "feat/job-b"],
+        [firstProof, "feat/job-a-syntheti"],
+        [secondProof, "feat/job-b-syntheti"],
       ] as const) {
         expect(receipt).toEqual({
           ownDirectoryOnly: true,

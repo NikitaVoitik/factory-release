@@ -26,7 +26,7 @@ describe("GitHubSoftwarePublisher", () => {
       publications: [
         {
           repository: "client",
-          branch: "fix/repair-board",
+          branch: "fix/ecm-42-repair-board",
           url: "https://github.com/example-org/client/pull/7",
         },
       ],
@@ -40,7 +40,7 @@ describe("GitHubSoftwarePublisher", () => {
           "git -C /repos/client commit --no-verify --message task-1: Repair board",
         ),
         expect.stringContaining(
-          `git -C /repos/client push --set-upstream origin ${"a".repeat(40)}:refs/heads/fix/repair-board`,
+          `git -C /repos/client push --set-upstream origin ${"a".repeat(40)}:refs/heads/fix/ecm-42-repair-board`,
         ),
         expect.stringContaining("gh pr create --repo example-org/client"),
         expect.stringContaining("--base staging"),
@@ -235,7 +235,7 @@ class RecordingRunner implements OutputCommandRunner {
         ...verifiedPr(),
         html_url: `https://github.com/example-org/${repository}/pull/7`,
         head: {
-          ref: "fix/repair-board",
+          ref: "fix/ecm-42-repair-board",
           sha: this.outputs.head ?? "a".repeat(40),
           repo: { full_name: `example-org/${repository}` },
         },
@@ -252,7 +252,7 @@ class RecordingRunner implements OutputCommandRunner {
     }
 
     if (args.includes("symbolic-ref")) {
-      return "fix/repair-board";
+      return "fix/ecm-42-repair-board";
     }
 
     if (args.includes("get-url")) {
@@ -285,7 +285,7 @@ function repositoryName(args: readonly string[]): string {
 
 function changedRepository(
   name: ChangedSoftwareRepository["name"],
-  branch = "fix/repair-board",
+  branch = "fix/ecm-42-repair-board",
 ): ChangedSoftwareRepository {
   return {
     name,
@@ -324,7 +324,7 @@ function verifiedPr() {
     html_url: "https://github.com/example-org/client/pull/7",
     state: "open",
     head: {
-      ref: "fix/repair-board",
+      ref: "fix/ecm-42-repair-board",
       sha: "a".repeat(40),
       repo: { full_name: "example-org/client" },
     },

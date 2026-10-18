@@ -13,7 +13,10 @@ export interface SoftwareTarget {
 
 /** The last task-linked PR per repository owns its branch; old reservations retain their target. */
 export function softwareTarget(request: {
-  readonly task: Pick<LaunchRequest["task"], "id" | "title" | "pullRequests" | "taskTypes">;
+  readonly task: Pick<
+    LaunchRequest["task"],
+    "id" | "title" | "pullRequests" | "taskTypes" | "externalId"
+  >;
   readonly softwareBranch?: string;
 }): SoftwareTarget {
   if (request.softwareBranch?.startsWith("factory/")) {
@@ -21,6 +24,7 @@ export function softwareTarget(request: {
   }
 
   const title = request.task.title
+    .replace(/^\s*\[?ECM-[1-9]\d*\]?[\s:-]*/iu, "")
     .toLowerCase()
     .replace(/[^a-z0-9]+/gu, "-")
     .replace(/^-|-$/gu, "")
@@ -36,7 +40,20 @@ export function softwareTarget(request: {
       ? "fix"
       : "feat";
 
-  const branch = request.softwareBranch ?? `${prefix}/${title || "task"}`;
+  // The ticket ID keeps generated branches unique, so a branch identifies its task.
+  const ticket = request.task.externalId
+    ?.toLowerCase()
+    .replace(/[^a-z0-9]+/gu, "-")
+    .replace(/^-|-$/gu, "");
+
+  const name = ticket
+    ? [ticket, title].filter(Boolean).join("-")
+    : `${title || "task"}-${request.task.id
+        .replace(/[^a-z0-9]/giu, "")
+        .slice(0, 8)
+        .toLowerCase()}`;
+
+  const branch = request.softwareBranch ?? `${prefix}/${name}`;
 
   const repositories = SOFTWARE_REPOSITORIES.flatMap((repository) => {
     const references = request.task.pullRequests.filter((pr) => pr.repository === repository);
@@ -66,7 +83,7 @@ export function softwareRepositoryTarget(
 
 export function softwareTargetPrompt(target: SoftwareTarget): string[] {
   return [
-    `For repositories without a linked PR, use the short branch ${target.branch}. Do not append a task UUID.`,
+    `For repositories without a linked PR, use the branch ${target.branch} exactly as given.`,
     ...target.repositories.map(
       (pr) =>
         `Reuse ${pr.repository} branch ${pr.branch} from ${pr.pullRequestUrl}. If deleted, fetch its refs/pull/<number>/head and restore the same branch name before applying changes.`,
