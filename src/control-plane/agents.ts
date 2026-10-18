@@ -12,11 +12,6 @@ const roles = [
     label: "Quality assurance",
     description: "Tests candidates and publishes verified evidence.",
   },
-  {
-    name: "analyst",
-    label: "Analyst",
-    description: "Investigates requests and prepares implementation tasks.",
-  },
   { name: "jev", label: "Router", description: "Selects the right agent for Slack requests." },
 ];
 

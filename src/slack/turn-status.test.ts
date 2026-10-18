@@ -64,7 +64,7 @@ it("shares one placeholder when progress calls overlap", async () => {
     const status = new SlackTurnStatus({ client });
     await Promise.all([
       status.showProgress({ ...thread, agentName: null }),
-      status.showProgress({ ...thread, agentName: "analyst" }),
+      status.showProgress({ ...thread, agentName: "software" }),
     ]);
     await status.postReply({ ...thread, text: "Final answer" });
     expect(requests.map(({ method }) => method)).toEqual([
@@ -74,7 +74,7 @@ it("shares one placeholder when progress calls overlap", async () => {
     ]);
     expect(requests[1]?.fields).toMatchObject({
       ts: "1.001",
-      markdown_text: "⏳ **analyst** is working…",
+      markdown_text: "⏳ **software** is working…",
     });
     expect(requests[2]?.fields).toMatchObject({ ts: "1.001", markdown_text: "Final answer" });
   });
@@ -84,9 +84,9 @@ it("replaces choosing and named progress with the final answer, then posts fresh
   await withSlack(async (client, requests) => {
     const status = new SlackTurnStatus({ client });
     await status.showProgress({ ...thread, agentName: null });
-    await status.showProgress({ ...thread, agentName: "analyst" });
+    await status.showProgress({ ...thread, agentName: "software" });
     await status.postReply({ ...thread, text: "Final answer" });
-    await status.showProgress({ ...thread, agentName: "analyst" });
+    await status.showProgress({ ...thread, agentName: "software" });
     await status.postReply({ ...thread, text: "Continuation answer" });
     expect(requests).toMatchObject([
       {
@@ -102,7 +102,7 @@ it("replaces choosing and named progress with the final answer, then posts fresh
         fields: {
           channel: "C1",
           ts: "1.001",
-          markdown_text: "⏳ **analyst** is working…",
+          markdown_text: "⏳ **software** is working…",
         },
       },
       {
@@ -118,7 +118,7 @@ it("replaces choosing and named progress with the final answer, then posts fresh
         fields: {
           channel: "C1",
           thread_ts: "10.001",
-          markdown_text: "⏳ **analyst** is working…",
+          markdown_text: "⏳ **software** is working…",
         },
       },
       {
@@ -137,7 +137,7 @@ it("replaces choosing and named progress with the final answer, then posts fresh
   });
 });
 
-it.each([null, "analyst"])(
+it.each([null, "software"])(
   "replaces progress with a failure notice after selection/execution failure (%s)",
   async (agentName) => {
     await withSlack(async (client, requests) => {
@@ -160,7 +160,7 @@ it.each(["post", "update"])(
         await status.showProgress({ ...thread, agentName: null });
 
         // Selecting an agent must not re-post an uncertain initial placeholder.
-        await status.showProgress({ ...thread, agentName: "analyst" });
+        await status.showProgress({ ...thread, agentName: "software" });
 
         await status.postReply({ ...thread, text: "Final answer" });
         expect(errors).toHaveLength(1);
@@ -175,7 +175,7 @@ it.each(["post", "update"])(
       ({ method, fields }) =>
         failure === "post"
           ? method === "/chat.postMessage" && fields.markdown_text === "⏳ Choosing an agent…"
-          : method === "/chat.update" && fields.markdown_text === "⏳ **analyst** is working…",
+          : method === "/chat.update" && fields.markdown_text === "⏳ **software** is working…",
     );
   },
 );
@@ -184,7 +184,7 @@ it("rejects an uncertain final update without replay; a later failure notice is 
   await withSlack(
     async (client, requests) => {
       const status = new SlackTurnStatus({ client });
-      await status.showProgress({ ...thread, agentName: "analyst" });
+      await status.showProgress({ ...thread, agentName: "software" });
       await expect(status.postReply({ ...thread, text: "Final answer" })).rejects.toThrow(
         "internal_error",
       );
@@ -212,7 +212,7 @@ it("keeps placeholders separate by channel and thread, and delegates replies wit
     for (const target of threads) {
       // Order makes the fake Slack's assigned timestamp deterministic.
       // oxlint-disable-next-line eslint/no-await-in-loop
-      await status.showProgress({ ...target, agentName: "analyst" });
+      await status.showProgress({ ...target, agentName: "software" });
     }
 
     for (const [index, target] of threads.entries()) {

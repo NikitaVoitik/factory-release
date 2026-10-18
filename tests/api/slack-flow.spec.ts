@@ -150,7 +150,7 @@ test("Slack selects once, saves the real session boundary and resumes it after c
     await mkdir(codexHome);
     const codex = { executable, mcps: { enabled: [], disabled: [] } };
     await writeFile(
-      join(configs, "analyst.json"),
+      join(configs, "software.json"),
       JSON.stringify({
         instructions: "Investigate the request",
         codex: {
@@ -214,7 +214,7 @@ test("Slack selects once, saves the real session boundary and resumes it after c
     router.accept(initial);
     await router.drain();
     const binding = store.list()[0];
-    expect(binding.agentName).toBe("analyst");
+    expect(binding.agentName).toBe("software");
     expect(binding.sessionRef).toBeTruthy();
     const sessionRef = v.parse(v.string(), binding.sessionRef);
     expect(sessions.get(sessionRef)?.version).toBe(1);
@@ -311,7 +311,7 @@ process.stdin.on("end", () => {
     else fs.appendFileSync(session, JSON.stringify({type:"event_msg",payload:{message:"followup context"}}) + "\\n");
   }
   fs.appendFileSync(${JSON.stringify(tracePath)}, JSON.stringify({kind:selection?"selection":resume?"resume":"start",prompt}) + "\\n");
-  fs.writeFileSync(args[args.indexOf("--output-last-message")+1], selection ? '{"agent":"analyst"}' : resume ? "RESUMED_REPLY" : "FIRST_REPLY");
+  fs.writeFileSync(args[args.indexOf("--output-last-message")+1], selection ? '{"agent":"software"}' : resume ? "RESUMED_REPLY" : "FIRST_REPLY");
 });
 `;
 }

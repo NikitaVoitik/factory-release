@@ -94,9 +94,7 @@ the working status. The saved reply or failure notice replaces that same message
 so completed turns leave no extra progress messages. Existing `chat:write` permission
 is sufficient; no additional scopes or reactions are required.
 
-Only software and QA are shipped. Existing analyst conversations retain their old saved
-config snapshot; removing analyst does not convert them to software or trigger Jev on
-follow-ups. Start a new Slack thread to use the current role configurations.
+Only software and QA are shipped.
 
 Progress delivery is best-effort, with a five-second aborting request deadline. If a
 status post or update fails, execution continues and the final answer uses a separate

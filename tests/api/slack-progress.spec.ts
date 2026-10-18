@@ -130,11 +130,11 @@ test("Slack shows progress before completion and replaces it with the saved repl
     await firstPosted.promise;
     expect([...messages.values()][0]?.get("markdown_text")).toContain("Choosing an agent");
     expect(executionCalls).toBe(0);
-    selection.resolve("analyst");
+    selection.resolve("software");
     await workingUpdated.promise;
     await executing.promise;
     expect(messages.size).toBe(1);
-    expect([...messages.values()][0]?.get("markdown_text")).toContain("analyst");
+    expect([...messages.values()][0]?.get("markdown_text")).toContain("software");
     expect(threads.get(initial)?.incorporatedTs).toBeNull();
     firstTurn.resolve({ sessionRef: "saved-session", reply: "First saved answer" });
     await router.drain();
@@ -148,7 +148,7 @@ test("Slack shows progress before completion and replaces it with the saved repl
       text: "Follow up",
     });
     await followupPosted.promise;
-    expect([...messages.values()][1]?.get("markdown_text")).toContain("analyst");
+    expect([...messages.values()][1]?.get("markdown_text")).toContain("software");
     expect([...messages.values()][1]?.get("markdown_text")).toContain("is working");
     expect(selectionCalls).toBe(1);
     secondTurn.resolve({ sessionRef: "saved-session", reply: "Second saved answer" });
@@ -189,7 +189,7 @@ test("Slack shows progress before completion and replaces it with the saved repl
     });
   } finally {
     router?.stop();
-    selection.resolve("analyst");
+    selection.resolve("software");
     firstTurn.resolve({ sessionRef: "saved-session", reply: "Cleanup" });
     secondTurn.resolve({ sessionRef: "saved-session", reply: "Cleanup" });
     await router?.drain().catch(() => undefined);
@@ -249,7 +249,7 @@ test("a stalled progress request is aborted and does not prevent selection or ex
       selectAgent: async () => {
         selected = true;
 
-        return "analyst";
+        return "software";
       },
       executeTurn: async () => {
         executed = true;

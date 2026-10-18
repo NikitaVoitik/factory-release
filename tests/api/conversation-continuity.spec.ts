@@ -179,7 +179,7 @@ test("resumes the same Codex thread from S3 in a fresh private home", async ({
     await writeFile(join(sourceHome, "config.toml"), `# ${CONFIG_SENTINEL}\n`, { mode: 0o600 });
     await writeFile(executable, FAKE_CODEX, { mode: 0o700 });
     await chmod(executable, 0o700);
-    await writeFile(join(configRoot, "analyst.json"), JSON.stringify(config(executable)));
+    await writeFile(join(configRoot, "software.json"), JSON.stringify(config(executable)));
 
     const store = new ConversationStore(database);
 
@@ -194,14 +194,14 @@ test("resumes the same Codex thread from S3 in a fresh private home", async ({
       },
     );
 
-    const first = await runner.start("analyst", "Remember the first turn");
+    const first = await runner.start("software", "Remember the first turn");
     expect(first.reply).toBe("FIRST_TURN_OK");
     const original = store.get(first.conversationId);
     expect(original).toMatchObject({ threadId: THREAD_ID, version: 1, status: "idle" });
     expect(s3.objects.has(original?.snapshot.key ?? "")).toBe(true);
 
     // Existing conversations keep the original setup, not edits to the config file.
-    await writeFile(join(configRoot, "analyst.json"), "{");
+    await writeFile(join(configRoot, "software.json"), "{");
 
     const second = await runner.continue(first.conversationId, "Continue the work");
     expect(second.reply).toBe("SECOND_TURN_OK");
@@ -283,7 +283,7 @@ test("a separate authenticated worker resumes a coordinator-claimed conversation
     await mkdir(sourceHome);
     await writeFile(join(sourceHome, "auth.json"), AUTH_SENTINEL, { mode: 0o600 });
     await writeFile(executable, FAKE_CODEX, { mode: 0o700 });
-    await writeFile(join(configRoot, "analyst.json"), JSON.stringify(config(executable)));
+    await writeFile(join(configRoot, "software.json"), JSON.stringify(config(executable)));
 
     const store = new ConversationStore(database);
 
@@ -298,7 +298,7 @@ test("a separate authenticated worker resumes a coordinator-claimed conversation
       },
     );
 
-    const first = await starter.start("analyst", "Remember the first turn");
+    const first = await starter.start("software", "Remember the first turn");
     const before = store.get(first.conversationId);
     expect(before).toMatchObject({ version: 1, status: "idle" });
 
@@ -616,7 +616,7 @@ test("real Codex recalls a prior turn restored from S3 in a fresh home @live", a
     // into the fixture, and the S3 store uploads only the rollout JSONL.
     await symlink(authPath, join(sourceHome, "auth.json"));
     await writeFile(
-      join(configRoot, "analyst.json"),
+      join(configRoot, "software.json"),
       JSON.stringify(config(process.env.FACTORY_LIVE_CODEX_EXECUTABLE ?? "codex")),
     );
 
@@ -636,7 +636,7 @@ test("real Codex recalls a prior turn restored from S3 in a fresh home @live", a
     const marker = `MARKER-${randomUUID()}`;
 
     const first = await runner.start(
-      "analyst",
+      "software",
       `Remember this exact marker for the next turn: ${marker}. Reply READY and nothing else now.`,
     );
 
@@ -748,7 +748,7 @@ test("a missing S3 checkpoint blocks continuation instead of creating a new thre
       { ...process.env, FACTORY_AGENT_RUN_ROOT: join(root, "runs") },
     );
 
-    store.create(CONVERSATION_ID, "analyst", THREAD_ID, JSON.stringify(config(executable)), {
+    store.create(CONVERSATION_ID, "software", THREAD_ID, JSON.stringify(config(executable)), {
       key: `sessions/${CONVERSATION_ID}/v1/${THREAD_ID}-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.jsonl`,
       relativePath: `sessions/2026/09/27/rollout-2026-09-27T12-00-00-${THREAD_ID}.jsonl`,
       sha256: "0".repeat(64),
@@ -788,7 +788,7 @@ test("operator recovery requires an acknowledged version and preserves the last 
   };
 
   try {
-    store.create(CONVERSATION_ID, "analyst", THREAD_ID, JSON.stringify(config("codex")), snapshot);
+    store.create(CONVERSATION_ID, "software", THREAD_ID, JSON.stringify(config("codex")), snapshot);
     store.claim(CONVERSATION_ID, claimId);
     database.$client.close();
 

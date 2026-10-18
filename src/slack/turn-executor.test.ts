@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { SlackTurnExecutor } from "./turn-executor.ts";
 
 describe("Slack text transport", () => {
-  it.each(["analyst", "software", "qa"])(
+  it.each(["software", "qa"])(
     "passes %s the same text-turn contract, preserving authors and saved session",
     async (agentName) => {
       const calls: { agentName: string; sessionRef: string | null; message: string }[] = [];

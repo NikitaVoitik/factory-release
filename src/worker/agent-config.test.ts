@@ -18,7 +18,9 @@ async function configDirectory(): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), "factory-agent-config-"));
   directories.push(directory);
   await Promise.all(
-    ["analyst", "writer", "qa", "software", "reviewer"].map((name) => mkdir(join(directory, name))),
+    ["assistant", "writer", "qa", "software", "reviewer"].map((name) =>
+      mkdir(join(directory, name)),
+    ),
   );
 
   return directory;
@@ -45,7 +47,7 @@ it("loads the selected agent setup anew for each invocation", async () => {
   const directory = await configDirectory();
   const config = setup();
 
-  await writeFile(join(directory, "analyst/config.json"), JSON.stringify(config));
+  await writeFile(join(directory, "assistant/config.json"), JSON.stringify(config));
   await writeFile(
     join(directory, "writer/config.json"),
     JSON.stringify({
@@ -61,7 +63,7 @@ it("loads the selected agent setup anew for each invocation", async () => {
     }),
   );
 
-  const runningInvocation = await loadAgentConfig("analyst", directory);
+  const runningInvocation = await loadAgentConfig("assistant", directory);
   expect(runningInvocation.codex).toEqual(config.codex);
   expect(runningInvocation.workspace).toBe("scratch");
   expect(requireAgentInvocation(runningInvocation, "conversation")).toEqual({
@@ -72,23 +74,23 @@ it("loads the selected agent setup anew for each invocation", async () => {
 
   config.codex.model = "gpt-5.1";
   config.instructions = "Updated instructions.";
-  await writeFile(join(directory, "analyst/config.json"), JSON.stringify(config));
+  await writeFile(join(directory, "assistant/config.json"), JSON.stringify(config));
 
-  expect((await loadAgentConfig("analyst", directory)).codex.model).toBe("gpt-5.1");
+  expect((await loadAgentConfig("assistant", directory)).codex.model).toBe("gpt-5.1");
   expect(runningInvocation.codex.model).toBe("gpt-5");
   expect(runningInvocation.instructions).toBe("Independent assistant.");
 });
 
 it("validates a saved conversation setup independently of later file edits", async () => {
   const directory = await configDirectory();
-  await writeFile(join(directory, "analyst/config.json"), JSON.stringify(setup()));
-  const original = await loadAgentConfig("analyst", directory);
-  await writeFile(join(directory, "analyst/config.json"), "{");
+  await writeFile(join(directory, "assistant/config.json"), JSON.stringify(setup()));
+  const original = await loadAgentConfig("assistant", directory);
+  await writeFile(join(directory, "assistant/config.json"), "{");
 
-  expect(parseAgentConfigSnapshot("analyst", JSON.stringify(original))).toEqual(original);
+  expect(parseAgentConfigSnapshot("assistant", JSON.stringify(original))).toEqual(original);
   expect(() =>
     parseAgentConfigSnapshot(
-      "analyst",
+      "assistant",
       JSON.stringify({ ...original, invocations: { conversation: { completion: "github-pr" } } }),
     ),
   ).toThrow(/Invalid|Expected/u);

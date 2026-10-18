@@ -358,7 +358,7 @@ test("partial S3 configuration fails before transport; other roles retain their 
         FACTORY_GUIDANCE_S3_REGION: "",
       }),
     ).rejects.toThrow(/region/iu);
-    expect(await prepareAgentGuidance("analyst", "CUSTOM_ROLE", f.environment)).toBe("CUSTOM_ROLE");
+    expect(await prepareAgentGuidance("writer", "CUSTOM_ROLE", f.environment)).toBe("CUSTOM_ROLE");
     expect(f.requests).toEqual([]);
   } finally {
     await f.close();

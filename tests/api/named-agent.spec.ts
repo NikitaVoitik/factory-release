@@ -104,7 +104,7 @@ test("a second configured role completes a local message run without a second wo
 
     await Promise.all(
       [
-        ["analyst", "You are an analyst."],
+        ["software", "You are the software agent."],
         ["writer", "You are a writer."],
       ].map(async ([name, role]) => {
         await mkdir(join(configs, name));
@@ -127,12 +127,12 @@ test("a second configured role completes a local message run without a second wo
       FACTORY_NOTION_TOKEN: "do-not-pass",
     };
 
-    const first = await runCli(["agent", "run", "analyst", "--message-file", message], env);
+    const first = await runCli(["agent", "run", "software", "--message-file", message], env);
     const second = await runCli(["agent", "run", "writer", "--message-file", message], env);
 
     expect(first.code, first.stderr).toBe(0);
     expect(second.code, second.stderr).toBe(0);
-    expect(first.stdout).toContain("You are an analyst.");
+    expect(first.stdout).toContain("You are the software agent.");
     expect(second.stdout).toContain("You are a writer.");
     expect(first.stdout).toContain("What should we do?");
     expect(second.stdout).toContain("What should we do?");
@@ -140,7 +140,7 @@ test("a second configured role completes a local message run without a second wo
       "Do not commit, push, merge, open pull requests, or update Notion.",
     );
 
-    const invalidDeadline = await runCli(["agent", "run", "analyst", "--message-file", message], {
+    const invalidDeadline = await runCli(["agent", "run", "software", "--message-file", message], {
       ...env,
       FACTORY_AGENT_RUN_TIMEOUT_MS: "0",
     });
@@ -172,7 +172,7 @@ test("a second configured role completes a local message run without a second wo
 
     expect(new Set(proofs.map((proof) => proof.workspace)).size).toBe(2);
     await testInfo.attach("named-agent-run-receipt", {
-      body: JSON.stringify({ roles: ["analyst", "writer"], runCount: entries.length }),
+      body: JSON.stringify({ roles: ["software", "writer"], runCount: entries.length }),
       contentType: "application/json",
     });
   } finally {
@@ -223,7 +223,7 @@ test("an unsupported invocation or failed Codex exit cannot return a successful 
 
     await writeFile(
       join(configs, "qa/config.json"),
-      conversationConfig(fakeCodex, "Independent analyst."),
+      conversationConfig(fakeCodex, "Independent software agent."),
     );
     await writeFile(fakeCodex, "#!/bin/sh\nexit 3\n");
     await chmod(fakeCodex, 0o700);
@@ -256,9 +256,9 @@ test("deep private runs get isolated socket-safe temporary directories cleaned a
   const executable = join(root, "codex");
 
   try {
-    await mkdir(join(configs, "analyst"), { recursive: true });
+    await mkdir(join(configs, "software"), { recursive: true });
     await writeFile(
-      join(configs, "analyst/config.json"),
+      join(configs, "software/config.json"),
       conversationConfig(executable, "Be helpful."),
     );
     await writeFile(
@@ -312,7 +312,7 @@ process.stdin.on("end", () => {
         const message = join(root, `${scenario}.md`);
         await writeFile(message, scenario === "failure" ? "fail after socket" : "complete");
 
-        const result = await runCli(["agent", "run", "analyst", "--message-file", message], {
+        const result = await runCli(["agent", "run", "software", "--message-file", message], {
           ...process.env,
           TMPDIR: runs,
           FACTORY_AGENT_CONFIG_ROOT: configs,
@@ -388,15 +388,15 @@ process.stdin.resume();
 `;
 
   try {
-    await mkdir(join(configs, "analyst"), { recursive: true });
+    await mkdir(join(configs, "software"), { recursive: true });
     await writeFile(
-      join(configs, "analyst/config.json"),
+      join(configs, "software/config.json"),
       conversationConfig(executable, "Be helpful."),
     );
     await writeFile(executable, parentCode, { mode: 0o700 });
     await writeFile(message, "Do a small task");
 
-    const result = await runCli(["agent", "run", "analyst", "--message-file", message], {
+    const result = await runCli(["agent", "run", "software", "--message-file", message], {
       ...process.env,
       FACTORY_AGENT_CONFIG_ROOT: configs,
       FACTORY_AGENT_RUN_ROOT: runs,
