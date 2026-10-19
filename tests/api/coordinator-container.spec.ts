@@ -131,6 +131,32 @@ test("a versioned coordinator image retains SQLite tasks across container replac
       ),
     ).toBe("packaged");
 
+    // Every panel page and route in the source tree is compiled into the image. A broad
+    // build-context ignore for runtime `artifacts/` once dropped the public evidence route.
+    const sourceRoutes = (await execute("git", ["ls-files", "client/src/app"])).stdout
+      .split("\n")
+      .filter((file) => /\/(page\.tsx|route\.ts)$/u.test(file))
+      .map((file) => file.replace(/^client\/src\/app\//u, "").replace(/\.tsx?$/u, ".js"));
+
+    expect(sourceRoutes).toContain("evidence/[taskId]/[attemptId]/artifacts/[artifactId]/route.js");
+
+    const compiledRoutes = await docker(
+      "run",
+      "--rm",
+      "--platform",
+      "linux/amd64",
+      "--network",
+      "none",
+      image,
+      "sh",
+      "-c",
+      "cd /opt/factory-control-panel/client/.next/server/app && find . -name page.js -o -name route.js",
+    );
+
+    expect(compiledRoutes.split("\n").map((path) => path.replace(/^\.\//u, ""))).toEqual(
+      expect.arrayContaining(sourceRoutes),
+    );
+
     // Packaging is an offline image-user contract, independent of operator authentication.
     const runtimeTools = v.parse(
       v.object({

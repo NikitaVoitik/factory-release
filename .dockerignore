@@ -27,3 +27,7 @@ client/*.tsbuildinfo
 **/*.sqlite-*
 **/artifacts/**
 **/sessions/**
+# Panel source may reuse runtime directory names (the evidence `artifacts/` route).
+!client/src/**
+**/.env
+**/.env.*
