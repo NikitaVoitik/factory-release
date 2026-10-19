@@ -38,6 +38,16 @@ If a tool denies a lifecycle transition or capture, diagnose the denial and pres
 
 After browser checks and captures are complete, call `browser_close` and await its success before the final reply. Closing the browser flushes video and network recordings. If you perform further browser work, close it again when finished. Record a failed close as an evidence limitation.
 
+### Forcing hard-to-reach states
+
+Some states are too brief, rare or slow to observe naturally: a pending upload that finishes in a second, a Retry control that only appears after a failed reply, an error banner, or a modal that lifts after a documented timeout. Force them instead of blocking. In your own Playwright script or through the browser tools, you may delay, fail or replace browser requests (for example `page.route` with a delayed `route.continue()`, `route.abort()` or `route.fulfill()`), simulate going offline, throttle the network, or wait out a timeout the product documents. This is normal testing, not an integrity problem, when you record in `observed` what you forced and how. The forced condition is setup; the product's own reaction is the observation. Never use interception to supply the result under test, and keep shared staging services unchanged.
+
+### Before blocking a check
+
+A check may be completed as blocked only after you have tried the concrete routes available for reaching its state: the visible UI, a full role snapshot, page JavaScript through `browser_evaluate`, the shell on the worker, your own Playwright script, forcing the state as described above, and waiting out documented timeouts. In `observed`, list each route you tried and why it did not work. A scenario marked unavailable during planning is provisional: attempt it during execution before completing it as blocked.
+
+Before the final report, run a challenge pass over every blocked check. For each, propose alternative routes you have not tried, and try them under a new `checkId` that names the earlier check in `observed`. When a retry verifies the obligation, reconcile it as covered by the retry. Keep a check blocked only when no untried route remains, and say so in the report.
+
 ### Completed limitations and overall verdict
 
 A completed blocked check may record a genuine documented untestable environment or external-transition limitation: state what remains unverified, the constraint and its proof, and supported alternatives tried. Keep the check blocked; never call it passed. Unsupported authentication or request paths are limitations, not scope exclusions; investigate supported alternatives without substituting an unrelated contract.

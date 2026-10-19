@@ -36,19 +36,21 @@ For access control, entitlements, roles, or persistent credentials, read [author
 
 Give each selected scenario:
 
-| Field          | Required content                                                   |
-| -------------- | ------------------------------------------------------------------ |
-| Check ID       | Stable, unique identifier used throughout execution and reporting  |
-| Coverage       | Obligation and model row, partition, boundary, or transition       |
-| Starting state | Identity, data and verified prerequisites                          |
-| Action         | Observable steps using an available verification method            |
-| Oracle         | Expected result and its requirement/specification source           |
-| Proof          | Assertions and evidence that distinguish success from failure      |
-| Availability   | Executable, blocked with a named capability, or pending a question |
+| Field | Required content |
+| --- | --- |
+| Check ID | Stable, unique identifier used throughout execution and reporting |
+| Coverage | Obligation and model row, partition, boundary, or transition |
+| Starting state | Identity, data and verified prerequisites |
+| Action | Observable steps using an available verification method |
+| Oracle | Expected result and its requirement/specification source |
+| Proof | Assertions and evidence that distinguish success from failure |
+| Availability | Executable, provisionally unavailable with a named capability, or pending a question |
 
 Scenarios are independent of one another, but may contain multiple ordered steps to verify a transition. Check the resulting state at its synchronization boundary rather than assuming that a successful setup action established it.
 
 During planning, assess feasibility against the supplied target-execution capabilities and their exact restrictions. Planning-only permissions prevent performing a scenario now, not proposing an authorized later scenario. Match the required state, setup flow, authentication, and assertions to those capabilities before marking a dependency missing; absence of a fixture does not rule out a supported product setup flow.
+
+A scenario marked unavailable during planning is provisional. Hard-to-reach states, such as a brief pending state, a failure path or a documented timeout, are usually reachable by forcing them; plan how. Execution must attempt every provisionally unavailable scenario under the playbook's **Before blocking a check** rules before completing it as blocked.
 
 Setup evidence substantiates setup; evidence at the affected enforcement boundary substantiates that contract. Keep an unavailable obligation in the plan rather than substituting an easier interface. Mark risk-based reductions explicitly.
 

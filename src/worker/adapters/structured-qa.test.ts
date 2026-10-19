@@ -305,6 +305,16 @@ describe("CodexStructuredQaAdapter", () => {
       );
       expect(prompt).toContain("Keep the check blocked; never call it passed");
       expect(prompt).toContain(
+        "Force states that are too brief, rare or slow to observe naturally instead of blocking",
+      );
+      expect(prompt).toContain("Never use interception to supply the result under test");
+      expect(prompt).toContain(
+        "Scenarios marked unavailable during planning are provisional and must be attempted during execution",
+      );
+      expect(prompt).toContain(
+        "Before the final report, run a challenge pass over every blocked check",
+      );
+      expect(prompt).toContain(
         'Return "passed" with limitations only when meaningful in-scope checks executed and passed',
       );
       expect(prompt).toContain(
