@@ -347,7 +347,7 @@ test("factory-timed MCP checks retain the real local HTTP receipt through finali
         ["lifecycle-receipt.json", JSON.stringify({ requests, check, receipt }, null, 2)],
         ["report.json", await readFile(join(artifacts, "report.json"), "utf8")],
         ["manifest.json", await readFile(join(artifacts, "manifest.json"), "utf8")],
-        ["report.html", await readFile(join(artifacts, "report.html"), "utf8")],
+        ["report.md", await readFile(join(artifacts, "report.md"), "utf8")],
         ["backend-check.jsonl", await readFile(join(artifacts, associated.path), "utf8")],
       ];
 

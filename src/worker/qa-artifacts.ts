@@ -20,7 +20,6 @@ import * as v from "valibot";
 import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launcher.ts";
 import type { Task } from "../task.ts";
 import { qaModeForTask } from "./qa-mode.ts";
-import { renderQaReportHtml } from "./qa-report-page.ts";
 import {
   createBlockedQaReport,
   type QaAgentReport,
@@ -459,7 +458,6 @@ export async function finalizeQaArtifacts(
 
   const reportJson = Buffer.from(`${JSON.stringify(report, null, 2)}\n`);
   const reportMarkdown = Buffer.from(renderQaReportMarkdown(report, baseManifest));
-  const reportHtml = Buffer.from(renderQaReportHtml(report, baseManifest));
 
   const manifest = v.parse(QA_ARTIFACT_MANIFEST_SCHEMA, {
     ...baseManifest,
@@ -472,16 +470,11 @@ export async function finalizeQaArtifacts(
         bytes: reportMarkdown.length,
         sha256: createHash("sha256").update(reportMarkdown).digest("hex"),
       },
-      "report.html": {
-        bytes: reportHtml.length,
-        sha256: createHash("sha256").update(reportHtml).digest("hex"),
-      },
     },
   });
 
   await writeFile(join(input.artifactDirectory, QA_REPORT_JSON_FILENAME), reportJson);
   await writeFile(join(input.artifactDirectory, QA_REPORT_MARKDOWN_FILENAME), reportMarkdown);
-  await writeFile(join(input.artifactDirectory, QA_REPORT_HTML_FILENAME), reportHtml);
   await writeFile(
     join(input.artifactDirectory, QA_MANIFEST_FILENAME),
     `${JSON.stringify(manifest, null, 2)}\n`,

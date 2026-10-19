@@ -203,6 +203,40 @@ describe("QA artifacts", () => {
       expect(markdown).toContain("**Outcome:** Passed");
       expect(markdown).toContain("[screenshot — screenshot-");
       expect(markdown).toContain("[Artifact manifest](manifest.json)");
+      // Factory evidence pages replace the static HTML viewer.
+      expect(finalized.manifest.reportFiles["report.html"]).toBeUndefined();
+      await expect(readFile(join(artifactDirectory, "report.html"))).rejects.toThrow(/ENOENT/u);
+
+      // A pass that records a check it could not finish says so in the Markdown report.
+      const passed = qaReport("passed");
+
+      await finalizeQaArtifacts(
+        qaInput(artifactDirectory),
+        {
+          ...passed,
+          checks: [
+            ...passed.checks,
+            {
+              checkId: "external-access",
+              name: "External access",
+              status: "blocked",
+              expected: "External access can be verified",
+              observed: "Access denied by sandbox",
+              startedAt: "2026-04-20T10:01:00.000Z",
+              completedAt: "2026-04-20T10:01:30.000Z",
+              evidence: [],
+            },
+          ],
+        },
+        new Date("2026-04-20T10:02:00.000Z"),
+      );
+
+      const limited = await readFile(join(artifactDirectory, QA_REPORT_MARKDOWN_FILENAME), "utf8");
+
+      expect(limited).toContain("**Outcome:** Passed with limitations");
+      expect(limited).toContain(
+        "## What remains unverified\n\n- External access — Access denied by sandbox",
+      );
       expect(serializedReport.verdict.outcome).toBe("passed");
       await expect(
         readFile(join(artifactDirectory, "diagnostics/network.jsonl"), "utf8"),
@@ -857,7 +891,6 @@ describe("QA artifacts", () => {
             ...finalized.manifest.artifacts.map((artifact) => artifact.path),
             "report.json",
             "report.md",
-            "report.html",
             "manifest.json",
           ].map(async (file) => {
             const contents = await readFile(join(artifactDirectory, file), "utf8");

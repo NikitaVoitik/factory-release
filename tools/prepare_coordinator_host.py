@@ -56,6 +56,21 @@ def regular_file(path, private=False):
         raise Refusal("configuration-file-unavailable")
 
 
+def canonical_https_origin(value):
+    """An HTTPS origin in the runtime's canonical URL form, without credentials or a path."""
+    parts = urlsplit(value)
+    try:
+        port = parts.port
+    except ValueError:
+        return False
+    return bool(
+        re.fullmatch(r"https://[a-z0-9.-]+(?::[0-9]+)?", value)
+        and parts.hostname
+        and (port is None or 0 < port <= 65535)
+        and value == "https://" + parts.hostname + ("" if port in (None, 443) else ":" + str(port))
+    )
+
+
 def resources(path):
     try:
         document = json.loads(regular_file(path))
@@ -83,21 +98,6 @@ def resources(path):
             ),
             "resource-kms-key",
         )
-        download_origin = item.get("evidence_download_origin")
-        if download_origin is not None:
-            require(isinstance(download_origin, str), "resource-evidence-download-origin")
-            download = urlsplit(download_origin)
-            require(
-                re.fullmatch(r"https://[a-z0-9.-]+(?::[0-9]+)?", download_origin)
-                and download.hostname
-                and (download.port is None or 0 < download.port <= 65535)
-                and not download.path and not download.query and not download.fragment
-                and download.username is None and download.password is None
-                # Match the runtime's canonical URL origin, including default-port removal.
-                and download_origin == "https://" + download.hostname
-                + ("" if download.port in (None, 443) else ":" + str(download.port)),
-                "resource-evidence-download-origin",
-            )
         origin = urlsplit(item["worker_origin"])
         require(
             origin.scheme == "https"
@@ -434,6 +434,7 @@ def main():
             settings = docker_environment(regular_file(staged_env, private=True))
             # Optional console: absent object means not configured (and any old copy goes).
             panel = None
+            panel_url = None
             if receipt.get("control_panel_env") is not None:
                 require(receipt["control_panel_env"] == str(staged_panel), "control-panel-receipt")
                 panel = regular_file(staged_panel, private=True)
@@ -443,6 +444,10 @@ def main():
                     len(tokens) == 1 and settings.get("FACTORY_CONTROL_PLANE_TOKEN") == tokens[0],
                     "control-panel-token-mismatch",
                 )
+                urls = [line.partition("=")[2] for line in panel.splitlines()
+                        if line.startswith("FACTORY_UI_URL=")]
+                require(len(urls) == 1 and canonical_https_origin(urls[0]), "control-panel-url")
+                panel_url = urls[0]
         tls = Path(receipt["tls_directory"])
         require(
             tls.parent == base / "tls"
@@ -478,16 +483,16 @@ def main():
             # codex/auth.json when a consumer wrote back a newer renewal.
             "FACTORY_CREDENTIALS_ACCOUNT_ID": configuration["account_id"],
         })
-        # Delivery is opt-in metadata, never inherited from credential runtime.env.
-        # Remove both keys on a disabled rerun to avoid a stale public origin.
-        if configuration.get("evidence_download_origin") is not None:
-            settings.update({
-                "FACTORY_QA_EVIDENCE_DOWNLOAD_BUCKET": configuration["evidence_bucket"],
-                "FACTORY_QA_EVIDENCE_DOWNLOAD_ORIGIN": configuration["evidence_download_origin"],
-            })
-        else:
-            settings.pop("FACTORY_QA_EVIDENCE_DOWNLOAD_BUCKET", None)
-            settings.pop("FACTORY_QA_EVIDENCE_DOWNLOAD_ORIGIN", None)
+        # Evidence links open the control panel's evidence pages, so they exist exactly when the
+        # panel does. Never inherit them (or the retired S3 download keys) from runtime.env.
+        for key in (
+            "FACTORY_QA_EVIDENCE_PAGE_ORIGIN",
+            "FACTORY_QA_EVIDENCE_DOWNLOAD_BUCKET",
+            "FACTORY_QA_EVIDENCE_DOWNLOAD_ORIGIN",
+        ):
+            settings.pop(key, None)
+        if panel_url is not None:
+            settings["FACTORY_QA_EVIDENCE_PAGE_ORIGIN"] = panel_url
         require(
             settings.get("FACTORY_CODEX_CLOUD_ENVIRONMENT_ID")
             and settings.get("FACTORY_CODEX_CLOUD_BASE_BRANCH"),

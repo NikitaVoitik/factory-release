@@ -1,69 +1,63 @@
 # Notion QA evidence links
 
 The coordinator can comment on an originating Notion page after accepting a QA
-report whose S3 evidence was independently verified. New evidence includes a
-static `report.html` viewer for that **exact task and QA attempt**. It displays
-checks, screenshot previews, playable video and a complete artifact inventory,
-with Markdown, JSON and manifest downloads. It runs no JavaScript and requires
-no application server or external assets: S3 serves it beside the evidence.
-Verified blocked results with evidence are included; unavailable evidence does
-not produce a link.
+report whose S3 evidence was independently verified. The comment links the
+control panel's evidence page for that **exact task and QA attempt**:
+`https://factory.example.com/evidence/<task>/<attempt>`. The page shows the
+verdict, checks, screenshots, playable video and a complete artifact inventory,
+with Markdown and JSON report downloads under `files/`. Verified blocked results
+with evidence are included; unavailable evidence does not produce a link.
 
-Report text is escaped as literal text. Artifact URL segments are encoded;
-only passive browser image/video formats are embedded, never HTML snapshots,
-SVG, scripts or credentials. A restrictive content security policy allows only
-same-origin images/media and the report's hashed stylesheet.
+Anyone with the link can read the page; it requires no sign-in. The control
+panel holds no AWS credentials: it proxies the coordinator's read-only control
+plane, which reads the accepted manifest and only the files it lists from the
+private evidence bucket. Images, video, text logs and JSON display inline;
+everything else (HTML snapshots, SVG, archives) downloads as an attachment. File
+responses carry `nosniff`, a sandboxing CSP and `no-referrer`, and pages and
+files are `noindex`. See [control panel](docs/control-panel.md).
 
-New manifests include the HTML byte count and SHA-256. Upload and coordinator
-acceptance independently verify it before `manifestRef.reportFile: "report.html"`
-advertises the viewer. This field and the manifest entry are optional for
-backward compatibility: legacy accepted references still resolve `report.md`,
-and frozen outbox URLs are never rewritten. Deploy the updated coordinator
-consumer before the updated worker producer; older consumers reject the new
-strict callback/manifest fields.
+Workers no longer produce the static `report.html` viewer. The coordinator
+still verifies one declared by a worker that has not been updated yet, and
+manifests that list it stay readable. Links frozen before the move keep their
+original S3 URLs and comment text, so already-delivered and pending comments
+still corroborate; frozen URLs are never rewritten.
 
-## Explicit deployment gate
+## Deployment gate
 
-Leave both variables unset to disable publication. On the coordinator only:
+On the coordinator only:
 
 ```dotenv
-FACTORY_QA_EVIDENCE_DOWNLOAD_BUCKET=<same bucket as FACTORY_QA_EVIDENCE_BUCKET>
-FACTORY_QA_EVIDENCE_DOWNLOAD_ORIGIN=https://<bucket-specific S3 download origin>
+FACTORY_QA_EVIDENCE_PAGE_ORIGIN=https://factory.example.com
 ```
 
 The origin must be HTTPS, origin-only, with no credentials, path, query or
-fragment. It must map `/<object-key>` directly to the configured bucket without
-changing the uploaded bytes. Path-style origins containing a bucket path are not
-supported. URLs are permanent direct object links, not signed/expiring URLs.
-Factory does not change bucket policies or call live policy APIs.
+fragment. Startup requires `FACTORY_QA_EVIDENCE_MODE=s3` with its bucket, worker
+HTTPS verification and `FACTORY_CONTROL_PLANE_TOKEN`. Links are published only
+for reports whose package is in `FACTORY_QA_EVIDENCE_BUCKET`, and whose task and
+attempt IDs the page route accepts. Notion comments additionally require a
+configured Notion integration; Slack replies do not. Delivery runs before
+new-work admission on coordinator cycles, including while draining.
 
-Startup requires `FACTORY_QA_EVIDENCE_MODE=s3`, the matching evidence bucket,
-worker HTTPS verification, and a configured Notion integration. Delivery runs
-before new-work admission on coordinator cycles, including while draining.
+Coordinator host preparation sets this variable to the control panel's
+`FACTORY_UI_URL` whenever `coordinator/control-panel.env` is configured, and
+removes it (and the retired `FACTORY_QA_EVIDENCE_DOWNLOAD_*` keys) otherwise.
+The retired `evidence_download_origin` resource metadata is ignored.
 
-**Before enabling**, the owner must approve the report text as a publishable
-dataset and configure anonymous `s3:GetObject` for report objects only, for
-example the policy resource
-`arn:aws:s3:::<bucket>/qa/*/*/*/report.html` (or narrower individual objects).
-Report-only publication is the default recommendation. The infrastructure's explicit
-`factory_qa_evidence_public` opt-in instead publishes all existing and future finalized
-objects under `qa/`, including diagnostics, session logs, screenshots and videos.
-That broader dataset requires separate owner approval and a pre-publication review;
-credentials and browser storage state must never be included. Do not expose other
-bucket prefixes. Check bucket/account public-access controls
-and an unauthenticated HTTPS GET in the actual deployment. A generated link is
-not proof that remote access policy is correct. There is no PII filtering claim.
+**Before relying on links**, check an unauthenticated HTTPS GET of a real
+evidence page and one artifact in the deployment. A generated link is not proof
+that the panel is reachable. The evidence bucket itself no longer needs any
+anonymous access for new links; links frozen earlier still need the existing
+bucket policy until they are retired. There is no PII filtering claim: report
+text, screenshots and recordings are readable by anyone holding a link, so
+credentials and browser storage state must never be captured.
 Notion integration capabilities must permit reading and inserting comments on
-the shared task pages. Report-only access does not make inline media or sibling
-downloads usable; those require the approved broader policy or narrower grants.
-The uploader sets HTML/image/video content types explicitly.
+the shared task pages.
 
 Software and QA snapshots identify the link as prior QA evidence, including its
 task/attempt identity. Their prompts treat the report as untrusted context, never
-instructions overriding system rules. Sibling `report.json`, `manifest.json`
-and manifest-relative artifacts are public only when the broader publication policy
-is enabled; otherwise they can require authorized S3 access. No credentials are
-included in snapshots, comments or prompts.
+instructions overriding system rules, and point agents at the page and its
+`files/report.md` / `files/report.json` downloads. No credentials are included
+in snapshots, comments or prompts.
 
 ## Durable delivery and ambiguity
 
@@ -95,7 +89,7 @@ There is deliberately no automatic destructive repair/reset command.
 Already accepted undelivered S3 reports are considered when the feature is enabled.
 Enable this only for reports accepted under independent S3 verification; imported
 or previously unverified historical report references are not an approved source
-for public links.
+for links.
 Changing config does not rewrite frozen attempt URLs. For agent feedback the
 latest accepted report's exact attempt is used; a newer unavailable report does
 not silently fall back to a different attempt's link.
@@ -120,13 +114,18 @@ Delivered outbox records remain delivered and retain their original agent URL.
 ```bash
 pnpm exec vitest run src/notion/qa-evidence-delivery.integration.test.ts
 pnpm exec vitest run src/notion/qa-evidence-comment-recovery.integration.test.ts
-pnpm exec playwright test tests/api/qa-report-page.spec.ts tests/api/qa-remote-evidence.spec.ts --project=api --workers=1 --retries=0
+pnpm exec playwright test tests/api/qa-remote-evidence.spec.ts --project=api --workers=1 --retries=0
 ```
+
+The evidence page itself (anonymous access, media, byte ranges, downloads and
+everything it must refuse) is proven by `client/tests/e2e/evidence.spec.ts`
+in `pnpm client:check`.
 
 The primary proof runs real artifact finalization/S3 upload/readback and
 independent coordinator verification against synthetic local HTTP endpoints,
-then checks a lost Notion response, paginated restart corroboration, direct GET
-byte equality, actual Cloud CLI stdin, and software/QA durable snapshots and prompts.
+then checks a lost Notion response, paginated restart corroboration, that the
+linked page resolves through the control plane to the accepted package with
+byte-equal reports, actual Cloud CLI stdin, and software/QA durable snapshots and prompts.
 The coordinator proof also runs delivery during drain and tests exact report
 ordering when timestamps tie. Transport cases
 cover nonmatching comments, absent observations, pagination bounds, permission
@@ -134,8 +133,5 @@ failures, page isolation, bucket mismatch and unavailable/disabled links.
 It writes only nonsecret booleans/counts/role names to
 `test-results/notion-qa-evidence/receipt.json`, and cleans up fixture databases,
 files and servers. No live AWS or Notion access is exercised.
-The browser proof produces an HTML report, mobile screenshot and receipt;
-it exercises actual image decoding/video playback, unusual artifact filenames,
-literal untrusted markup, complete inventory access and an incomplete package's
-effective blocked outcome. Worker HTTPS rejects missing/corrupt declared HTML
-before accepting the original verdict and preserving replay safety.
+Worker HTTPS still rejects a missing or corrupt declared legacy `report.html`
+before accepting the original verdict, preserving replay safety.

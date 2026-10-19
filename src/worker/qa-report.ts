@@ -91,7 +91,7 @@ export const QA_S3_MANIFEST_REF_SCHEMA = v.strictObject({
   ),
   sha256: v.pipe(v.string(), v.regex(/^[0-9a-f]{64}$/u)),
   versionId: v.optional(REQUIRED_TEXT),
-  // Absent on legacy reports. Only advertise the viewer after verified upload.
+  // Set only by workers that still uploaded the retired static viewer; kept for accepted reports.
   reportFile: v.optional(v.literal("report.html")),
 });
 

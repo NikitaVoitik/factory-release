@@ -125,7 +125,6 @@ export const CONTROL_DETAIL_SCHEMA = v.object({
       blockingReason: nullableText,
       packageStatus: text,
       warnings: v.array(text),
-      reportUrl: nullableText,
       deliveredAt: nullableText,
       checks: v.array(
         v.object({
@@ -144,3 +143,54 @@ export const CONTROL_DETAIL_SCHEMA = v.object({
 });
 
 export type ControlDetail = v.InferOutput<typeof CONTROL_DETAIL_SCHEMA>;
+
+const QA_STATUS = v.picklist(["passed", "failed", "blocked"]);
+
+/** One accepted QA attempt, as shown on its public evidence page. */
+export const CONTROL_EVIDENCE_SCHEMA = v.object({
+  task: v.object({ id: text, externalId: nullableText, title: text }),
+  attemptId: text,
+  acceptedAt: text,
+  outcome: QA_STATUS,
+  summary: text,
+  blockingReason: nullableText,
+  packageStatus: v.picklist(["complete", "incomplete", "unavailable"]),
+  warnings: v.array(text),
+  checks: v.array(
+    v.object({
+      name: text,
+      status: QA_STATUS,
+      expected: text,
+      observed: text,
+      startedAt: text,
+      completedAt: nullableText,
+      evidence: v.array(text),
+    }),
+  ),
+  repositories: v.array(
+    v.object({
+      repository: text,
+      branch: nullableText,
+      commit: text,
+      pullRequestUrl: nullableText,
+    }),
+  ),
+  // Null when the attempt uploaded no evidence package to the configured bucket.
+  files: v.nullable(
+    v.object({
+      generatedAt: text,
+      artifacts: v.array(
+        v.object({
+          id: text,
+          kind: text,
+          path: text,
+          bytes: v.number(),
+          // Only passive image and video formats are ever embedded in the page.
+          media: v.nullable(v.picklist(["image", "video"])),
+        }),
+      ),
+    }),
+  ),
+});
+
+export type ControlEvidence = v.InferOutput<typeof CONTROL_EVIDENCE_SCHEMA>;

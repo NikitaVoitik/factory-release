@@ -102,7 +102,7 @@ test("Slack QA clarifies in a saved conversation and checkpoints verified regula
 
   const agents = new AgentTurnRunner({
     conversations,
-    qa: new QaTurnWorkflow(store, { bucket: "evidence", origin: "https://evidence.example" }),
+    qa: new QaTurnWorkflow(store, { bucket: "evidence", origin: "https://factory.example" }),
     wake: entered,
   });
 
@@ -226,6 +226,7 @@ test("Slack QA clarifies in a saved conversation and checkpoints verified regula
         body: JSON.stringify(report),
       });
 
+    const reportPage = `https://factory.example/evidence/${request.task.id}/${request.attemptId}`;
     const markdown = await readFile(join(artifactDirectory, "report.md"));
     objects.delete(`/evidence/${prefix}report.md`);
     const rejected = await submit();
@@ -239,14 +240,14 @@ test("Slack QA clarifies in a saved conversation and checkpoints verified regula
     await accepted.body?.cancel();
     await router.drain();
     expect(replies).toHaveLength(2);
-    expect(replies[1]).toContain(`https://evidence.example/${prefix}report.md`);
+    expect(replies[1]).toContain(reportPage);
     expect(replies[1]).toContain("Synthetic deployment is unavailable");
     expect(replies[1]).not.toContain("UNTRUSTED_OUTCOME_REPLY");
     expect(threads.list()[0]?.sessionRef).toBe(sessionRef);
     expect(sessions.get(sessionRef)?.version).toBe(3);
     const checkpointKey = v.parse(v.string(), sessions.get(sessionRef)?.snapshot.key);
     const checkpoint = objects.get(`/sessions/${checkpointKey}`)?.toString("utf8");
-    expect(checkpoint).toContain(`https://evidence.example/${prefix}report.md`);
+    expect(checkpoint).toContain(reportPage);
     expect(checkpoint).toContain("Synthetic deployment is unavailable");
 
     const trace = v.parse(
@@ -263,10 +264,7 @@ test("Slack QA clarifies in a saved conversation and checkpoints verified regula
 
     expect(trace.map((entry) => entry.kind)).toEqual(["clarify", "run", "record"]);
     expect(trace[1]?.prompt).toContain("Use the staging deployment");
-    expect(trace[2]?.prompt).toContain(`https://evidence.example/${prefix}report.md`);
-    const download = await fetch(`${origin}/evidence/${prefix}report.md`);
-    expect(download.status).toBe(200);
-    expect(await download.text()).toContain("Synthetic deployment is unavailable");
+    expect(trace[2]?.prompt).toContain(reportPage);
     expect(store.getPendingNotionStatusUpdates()).toEqual([]);
     expect(store.getTaskQueueEntries(request.task.id).map((entry) => entry.workType)).toEqual([
       "qa",
@@ -287,8 +285,7 @@ test("Slack QA clarifies in a saved conversation and checkpoints verified regula
             attemptId: request.attemptId,
             rejectedMissingEvidence: rejected.status,
             acceptedVerifiedEvidence: accepted.status,
-            publicReport: `https://evidence.example/${prefix}report.md`,
-            anonymousFixtureDownload: download.status,
+            reportPage,
             notionUpdates: 0,
           },
           null,

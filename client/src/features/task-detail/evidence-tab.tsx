@@ -1,14 +1,7 @@
 "use client";
 
-import { ExternalAnchor } from "@/components/external-anchor";
-import {
-  AlertTriangle,
-  CheckCircle2,
-  Clock3,
-  ExternalLink,
-  FileCheck2,
-  PlayCircle,
-} from "lucide-react";
+import Link from "next/link";
+import { AlertTriangle, CheckCircle2, Clock3, FileCheck2, PlayCircle } from "lucide-react";
 import {
   Accordion,
   AccordionContent,
@@ -21,14 +14,14 @@ import { Item, ItemActions, ItemContent, ItemGroup, ItemTitle } from "@/componen
 import { Separator } from "@/components/ui/separator";
 import { InlineEmpty } from "@/components/section-card";
 import { StatusBadge } from "@/components/status-badge";
-import { relativeTime, safeLink, statusLabel } from "@/features/factory/format";
+import { relativeTime, statusLabel } from "@/features/factory/format";
 import type { ControlDetail } from "@/lib/contracts";
 import { cn } from "@/lib/utils";
 import { SectionTitle } from "./detail-parts";
 
 type Report = ControlDetail["reports"][number];
 
-export function EvidenceTab(props: { reports: Report[] }) {
+export function EvidenceTab(props: { taskId: string; reports: Report[] }) {
   if (props.reports.length === 0) {
     return (
       <InlineEmpty
@@ -44,14 +37,14 @@ export function EvidenceTab(props: { reports: Report[] }) {
       {props.reports.map((report, index) => (
         <div key={report.attemptId} className="flex flex-col gap-6">
           {index > 0 && <Separator />}
-          <EvidenceReport report={report} />
+          <EvidenceReport taskId={props.taskId} report={report} />
         </div>
       ))}
     </div>
   );
 }
 
-function EvidenceReport(props: { report: Report }) {
+function EvidenceReport(props: { taskId: string; report: Report }) {
   const report = props.report,
     complete = report.packageStatus === "complete";
 
@@ -100,16 +93,13 @@ function EvidenceReport(props: { report: Report }) {
           </>
         )}
       </p>
-      {safeLink(report.reportUrl) && (
-        <ExternalAnchor
-          href={safeLink(report.reportUrl)}
-          className={cn(buttonVariants({ variant: "outline" }), "w-full")}
-        >
-          <PlayCircle data-icon="inline-start" />
-          Open full report
-          <ExternalLink data-icon="inline-end" />
-        </ExternalAnchor>
-      )}
+      <Link
+        href={`/evidence/${props.taskId}/${report.attemptId}`}
+        className={cn(buttonVariants({ variant: "outline" }), "w-full")}
+      >
+        <PlayCircle data-icon="inline-start" />
+        Open full report
+      </Link>
       <div className="flex flex-col gap-2">
         <SectionTitle>Verification checks</SectionTitle>
         <Accordion className="border">

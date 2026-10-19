@@ -23,7 +23,7 @@ test.each(["agent", "slack"] as const)(
 
     const adapter = new QaTurnWorkflow(store, {
       bucket: "synthetic-evidence",
-      origin: "https://evidence.example",
+      origin: "https://factory.example",
     });
 
     try {
@@ -75,8 +75,9 @@ test.each(["agent", "slack"] as const)(
       const completed = adapter.resolveCompleted(admitted.sessionRef, admitted.afterVersion);
       expect(completed?.attemptId).toBe(attempt.attemptId);
       expect(completed?.reply).toContain("failed");
-      expect(completed?.reply).toContain("https://evidence.example/qa/");
-      expect(completed?.reply).toContain("/report.md");
+      expect(completed?.reply).toContain(
+        `QA report: https://factory.example/evidence/${admitted.sessionRef}/${attempt.attemptId}`,
+      );
       expect(store.getTask(admitted.sessionRef)?.state).toBe("qa_failed");
       expect(store.getTaskQueueEntries(admitted.sessionRef).map((entry) => entry.workType)).toEqual(
         ["qa"],

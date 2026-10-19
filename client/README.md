@@ -12,6 +12,7 @@ src/
   app/
     (console)/          Signed-in pages sharing the sidebar layout: /, /tasks, /agents, /connections
     login/              Sign-in page
+    evidence/           Public QA evidence pages and their file routes (no sign-in)
     api/factory/        Authenticated proxy to the Factory control plane
     auth/, demo/        Google sign-in routes and the local preview sign-in
     globals.css         Tailwind import and theme tokens only
@@ -33,7 +34,9 @@ Style with Tailwind utilities and the theme tokens in `globals.css` (`primary`, 
 - Overview: current attempts, the queue, blocked/quarantined tasks, worker slots, and agent roles.
 - Tasks: search/filter the 200 latest task records, inspect attempts and history, compare QA checks,
   see tested revisions, inspect evidence completeness/warnings and confirmed Notion delivery, and
-  open the existing full evidence viewer.
+  open the full evidence page.
+- Evidence: `/evidence/<task>/<attempt>` shows one accepted QA attempt (verdict, checks,
+  screenshots, video, every artifact and the report downloads) to anyone with the link.
 - Controls: pause/resume admission, import a new Notion task into implementation, retry a settled
   blocked implementation, and synchronize pending evidence delivery. Pausing leaves active work
   running. Retrying uses the observed task version and refuses active/quarantined/native-held work.
@@ -50,6 +53,12 @@ Google OIDC checks the ID-token signature, issuer, client audience, expiry, nonc
 and exact Google Workspace hosted domain `example.com`. Authorization-code exchange uses PKCE and
 an expiring signed state cookie. Verified accounts receive an eight-hour signed session.
 Every server proxy request verifies the session. Mutations require the configured same origin.
+
+`/evidence/` is the one deliberate exception: it is readable without signing in. It only reaches
+the control plane's read-only evidence routes for an accepted attempt whose ID pair matches, and
+only files listed in that attempt's manifest. Screenshots, video, text logs and JSON display
+inline; anything else (HTML snapshots, SVG, archives) is an `attachment`. Every file response
+carries `nosniff`, a sandboxing CSP, `no-referrer` and `noindex`, and pages are `noindex`.
 Browser calls stay on the Next.js origin; the Factory credential stays server-side.
 
 Set server-only variables using `.env.example`:

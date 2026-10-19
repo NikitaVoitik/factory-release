@@ -3,8 +3,8 @@ import type { TaskStore } from "../persistence/task-store.ts";
 import { TASK_INPUT_SCHEMA, isQaOnlyTaskSource, type TaskInput } from "../tasks/task-input.ts";
 import {
   resolveQaEvidenceLink,
-  validateQaEvidenceDownload,
-  type QaEvidenceDownload,
+  validateQaEvidencePages,
+  type QaEvidencePages,
 } from "./qa-evidence-link.ts";
 
 export interface QaTurnAdmission {
@@ -26,11 +26,11 @@ export interface QaTurnCompletion {
  * coordinator progress; no independent QA runner or conversation exists. */
 export class QaTurnWorkflow {
   private readonly store: TaskStore;
-  private readonly download: QaEvidenceDownload | undefined;
+  private readonly pages: QaEvidencePages | undefined;
 
-  constructor(store: TaskStore, download?: QaEvidenceDownload) {
+  constructor(store: TaskStore, pages?: QaEvidencePages) {
     this.store = store;
-    this.download = download ? validateQaEvidenceDownload(download) : undefined;
+    this.pages = pages ? validateQaEvidencePages(pages) : undefined;
   }
 
   /** Associate a saved agent conversation with its stable QA task. */
@@ -108,7 +108,7 @@ export class QaTurnWorkflow {
       };
     }
 
-    const link = resolveQaEvidenceLink(report, this.download);
+    const link = resolveQaEvidenceLink(report, this.pages);
 
     const lines = [
       `QA ${report.report.outcome} — factory task ${sessionRef}, attempt ${accepted.attemptId}.`,

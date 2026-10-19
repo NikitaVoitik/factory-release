@@ -23,7 +23,7 @@ import { LocalQaProcessLauncher } from "../dispatcher/local-qa-process-launcher.
 import { LocalSoftwareProcessLauncher } from "../dispatcher/local-software-process-launcher.ts";
 import { NotionApiTaskSource } from "../notion/notion-task-source.ts";
 import { NotionQaEvidenceDelivery } from "../notion/qa-evidence-delivery.ts";
-import { createQaEvidenceDownloadConfig } from "../worker/qa-evidence-link.ts";
+import { createQaEvidencePageConfig } from "../worker/qa-evidence-link.ts";
 import { openFactoryDatabase } from "../persistence/database.ts";
 import { ConversationStore } from "../persistence/conversation-store.ts";
 import { CloudConversationStore } from "../persistence/cloud-conversation-store.ts";
@@ -52,6 +52,7 @@ import { AgentTurnRunner } from "../worker/agent-turn-runner.ts";
 import { SlackTurnExecutor } from "../slack/turn-executor.ts";
 import { SlackTurnStatus } from "../slack/turn-status.ts";
 import { createControlPlaneHandler } from "../control-plane/handler.ts";
+import { QaEvidenceFiles } from "../control-plane/evidence.ts";
 import { controlAgents } from "../control-plane/agents.ts";
 
 loadDotenv({ quiet: true });
@@ -266,16 +267,15 @@ const qaEvidenceBucket = process.env.FACTORY_QA_EVIDENCE_BUCKET;
 
 const qaEvidenceRegion = process.env.FACTORY_QA_EVIDENCE_REGION;
 
-const qaEvidenceDownload = createQaEvidenceDownloadConfig();
-
+// Evidence links open control-panel pages, which read verified S3 evidence via the control plane.
 if (
-  qaEvidenceDownload &&
-  (qaEvidenceMode !== "s3" || qaEvidenceDownload.bucket !== qaEvidenceBucket)
+  process.env.FACTORY_QA_EVIDENCE_PAGE_ORIGIN &&
+  (qaEvidenceMode !== "s3" || !qaEvidenceBucket || !process.env.FACTORY_CONTROL_PLANE_TOKEN)
 ) {
-  throw new Error(
-    "QA evidence download requires verified S3 evidence mode and its matching bucket",
-  );
+  throw new Error("QA evidence pages require S3 evidence and the control plane");
 }
+
+const qaEvidencePages = createQaEvidencePageConfig();
 
 if (
   qaEvidenceMode === "s3" &&
@@ -331,8 +331,8 @@ const notion = notionConfig.token
   : undefined;
 
 const qaEvidenceDelivery =
-  qaEvidenceDownload && notion
-    ? new NotionQaEvidenceDelivery(store, notion, qaEvidenceDownload, console.error)
+  qaEvidencePages && notion
+    ? new NotionQaEvidenceDelivery(store, notion, qaEvidencePages, console.error)
     : undefined;
 
 const softwareLauncher =
@@ -559,7 +559,7 @@ if (slackConfig && slackThreads && sessionObjects) {
         })
       : undefined,
     qaConversations: remoteQa,
-    qa: qaAvailable ? new QaTurnWorkflow(store, qaEvidenceDownload) : undefined,
+    qa: qaAvailable ? new QaTurnWorkflow(store, qaEvidencePages) : undefined,
     wake: () => runner?.wake(),
   });
 
@@ -651,13 +651,17 @@ const controlHandler = controlPlaneToken
         slack: Boolean(slackConfig),
         notion: Boolean(notion),
         github: "Runtime credentials",
-        evidence: Boolean(qaEvidenceDownload),
+        evidence: Boolean(qaEvidencePages),
       }),
       changed: stateChanged,
       pause: () => slackRouter?.stop(),
       resume: () => slackRouter?.start(),
       notion,
       syncEvidence: qaEvidenceDelivery ? () => qaEvidenceDelivery.sync() : undefined,
+      evidenceFiles:
+        qaEvidenceClient && qaEvidenceBucket
+          ? new QaEvidenceFiles(qaEvidenceBucket, qaEvidenceClient)
+          : undefined,
     })
   : undefined;
 

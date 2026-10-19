@@ -219,7 +219,6 @@ test("management requires its own credential and only returns safe operator data
           blockingReason: "Fixture retains a native lease",
           packageStatus: "unavailable",
           warnings: ["Synthetic held lease"],
-          reportUrl: null,
         },
       ],
     });

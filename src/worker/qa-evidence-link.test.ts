@@ -2,12 +2,15 @@ import { expect, test } from "vitest";
 import { resolveQaEvidenceLink } from "./qa-evidence-link.ts";
 import type { QaReportRecord } from "../persistence/task-store.ts";
 
-test.each(["wrong-bucket", "wrong-attempt", "local", "no-config"] as const)(
-  "public report links reject %s rather than exposing another report",
+// "page-id" would publish a link the evidence page route permanently 404s.
+test.each(["wrong-bucket", "wrong-attempt", "local", "no-config", "page-id"] as const)(
+  "evidence page links reject %s rather than exposing another report",
   (scenario) => {
+    const attemptId = scenario === "page-id" ? "attempt.1" : "attempt";
+
     const candidate: QaReportRecord = {
       taskId: "task",
-      attemptId: "attempt",
+      attemptId,
       createdAt: "2026-01-01T00:00:00Z",
       report: {
         outcome: "blocked",
@@ -29,7 +32,7 @@ test.each(["wrong-bucket", "wrong-attempt", "local", "no-config"] as const)(
                 warnings: [],
                 manifestRef: {
                   bucket: scenario === "wrong-bucket" ? "other-bucket" : "evidence-bucket",
-                  key: `qa/task/${scenario === "wrong-attempt" ? "older" : "attempt"}/${"a".repeat(64)}-11111111-1111-4111-8111-111111111111/manifest.json`,
+                  key: `qa/task/${scenario === "wrong-attempt" ? "older" : attemptId}/${"a".repeat(64)}-11111111-1111-4111-8111-111111111111/manifest.json`,
                   sha256: "a".repeat(64),
                 },
               },
@@ -43,7 +46,7 @@ test.each(["wrong-bucket", "wrong-attempt", "local", "no-config"] as const)(
           ? undefined
           : {
               bucket: "evidence-bucket",
-              origin: "https://evidence.example",
+              origin: "https://factory.example",
             },
       ),
     ).toBeNull();

@@ -172,6 +172,8 @@ export class S3QaEvidenceVerifier implements QaEvidenceVerifier {
       return false;
     }
 
+    // Current workers publish no static viewer. Workers not yet updated during a rollout still
+    // declare one; verify it rather than reject their otherwise sound packages.
     const expectedHtml = manifest.reportFiles["report.html"];
 
     if (
@@ -267,46 +269,57 @@ export class S3QaEvidenceVerifier implements QaEvidenceVerifier {
     return actual.bytes === expected.bytes && actual.sha256 === expected.sha256;
   }
 
-  private async getBounded(key: string, limit: number, versionId?: string): Promise<Buffer | null> {
-    const output = await this.client.send(
-      new GetObjectCommand({
-        Bucket: this.bucket,
-        Key: key,
-        VersionId: versionId,
-      }),
-    );
+  private getBounded(key: string, limit: number, versionId?: string): Promise<Buffer | null> {
+    return readBoundedObject(this.client, this.bucket, key, limit, versionId);
+  }
+}
 
-    if (!output.Body || (output.ContentLength !== undefined && output.ContentLength > limit)) {
-      return null;
-    }
+/** Read a whole S3 object into memory, or null when it has no body or exceeds `limit`. */
+export async function readBoundedObject(
+  client: S3Client,
+  bucket: string,
+  key: string,
+  limit: number,
+  versionId?: string,
+): Promise<Buffer | null> {
+  const output = await client.send(
+    new GetObjectCommand({
+      Bucket: bucket,
+      Key: key,
+      VersionId: versionId,
+    }),
+  );
 
-    const reader = output.Body.transformToWebStream().getReader();
-    const chunks: Buffer[] = [];
-    let length = 0;
+  if (!output.Body || (output.ContentLength !== undefined && output.ContentLength > limit)) {
+    return null;
+  }
 
-    try {
-      for (;;) {
-        // eslint-disable-next-line no-await-in-loop -- consume an untrusted stream with an immediate size bound
-        const { done, value } = v.parse(READ_CHUNK_SCHEMA, await reader.read());
+  const reader = output.Body.transformToWebStream().getReader();
+  const chunks: Buffer[] = [];
+  let length = 0;
 
-        if (done) {
-          return Buffer.concat(chunks, length);
-        }
+  try {
+    for (;;) {
+      // eslint-disable-next-line no-await-in-loop -- consume an untrusted stream with an immediate size bound
+      const { done, value } = v.parse(READ_CHUNK_SCHEMA, await reader.read());
 
-        if (!value) {
-          throw new Error("QA evidence stream returned an invalid chunk");
-        }
-
-        length += value.byteLength;
-
-        if (length > limit) {
-          return null;
-        }
-
-        chunks.push(Buffer.from(value));
+      if (done) {
+        return Buffer.concat(chunks, length);
       }
-    } finally {
-      await reader.cancel();
+
+      if (!value) {
+        throw new Error("QA evidence stream returned an invalid chunk");
+      }
+
+      length += value.byteLength;
+
+      if (length > limit) {
+        return null;
+      }
+
+      chunks.push(Buffer.from(value));
     }
+  } finally {
+    await reader.cancel();
   }
 }

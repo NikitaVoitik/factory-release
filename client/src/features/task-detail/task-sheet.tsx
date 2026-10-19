@@ -106,7 +106,7 @@ export function TaskSheet() {
                 <SummaryTab detail={detail} />
               </TabsContent>
               <TabsContent value="evidence" className="p-5">
-                <EvidenceTab reports={detail.reports} />
+                <EvidenceTab taskId={detail.task.id} reports={detail.reports} />
               </TabsContent>
               <TabsContent value="activity" className="p-5">
                 <ActivityTab detail={detail} />

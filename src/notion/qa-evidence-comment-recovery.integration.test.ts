@@ -9,19 +9,42 @@ import { TaskStore } from "../persistence/task-store.ts";
 import { NotionApiTaskSource } from "./notion-task-source.ts";
 import { NotionQaEvidenceDelivery } from "./qa-evidence-delivery.ts";
 
+// Notion echoes each span's visible text and link target.
 const COMMENT_POST = v.object({
   parent: v.object({ page_id: v.string() }),
-  rich_text: v.array(v.object({ text: v.object({ content: v.string() }) })),
+  rich_text: v.array(
+    v.object({
+      text: v.object({ content: v.string(), link: v.optional(v.object({ url: v.string() })) }),
+    }),
+  ),
 });
 
-test.each(["delivered", "ambiguous"] as const)(
-  "frozen legacy %s comments still corroborate original plaintext without reposting",
-  async (state) => {
+const span = (plain_text: string, url?: string) => ({
+  plain_text,
+  text: { link: url ? { url } : null },
+});
+
+const echoed = (body: v.InferOutput<typeof COMMENT_POST>) =>
+  body.rich_text.map((part) => ({
+    plain_text: part.text.content,
+    text: { link: part.text.link ?? null },
+  }));
+
+// Links frozen before evidence moved to Factory pages keep their original comment bytes:
+// a Markdown plaintext claim, or the S3 HTML viewer's rich text with sibling downloads.
+test.each([
+  ["delivered", "markdown"],
+  ["ambiguous", "markdown"],
+  ["delivered", "s3-viewer"],
+  ["ambiguous", "s3-viewer"],
+] as const)(
+  "frozen legacy %s %s comments still corroborate the original comment without reposting",
+  async (state, format) => {
     const database = openFactoryDatabase(":memory:");
     const store = new TaskStore(database);
     let posts = 0;
     let reads = 0;
-    let original = "";
+    let original: Array<{ plain_text: string; text: { link: { url: string } | null } }> = [];
 
     const source = new NotionApiTaskSource("synthetic-token", async (_url, init) => {
       if (init?.method === "POST") {
@@ -32,7 +55,7 @@ test.each(["delivered", "ambiguous"] as const)(
       reads += 1;
 
       return Response.json({
-        results: [{ id: "historical-comment", rich_text: [{ plain_text: original }] }],
+        results: [{ id: "historical-comment", rich_text: original }],
         has_more: false,
         next_cursor: null,
       });
@@ -86,7 +109,7 @@ test.each(["delivered", "ambiguous"] as const)(
           },
         }).accepted,
       ).toBe(true);
-      const frozenUrl = `https://evidence.example/${prefix}report.md`;
+      const frozenUrl = `https://evidence.example/${prefix}${format === "markdown" ? "report.md" : "report.html"}`;
       store.ensureQaEvidenceComment(snapshot.task.id, snapshot.attemptId, "legacy-page", frozenUrl);
       expect(store.claimQaEvidenceCommentPost(snapshot.attemptId)).not.toBeNull();
 
@@ -98,13 +121,32 @@ test.each(["delivered", "ambiguous"] as const)(
         .update(JSON.stringify([snapshot.task.id, snapshot.attemptId]))
         .digest("hex");
 
-      original = `QA evidence (human-readable report)\n${frozenUrl}\nFactory task: ${snapshot.task.id}\nQA attempt: ${snapshot.attemptId}\n[factory-qa-evidence:${marker}]`;
+      const sibling = (name: string) => `https://evidence.example/${prefix}${name}`;
+
+      original =
+        format === "markdown"
+          ? [
+              span(
+                `QA evidence (human-readable report)\n${frozenUrl}\nFactory task: ${snapshot.task.id}\nQA attempt: ${snapshot.attemptId}\n[factory-qa-evidence:${marker}]`,
+              ),
+            ]
+          : [
+              span("QA: Blocked"),
+              span("\n0 passed · 0 failed · 0 blocked\n"),
+              span("View QA report", frozenUrl),
+              span(" · "),
+              span("Markdown", sibling("report.md")),
+              span(" · "),
+              span("JSON", sibling("report.json")),
+              span(" · "),
+              span("Artifact manifest", sibling("manifest.json")),
+            ];
       const errors: Error[] = [];
 
       const delivery = new NotionQaEvidenceDelivery(
         store,
         source,
-        { bucket: "synthetic-evidence", origin: "https://evidence.example" },
+        { bucket: "synthetic-evidence", origin: "https://factory.example" },
         (error) => errors.push(error),
       );
 
@@ -142,7 +184,7 @@ test.each([
     const database = openFactoryDatabase(":memory:");
     const store = new TaskStore(database);
     const errors: Error[] = [];
-    const comments: Array<{ id: string; rich_text: Array<{ plain_text: string }> }> = [];
+    const comments: Array<{ id: string; rich_text: ReturnType<typeof echoed> }> = [];
     let now = 1_000;
     let recovered = false;
     let postRequests = 0;
@@ -178,7 +220,7 @@ test.each([
 
         const comment = {
           id: "synthetic-comment",
-          rich_text: body.rich_text.map((part) => ({ plain_text: part.text.content })),
+          rich_text: echoed(body),
         };
 
         if (!recovered) {

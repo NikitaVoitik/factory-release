@@ -1,11 +1,15 @@
 import { createServer } from "node:http";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { S3Client } from "@aws-sdk/client-s3";
+import * as v from "valibot";
 import { openFactoryDatabase } from "../src/persistence/database.ts";
 import { TaskStore } from "../src/persistence/task-store.ts";
 import { DeploymentDrain } from "../src/coordinator/deployment-drain.ts";
 import { createControlPlaneHandler } from "../src/control-plane/handler.ts";
 import type { TaskInput } from "../src/tasks/task-input.ts";
 import { digestAttemptCredential } from "../src/attempt-credential.ts";
+import { QaEvidenceFiles } from "../src/control-plane/evidence.ts";
 
 const database = openFactoryDatabase(":memory:"),
   store = new TaskStore(database);
@@ -15,6 +19,135 @@ const port = Number(process.env.FACTORY_DEMO_PORT ?? 3218),
   origin = `http://127.0.0.1:${port}`;
 
 const now = new Date();
+
+// A loopback stand-in for the private evidence bucket, serving path-style GETs with byte ranges.
+const bucket = "factory-preview-evidence",
+  objects = new Map<string, Buffer>();
+
+const s3 = createServer((request, response) => {
+  const path = decodeURIComponent(new URL(request.url ?? "/", "http://s3.local").pathname),
+    object = objects.get(path.slice(`/${bucket}/`.length));
+
+  if (request.method !== "GET" || !path.startsWith(`/${bucket}/`) || !object) {
+    response.writeHead(404).end();
+
+    return;
+  }
+
+  const range = /^bytes=(\d+)-(\d+)$/u.exec(request.headers.range ?? "");
+
+  if (!range) {
+    response.writeHead(200, { "content-length": String(object.length) }).end(object);
+
+    return;
+  }
+
+  const start = Number(range[1]),
+    end = Math.min(Number(range[2]), object.length - 1);
+
+  response
+    .writeHead(206, {
+      "content-length": String(end - start + 1),
+      "content-range": `bytes ${start}-${end}/${object.length}`,
+    })
+    .end(object.subarray(start, end + 1));
+});
+
+await new Promise<void>((resolve) => s3.listen(0, "127.0.0.1", resolve));
+
+const s3Port = v.parse(v.object({ port: v.number() }), s3.address()).port;
+
+const evidenceClient = new S3Client({
+  region: "us-east-2",
+  endpoint: `http://127.0.0.1:${s3Port}`,
+  forcePathStyle: true,
+  maxAttempts: 1,
+  credentials: { accessKeyId: "SYNTHETIC", secretAccessKey: "SYNTHETIC" },
+});
+
+const fixtures = new URL("fixtures/qa-evidence/", import.meta.url);
+
+const artifacts = await Promise.all(
+  [
+    ["screenshot-001", "screenshot", "screenshots/desktop.png", "desktop.png"],
+    ["screenshot-002", "screenshot", "screenshots/mobile.png", "mobile.png"],
+    ["video-003", "video", "video/interaction.webm", "interaction.webm"],
+    ["snapshot-004", "snapshot", "snapshots/page.html", "page.html"],
+    ["console-005", "console", "diagnostics/console.log", "console.txt"],
+  ].map(async ([id, kind, path, file]) => ({
+    id,
+    kind,
+    path,
+    bytes: await readFile(new URL(file, fixtures)),
+  })),
+);
+
+const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+
+/** Upload a finalized package the way a QA worker does and return its manifest reference. */
+function uploadEvidence(
+  task: { id: string; title: string },
+  attemptId: string,
+  time: string,
+  report: { outcome: string; summary: string; blockingReason: string | null; checks: object[] },
+) {
+  const files = new Map([
+    [
+      "report.json",
+      Buffer.from(
+        JSON.stringify({
+          schemaVersion: 1,
+          generatedAt: time,
+          task: { ...task, pullRequests: [] },
+          attempt: { id: attemptId },
+          verdict: {
+            outcome: report.outcome,
+            summary: report.summary,
+            blockingReason: report.blockingReason,
+          },
+          checks: report.checks,
+          evidence: { status: "complete", warnings: [] },
+        }),
+      ),
+    ],
+    ["report.md", Buffer.from(`# QA ${report.outcome} — ${task.title}\n\n${report.summary}\n`)],
+  ]);
+
+  const manifest = Buffer.from(
+    JSON.stringify({
+      schemaVersion: 1,
+      taskId: task.id,
+      attemptId,
+      generatedAt: time,
+      artifacts: artifacts.map((artifact) => ({
+        id: artifact.id,
+        kind: artifact.kind,
+        path: artifact.path,
+        bytes: artifact.bytes.length,
+        sha256: sha256(artifact.bytes),
+        createdAt: time,
+        capturedAt: [time],
+      })),
+      reportFiles: Object.fromEntries(
+        [...files].map(([name, bytes]) => [name, { bytes: bytes.length, sha256: sha256(bytes) }]),
+      ),
+    }),
+  );
+
+  const prefix = `qa/${task.id}/${attemptId}/${sha256(manifest)}-${randomUUID()}/`;
+
+  for (const artifact of artifacts) {
+    objects.set(prefix + artifact.path, artifact.bytes);
+  }
+
+  for (const [name, bytes] of files) {
+    objects.set(prefix + name, bytes);
+  }
+
+  objects.set(prefix + "manifest.json", manifest);
+
+  return { bucket, key: prefix + "manifest.json", sha256: sha256(manifest) };
+}
 
 const samples = [
   { id: "3122", title: "Show a loading state on the save button", status: "in_qa", pr: 1717 },
@@ -155,7 +288,7 @@ for (const [index, sample] of samples.entries()) {
           observed: passed
             ? "The interaction completed at 1440 × 1000 with no browser errors."
             : "The deployment revision is not confirmed.",
-          evidence: passed ? ["screenshots/desktop.png", "videos/interaction.webm"] : [],
+          evidence: passed ? ["screenshots/desktop.png", "video/interaction.webm"] : [],
           startedAt: time,
           completedAt: time,
         },
@@ -171,6 +304,21 @@ for (const [index, sample] of samples.entries()) {
           startedAt: time,
           completedAt: time,
         },
+        // One preview pass records a check it could not finish.
+        ...(sample.id === "3183"
+          ? [
+              {
+                checkId: "external-storage",
+                name: "External storage upload",
+                status: "blocked",
+                expected: "Attachments upload to the external storage provider.",
+                observed: "The sandbox has no access to the external storage provider.",
+                evidence: [],
+                startedAt: time,
+                completedAt: time,
+              },
+            ]
+          : []),
       ],
       repositories: [
         {
@@ -179,25 +327,30 @@ for (const [index, sample] of samples.entries()) {
           commit: "ef699683e3e43be19697beb42a547063615d6e13",
         },
       ],
-      evidencePackage: passed
-        ? {
-            status: "complete",
-            warnings: [],
-            directory: "demo",
-            report: "report.json",
-            manifest: "manifest.json",
-          }
-        : { status: "unavailable", warnings: ["No product checks were evaluated."] },
     };
+
+    const evidencePackage = passed
+      ? {
+          status: "complete",
+          warnings: [],
+          manifestRef: uploadEvidence({ id, title: sample.title }, attemptId, time, report),
+        }
+      : { status: "unavailable", warnings: ["No product checks were evaluated."] };
 
     database.$client
       .prepare("INSERT INTO qa_reports(attempt_id,task_id,report_json,created_at) VALUES(?,?,?,?)")
-      .run(attemptId, id, JSON.stringify(report), time);
+      .run(attemptId, id, JSON.stringify({ ...report, evidencePackage }), time);
     database.$client
       .prepare(
         "INSERT INTO notion_qa_evidence_comments(attempt_id,task_id,page_id,url,delivered_at) VALUES(?,?,?,?,?)",
       )
-      .run(attemptId, id, id, `${origin}/report.html`, passed ? time : null);
+      .run(
+        attemptId,
+        id,
+        id,
+        `https://preview-evidence.invalid/${attemptId}`,
+        passed ? time : null,
+      );
   }
 }
 
@@ -254,20 +407,11 @@ const handler = createControlPlaneHandler({
     }),
   },
   syncEvidence: async () => {},
+  evidenceFiles: new QaEvidenceFiles(bucket, evidenceClient),
 });
 
 const server = createServer((request, response) => {
   const path = new URL(request.url ?? "/", "http://fixture").pathname;
-
-  if (path === "/report.html") {
-    response
-      .writeHead(200, { "content-type": "text/html" })
-      .end(
-        '<!doctype html><html lang="en"><title>Factory preview evidence</title><body><h1>Preview evidence report</h1><p>This fixture is isolated from live Factory. No real QA run is represented here.</p></body></html>',
-      );
-
-    return;
-  }
 
   void handler(request, response, path).then((handled) => {
     if (!handled) {
@@ -285,6 +429,8 @@ server.listen(port, "127.0.0.1", () =>
 );
 
 function shutdown() {
+  s3.close();
+  evidenceClient.destroy();
   server.close(() => {
     database.$client.close();
     process.exit(0);

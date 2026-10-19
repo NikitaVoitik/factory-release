@@ -2,6 +2,7 @@ import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 import * as v from "valibot";
 import { operatorSession, appOrigin } from "@/server/auth";
+import { callFactory } from "@/server/factory-api";
 import {
   CONTROL_ACTION_SCHEMA,
   CONTROL_SNAPSHOT_SCHEMA,
@@ -67,39 +68,15 @@ async function proxy(request: NextRequest, context: RouteContext) {
   }
 
   try {
-    const origin = process.env.FACTORY_API_ORIGIN,
-      token = process.env.FACTORY_CONTROL_PLANE_TOKEN;
+    const upstream = await callFactory(path, {
+      method: request.method,
+      headers: { "content-type": "application/json", "x-factory-actor": session.email },
+      body,
+    });
 
-    if (!origin || !token) {
+    if (!upstream) {
       return NextResponse.json({ error: "factory_not_configured" }, { status: 503 });
     }
-
-    const url = new URL(origin);
-
-    if (
-      url.username ||
-      url.password ||
-      url.search ||
-      url.hash ||
-      url.pathname !== "/" ||
-      (url.protocol !== "https:" &&
-        !(url.protocol === "http:" && ["127.0.0.1", "localhost"].includes(url.hostname)))
-    ) {
-      throw new Error("Invalid Factory API origin");
-    }
-
-    const upstream = await fetch(new URL("/control-plane/v1/" + path, url), {
-      method: request.method,
-      headers: {
-        authorization: `Bearer ${token}`,
-        "content-type": "application/json",
-        "x-factory-actor": session.email,
-      },
-      body,
-      cache: "no-store",
-      redirect: "error",
-      signal: AbortSignal.timeout(20_000),
-    });
 
     if (!upstream.ok) {
       return NextResponse.json(

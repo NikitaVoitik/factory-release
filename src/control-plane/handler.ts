@@ -13,6 +13,7 @@ import {
   type ControlTask,
   type ControlDetail,
 } from "./contracts.ts";
+import { serveEvidence, type QaEvidenceFiles } from "./evidence.ts";
 
 export interface ControlPlaneOptions {
   readonly database: FactoryDatabase;
@@ -27,6 +28,7 @@ export interface ControlPlaneOptions {
   readonly resume?: () => void;
   readonly notion?: NotionTaskSource;
   readonly syncEvidence?: () => Promise<void>;
+  readonly evidenceFiles?: QaEvidenceFiles;
 }
 
 export function createControlPlaneHandler(options: ControlPlaneOptions) {
@@ -73,6 +75,21 @@ export function createControlPlaneHandler(options: ControlPlaneOptions) {
           task ? 200 : 404,
           task ? detail(options, task) : { error: "task_not_found" },
         );
+
+        return true;
+      }
+
+      const evidence =
+        /^\/control-plane\/v1\/evidence\/([A-Za-z0-9_-]{1,128})\/([A-Za-z0-9_-]{1,128})(?:\/(files\/report\.json|files\/report\.md|artifacts\/[^/]{1,384}))?$/u.exec(
+          pathname,
+        );
+
+      if (request.method === "GET" && evidence) {
+        await serveEvidence(options.store, options.evidenceFiles, request, response, {
+          taskId: evidence[1],
+          attemptId: evidence[2],
+          file: evidence[3],
+        });
 
         return true;
       }
@@ -351,8 +368,8 @@ function detail(options: ControlPlaneOptions, task: Task): ControlDetail {
     }
 
     const delivery = db
-      .prepare<[string], { url: string; deliveredAt: string | null }>(
-        "SELECT url,delivered_at AS deliveredAt FROM notion_qa_evidence_comments WHERE attempt_id=?",
+      .prepare<[string], { deliveredAt: string | null }>(
+        "SELECT delivered_at AS deliveredAt FROM notion_qa_evidence_comments WHERE attempt_id=?",
       )
       .get(row.attemptId);
 
@@ -364,7 +381,6 @@ function detail(options: ControlPlaneOptions, task: Task): ControlDetail {
       blockingReason: saved.report.blockingReason,
       packageStatus: saved.report.evidencePackage.status,
       warnings: saved.report.evidencePackage.warnings,
-      reportUrl: delivery?.url ?? null,
       deliveredAt: delivery?.deliveredAt ?? null,
       checks: saved.report.checks.map((check) => ({
         name: check.name,

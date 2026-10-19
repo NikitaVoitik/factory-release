@@ -30,7 +30,6 @@ afterEach(async () => {
 it.each([
   "success",
   "corrupt",
-  "corrupt-html",
   "lost-response",
   "callback-unavailable",
   "finalization-failure",
@@ -93,10 +92,7 @@ it.each([
 
         objects.set(
           key,
-          (scenario === "corrupt" && key.endsWith("/evidence.txt")) ||
-            (scenario === "corrupt-html" && key.endsWith("/report.html"))
-            ? Buffer.from("bad")
-            : data,
+          scenario === "corrupt" && key.endsWith("/evidence.txt") ? Buffer.from("bad") : data,
         );
         contentTypes.set(key, request.headers["content-type"]);
 
@@ -223,7 +219,7 @@ it.each([
         .digest("hex"),
     ).toBe(createHash("sha256").update(video).digest("hex"));
 
-    for (const name of ["report.json", "report.md", "report.html"] as const) {
+    for (const name of ["report.json", "report.md"] as const) {
       const file = objects.get(`/private-evidence/${key.replace("manifest.json", name)}`);
 
       if (!file) {
@@ -236,10 +232,10 @@ it.each([
       });
     }
 
-    expect(report.evidencePackage.manifestRef.reportFile).toBe("report.html");
-    expect(
-      contentTypes.get(`/private-evidence/${key.replace("manifest.json", "report.html")}`),
-    ).toBe("text/html; charset=utf-8");
+    // Evidence is read through Factory pages; no static HTML viewer is published or advertised.
+    expect(packaged.reportFiles["report.html"]).toBeUndefined();
+    expect(report.evidencePackage.manifestRef.reportFile).toBeUndefined();
+    expect([...objects.keys()].some((path) => path.endsWith("/report.html"))).toBe(false);
     expect(
       contentTypes.get(
         `/private-evidence/${key.replace("manifest.json", "screenshots/browser.png")}`,
@@ -283,7 +279,7 @@ it.each([
     );
     expect([...objects.keys()].some((path) => path.endsWith("network.har"))).toBe(false);
     expect(
-      objects.get(`/private-evidence/${key.replace("manifest.json", "report.html")}`),
+      objects.get(`/private-evidence/${key.replace("manifest.json", "report.md")}`),
     ).toBeDefined();
 
     const savedReport = v.parse(

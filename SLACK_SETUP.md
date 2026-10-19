@@ -69,14 +69,10 @@ The coordinator also needs:
   Never commit or attach the file. Raw browser recordings can still contain secrets;
   retain only evidence processed by the existing QA artifact sanitization.
 - For QA report links, verified S3 evidence configuration and
-  `FACTORY_QA_EVIDENCE_DOWNLOAD_BUCKET` / `FACTORY_QA_EVIDENCE_DOWNLOAD_ORIGIN`.
-  The download bucket must match the evidence bucket.
-
-The download origin must be HTTPS and expose only the approved `report.md` dataset.
-All other evidence and session objects remain private. Public report text is not automatically
-PII-safe. The existing deployment policy and unauthenticated download verification in
-[`NOTION_QA_EVIDENCE.md`](NOTION_QA_EVIDENCE.md) apply to Slack too; Notion credentials are
-not required for Slack delivery.
+  `FACTORY_QA_EVIDENCE_PAGE_ORIGIN` (the control panel origin; see
+  [`NOTION_QA_EVIDENCE.md`](NOTION_QA_EVIDENCE.md)). Links open the panel's public evidence
+  page for that exact attempt. Report text is not automatically PII-safe. Notion credentials are
+  not required for Slack delivery.
 
 Start with `pnpm factory:server`. At startup, `auth.test` must identify a workspace in the
 allowlist. The coordinator opens Socket Mode only after its HTTP server is listening.
@@ -123,7 +119,7 @@ conversation context preserves requested checks and PR references.
 
 Only the exact accepted attempt can produce its verdict and report link. The shared runner
 records that authoritative result in the same saved conversation before returning it to Slack;
-the model's acknowledgement cannot substitute a verdict or URL. If evidence or download
+the model's acknowledgement cannot substitute a verdict or URL. If evidence or evidence page
 configuration is unavailable, the reply says so rather than inventing a link. QA never creates
 a Notion task or automatically queues software repair.
 

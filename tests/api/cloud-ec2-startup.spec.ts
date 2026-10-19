@@ -48,23 +48,25 @@ test("main defaults to local and incomplete remote opt-in fails before binding",
     for (const { evidence, expected } of [
       {
         evidence: {},
-        expected: /QA evidence download requires/u,
+        expected: /QA evidence pages require S3 evidence and the control plane/u,
       },
       {
+        // Links open control-panel pages served through the control plane.
         evidence: {
           FACTORY_QA_EVIDENCE_MODE: "s3",
-          FACTORY_QA_EVIDENCE_BUCKET: "other-bucket",
+          FACTORY_QA_EVIDENCE_BUCKET: "synthetic-evidence",
           FACTORY_QA_EVIDENCE_REGION: "us-east-1",
         },
-        expected: /QA evidence download requires/u,
+        expected: /QA evidence pages require S3 evidence and the control plane/u,
       },
       {
-        // Downloads also serve Slack: valid settings do not require Notion.
+        // Pages also serve Slack: valid settings do not require Notion.
         // The missing HTTPS listener must still prevent S3 QA startup.
         evidence: {
           FACTORY_QA_EVIDENCE_MODE: "s3",
           FACTORY_QA_EVIDENCE_BUCKET: "synthetic-evidence",
           FACTORY_QA_EVIDENCE_REGION: "us-east-1",
+          FACTORY_CONTROL_PLANE_TOKEN: "synthetic-management-token-1234567890",
         },
         expected: /Remote QA evidence requires a bucket, region and worker HTTPS listener/u,
       },
@@ -79,8 +81,7 @@ test("main defaults to local and incomplete remote opt-in fails before binding",
             PATH: process.env.PATH,
             HOME: root,
             FACTORY_PORT: String(configurationPort),
-            FACTORY_QA_EVIDENCE_DOWNLOAD_BUCKET: "synthetic-evidence",
-            FACTORY_QA_EVIDENCE_DOWNLOAD_ORIGIN: "https://evidence.example",
+            FACTORY_QA_EVIDENCE_PAGE_ORIGIN: "https://factory.example",
             ...evidence,
           },
           timeout: 5_000,

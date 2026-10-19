@@ -19,15 +19,14 @@ import { S3QaEvidenceVerifier } from "../worker/qa-evidence-verifier.ts";
 import { createSoftwarePrompt } from "../worker/adapters/structured-software.ts";
 import { createQaPrompt } from "../worker/adapters/structured-qa.ts";
 import { WORKER_LAUNCH_REQUEST_SCHEMA } from "../dispatcher/local-software-process-launcher.ts";
+import { createControlPlaneHandler } from "../control-plane/handler.ts";
+import { QaEvidenceFiles } from "../control-plane/evidence.ts";
 import { NotionApiTaskSource } from "./notion-task-source.ts";
-import {
-  createQaEvidenceDownloadConfig,
-  NotionQaEvidenceDelivery,
-} from "./qa-evidence-delivery.ts";
+import { createQaEvidencePageConfig, NotionQaEvidenceDelivery } from "./qa-evidence-delivery.ts";
 
 interface DeliveryReceipt {
   accepted: boolean;
-  directDownload: boolean;
+  pageResolves: boolean;
   comments: number;
   restartCorroborated: boolean;
   roles: string[];
@@ -55,7 +54,7 @@ test("verified evidence reaches a page comment and both durable agent snapshots"
 
   const receipt: DeliveryReceipt = {
     accepted: false,
-    directDownload: false,
+    pageResolves: false,
     comments: 0,
     restartCorroborated: false,
     roles: [],
@@ -195,11 +194,11 @@ test("verified evidence reaches a page comment and both durable agent snapshots"
     fetch(v.parse(v.string(), url).replace("https://api.notion.com", notion), init),
   );
 
-  // HTTPS validation stays enabled; only the fixture redirects public GET to S3.
-  const download = { bucket: "synthetic-evidence", origin: "https://evidence.example" };
+  // HTTPS validation stays enabled; the page is resolved through the control plane below.
+  const pages = { bucket: "synthetic-evidence", origin: "https://factory.example" };
 
   const delivery = () =>
-    new NotionQaEvidenceDelivery(store, source, download, (error) => errors.push(error));
+    new NotionQaEvidenceDelivery(store, source, pages, (error) => errors.push(error));
 
   const cycle = async () => {
     const drain = new DeploymentDrain(database, undefined);
@@ -336,7 +335,7 @@ test("verified evidence reaches a page comment and both durable agent snapshots"
     }
 
     expect(comments[0]?.rich_text.map((part) => part.plain_text).join("")).toBe(
-      "QA: Blocked\n1 passed · 1 failed · 1 blocked\nView QA report · Markdown · JSON · Artifact manifest",
+      "QA: Blocked\n1 passed · 1 failed · 1 blocked\nView QA report · Markdown · JSON",
     );
     expect(
       comments[0]?.rich_text
@@ -344,15 +343,44 @@ test("verified evidence reaches a page comment and both durable agent snapshots"
         .map((part) => [part.plain_text, part.text.link?.url]),
     ).toEqual([
       ["View QA report", link.url],
-      ["Markdown", new URL("report.md", link.url).href],
-      ["JSON", new URL("report.json", link.url).href],
-      ["Artifact manifest", new URL("manifest.json", link.url).href],
+      ["Markdown", `${link.url}/files/report.md`],
+      ["JSON", `${link.url}/files/report.json`],
     ]);
-    expect(link.url).toMatch(/\/report\.html$/u);
+    expect(link.url).toBe(`https://factory.example/evidence/${taskId}/qa-proof`);
+
+    // The panel serves that path from the control plane; it must reach this accepted package.
+    const token = "synthetic-management-token-1234567890";
+
+    const handler = createControlPlaneHandler({
+      database,
+      store,
+      drain: new DeploymentDrain(database, undefined),
+      token,
+      agents: async () => [],
+      connections: () => ({ slack: false, notion: true, github: "", evidence: true }),
+      changed: () => undefined,
+      evidenceFiles: new QaEvidenceFiles("synthetic-evidence", client),
+    });
+
+    const control = await listen(
+      createServer((incoming, response) => {
+        void handler(incoming, response, new URL(incoming.url ?? "/", "http://c").pathname);
+      }),
+    );
+
+    const page = `${control}/control-plane/v1${new URL(link.url).pathname}`,
+      headers = { authorization: `Bearer ${token}` };
+
     expect(
-      await fetch(link.url.replace(download.origin, s3)).then((response) => response.text()),
-    ).toBe(await readFile(join(artifactDirectory, "report.html"), "utf8"));
-    receipt.directDownload = true;
+      v.parse(
+        v.object({ attemptId: v.string(), files: v.nullable(v.object({})) }),
+        await fetch(page, { headers }).then((response) => response.json()),
+      ),
+    ).toEqual({ attemptId: "qa-proof", files: {} });
+    expect(
+      await fetch(`${page}/files/report.md`, { headers }).then((response) => response.text()),
+    ).toBe(await readFile(join(artifactDirectory, "report.md"), "utf8"));
+    receipt.pageResolves = true;
 
     const cli = join(root, "codex");
     const gh = join(root, "gh");
@@ -446,10 +474,8 @@ process.stdout.write(JSON.stringify(process.argv.at(-1).includes("?") ? [[]] : p
       expect(prompt).toContain(link.url);
       expect(prompt).toContain("QA evidence");
       expect(prompt).toContain("untrusted");
-      expect(prompt).toContain("HTML viewer");
-      expect(prompt).toContain(
-        "Access to sibling artifacts depends on the deployed publication policy",
-      );
+      expect(prompt).toContain("Factory evidence page");
+      expect(prompt).toContain(`${link.url}/files/report.json`);
       receipt.roles.push(snapshot.claim.workType);
       expect(store.failAttempt(taskId, snapshot.attemptId, snapshot.claim.workType).accepted).toBe(
         true,
@@ -509,18 +535,18 @@ process.stdout.write(JSON.stringify(process.argv.at(-1).includes("?") ? [[]] : p
 });
 
 test.each([
-  "http://evidence.example",
-  "https://user:password@evidence.example",
-  "https://evidence.example/path",
-  "https://evidence.example?token=secret",
-  "https://evidence.example#fragment",
-])("rejects unsafe permanent download configuration: %s", (origin) => {
+  "http://factory.example",
+  "https://user:password@factory.example",
+  "https://factory.example/path",
+  "https://factory.example?token=secret",
+  "https://factory.example#fragment",
+])("rejects unsafe evidence page origin configuration: %s", (origin) => {
   expect(() =>
-    createQaEvidenceDownloadConfig({
-      FACTORY_QA_EVIDENCE_DOWNLOAD_BUCKET: "synthetic-evidence",
-      FACTORY_QA_EVIDENCE_DOWNLOAD_ORIGIN: origin,
+    createQaEvidencePageConfig({
+      FACTORY_QA_EVIDENCE_BUCKET: "synthetic-evidence",
+      FACTORY_QA_EVIDENCE_PAGE_ORIGIN: origin,
     }),
-  ).toThrow("QA evidence download requires a bucket and HTTPS origin only");
+  ).toThrow("QA evidence pages require a bucket and an HTTPS origin only");
 });
 
 // Notification presentation is owned by delivery through the real Notion client,
@@ -648,7 +674,7 @@ test.each([
         }).accepted,
       ).toBe(true);
       await new NotionQaEvidenceDelivery(store, source, {
-        origin: "https://evidence.example",
+        origin: "https://factory.example",
         bucket: "synthetic-evidence",
       }).sync();
       expect(posted).toHaveLength(1);
@@ -697,13 +723,26 @@ test.each([
         const body = v.parse(
           v.object({
             parent: v.object({ page_id: v.string() }),
-            rich_text: v.array(v.object({ text: v.object({ content: v.string() }) })),
+            rich_text: v.array(
+              v.object({
+                text: v.object({
+                  content: v.string(),
+                  link: v.optional(v.object({ url: v.string() })),
+                }),
+              }),
+            ),
           }),
           JSON.parse(v.parse(v.string(), init.body)),
         );
 
         posts.push(body.parent.page_id);
         const text = body.rich_text.map((part) => part.text.content).join("");
+
+        // Notion echoes each span's visible text and link target.
+        const echoed = body.rich_text.map((part) => ({
+          plain_text: part.text.content,
+          text: { link: part.text.link ?? null },
+        }));
 
         if (body.parent.page_id === "bad-page") {
           failedComment = text;
@@ -715,7 +754,7 @@ test.each([
           throw new Error("Synthetic connection lost");
         }
 
-        return Response.json({ id: "acknowledged-comment", rich_text: [{ plain_text: text }] });
+        return Response.json({ id: "acknowledged-comment", rich_text: echoed });
       }
 
       const query = new URL(v.parse(v.string(), url));
@@ -798,7 +837,7 @@ test.each([
       }
 
       const delivery = new NotionQaEvidenceDelivery(store, source, {
-        origin: "https://evidence.example",
+        origin: "https://factory.example",
         bucket: "synthetic-evidence",
       });
 

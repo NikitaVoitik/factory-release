@@ -41,6 +41,13 @@ internet :80/:443 ─► factory-control-panel-tls (Caddy, pinned digest, host n
   listener (port 3213, not 3212, which is the worker HTTPS port) is published to host loopback
   only and requires the separate management token. `/control-plane/v1/` is not routed through
   the worker HTTPS listener.
+- **Evidence.** `https://factory.example.com/evidence/<task>/<attempt>` is public (no sign-in).
+  The panel proxies it to the control plane, which reads the accepted manifest and its files from
+  the QA evidence bucket with the coordinator's existing S3 access; the panel holds no AWS
+  credentials. Without `FACTORY_QA_EVIDENCE_MODE=s3` pages still show the verdict and checks but
+  no files. Preparation sets the coordinator's `FACTORY_QA_EVIDENCE_PAGE_ORIGIN` to
+  `FACTORY_UI_URL` whenever this panel is configured, so Notion comments, Slack replies and agent
+  prompts link these pages; without the panel, no evidence links are published.
 - **TLS.** Caddy obtains and renews the Let's Encrypt certificate for the `FACTORY_UI_URL`
   hostname automatically (HTTP-01/TLS-ALPN-01 on 80/443) and redirects HTTP to HTTPS. Its admin
   API is disabled, its root filesystem is read-only, and certificates persist in

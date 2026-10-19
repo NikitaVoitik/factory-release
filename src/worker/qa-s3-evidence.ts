@@ -12,7 +12,6 @@ import {
   QA_MANIFEST_FILENAME,
   QA_REPORT_JSON_FILENAME,
   QA_REPORT_MARKDOWN_FILENAME,
-  QA_REPORT_HTML_FILENAME,
   parseQaArtifactManifest,
   type FinalizedQaArtifacts,
 } from "./qa-artifacts.ts";
@@ -65,14 +64,10 @@ export async function uploadQaS3Evidence(
       try {
         const details = await file.stat();
 
-        const isHtmlReport =
-          path === QA_REPORT_HTML_FILENAME && manifest.reportFiles["report.html"] !== undefined;
-
         const limit =
           path === QA_MANIFEST_FILENAME ||
           path === QA_REPORT_JSON_FILENAME ||
-          path === QA_REPORT_MARKDOWN_FILENAME ||
-          isHtmlReport
+          path === QA_REPORT_MARKDOWN_FILENAME
             ? QA_EVIDENCE_MAX_METADATA_BYTES
             : QA_EVIDENCE_MAX_FILE_BYTES;
 
@@ -87,7 +82,7 @@ export async function uploadQaS3Evidence(
 
         total += fingerprint.bytes;
 
-        if (total > QA_EVIDENCE_MAX_TOTAL_BYTES + 4 * QA_EVIDENCE_MAX_METADATA_BYTES) {
+        if (total > QA_EVIDENCE_MAX_TOTAL_BYTES + 3 * QA_EVIDENCE_MAX_METADATA_BYTES) {
           throw new Error("QA evidence exceeds upload limit");
         }
 
@@ -107,7 +102,7 @@ export async function uploadQaS3Evidence(
             Key: objectKey,
             Body: file.createReadStream({ start: 0, autoClose: false }),
             ContentLength: fingerprint.bytes,
-            ContentType: isHtmlReport ? "text/html; charset=utf-8" : evidenceContentType(path),
+            ContentType: evidenceContentType(path),
             IfNoneMatch: "*",
             ChecksumSHA256: Buffer.from(fingerprint.sha256, "hex").toString("base64"),
           }),
@@ -159,23 +154,10 @@ export async function uploadQaS3Evidence(
     await putVerified(QA_REPORT_JSON_FILENAME, manifest.reportFiles["report.json"]);
     await putVerified(QA_REPORT_MARKDOWN_FILENAME, manifest.reportFiles["report.md"]);
 
-    if (manifest.reportFiles["report.html"]) {
-      await putVerified(QA_REPORT_HTML_FILENAME, manifest.reportFiles["report.html"]);
-    }
-
     const versionId = await putVerified(QA_MANIFEST_FILENAME, {
       bytes: manifestBytes.length,
       sha256: digest,
     });
-
-    const remoteRef: ReturnType<typeof parseQaS3ManifestRef> = {
-      ...manifestRef,
-      versionId,
-    };
-
-    if (manifest.reportFiles["report.html"]) {
-      remoteRef.reportFile = QA_REPORT_HTML_FILENAME;
-    }
 
     return {
       ...finalized.deliveryReport,
@@ -185,7 +167,7 @@ export async function uploadQaS3Evidence(
             ? "complete"
             : "incomplete",
         warnings: finalized.deliveryReport.evidencePackage.warnings,
-        manifestRef: remoteRef,
+        manifestRef: { ...manifestRef, versionId },
       },
     };
   } finally {

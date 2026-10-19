@@ -1,7 +1,6 @@
 import { test, expect, type Page } from "@playwright/test";
 import { SignJWT } from "jose";
-
-const secret = "isolated-ui-session-secret-1234567890abcdef";
+import { secret, signIn } from "./session";
 
 // On narrow screens the sidebar is an off-canvas sheet that the operator opens first.
 async function navigate(page: Page, isMobile: boolean, name: string) {
@@ -16,28 +15,7 @@ async function navigate(page: Page, isMobile: boolean, name: string) {
 }
 
 test.beforeEach(async ({ context }) => {
-  const token = await new SignJWT({
-    email: "operator@example.com",
-    name: "Nikita",
-    emailVerified: true,
-  })
-    .setProtectedHeader({ alg: "HS256" })
-    .setIssuer("product-factory-ui")
-    .setAudience("product-factory-ui")
-    .setSubject("synthetic-operator")
-    .setIssuedAt()
-    .setExpirationTime("1h")
-    .sign(new TextEncoder().encode(secret));
-
-  await context.addCookies([
-    {
-      name: "factory-session",
-      value: token,
-      url: "http://127.0.0.1:3100",
-      httpOnly: true,
-      sameSite: "Lax",
-    },
-  ]);
+  await signIn(context);
 });
 
 test("operator can inspect evidence, filter tasks, and pause admission without cancelling active work", async ({
@@ -56,7 +34,7 @@ test("operator can inspect evidence, filter tasks, and pause admission without c
   await expect(page.getByText("All evidence verified", { exact: true })).toBeVisible();
   await expect(page.getByRole("link", { name: "Open full report" })).toHaveAttribute(
     "href",
-    /report\.html/,
+    /^\/evidence\/00000000-0000-4000-8000-000000003163\/[0-9a-f-]{36}$/,
   );
   await page.keyboard.press("Escape");
   await navigate(page, isMobile, "Overview");

@@ -1,8 +1,8 @@
 """Offline regression: python3 -m unittest discover -s tools -p 'test_prepare_coordinator_host.py'.
 
-Failure inventory: metadata fails to enable both download keys, stale credential
-keys survive disabled metadata, unsafe origins reach preparation, or refusal
-prints credential-bearing input; an optional control panel env is not installed
+Failure inventory: a configured control panel does not enable evidence page links at its
+URL, stale or retired evidence link keys survive preparation, an unsafe panel URL reaches
+the runtime, or refusal prints credential-bearing input; an optional control panel env is not installed
 privately, survives removal of its S3 object, or is installed with a management
 token that differs from the coordinator's runtime.env. Host identity and external commands are mocked;
 metadata parsing, env parsing, merging, and configuration publication are real.
@@ -24,9 +24,9 @@ import prepare_coordinator_host as prepare
 
 
 IMAGE = "example.test/factory@sha256:" + "a" * 64
-ORIGIN = "https://synthetic-evidence.s3.eu-west-1.amazonaws.com"
-BUCKET_KEY = "FACTORY_QA_EVIDENCE_DOWNLOAD_BUCKET"
-ORIGIN_KEY = "FACTORY_QA_EVIDENCE_DOWNLOAD_ORIGIN"
+PANEL_URL = "https://factory.example.test"
+PAGE_KEY = "FACTORY_QA_EVIDENCE_PAGE_ORIGIN"
+RETIRED_KEYS = ("FACTORY_QA_EVIDENCE_DOWNLOAD_BUCKET", "FACTORY_QA_EVIDENCE_DOWNLOAD_ORIGIN")
 SYNTHETIC_SECRET = "synthetic-secret-not-a-credential"
 PANEL_TOKEN = "synthetic-management-token-not-a-credential"
 
@@ -55,7 +55,7 @@ class CoordinatorPreparationContracts(unittest.TestCase):
     def write_metadata(self, item):
         self.resources.write_text(json.dumps({"factory_runtime_resources": {"value": item}}))
 
-    def prepare_runtime(self, item, panel_token=None, runtime_token=PANEL_TOKEN):
+    def prepare_runtime(self, item, panel_token=None, runtime_token=PANEL_TOKEN, panel_url=PANEL_URL):
         self.write_metadata(item)
         base = self.root / "factory"
         base.mkdir(mode=0o700, exist_ok=True)
@@ -93,7 +93,8 @@ class CoordinatorPreparationContracts(unittest.TestCase):
                     "FACTORY_CODEX_CLOUD_ENVIRONMENT_ID=synthetic\n"
                     "FACTORY_CODEX_CLOUD_BASE_BRANCH=main\n"
                     f"SYNTHETIC_TOKEN={SYNTHETIC_SECRET}\n"
-                    f"{BUCKET_KEY}=stale-bucket\n{ORIGIN_KEY}=https://stale.invalid\n"
+                    "".join(f"{key}=stale\n" for key in RETIRED_KEYS)
+                    + f"{PAGE_KEY}=https://stale.invalid\n"
                     f"FACTORY_CONTROL_PLANE_TOKEN={runtime_token}\n"
                     "FACTORY_CONTROL_PLANE_PORT=4000\n"
                 )
@@ -104,7 +105,7 @@ class CoordinatorPreparationContracts(unittest.TestCase):
                     self.assertEqual(panel.parent, staged.parent)
                     receipt["control_panel_env"] = None
                     if panel_token is not None:
-                        panel.write_text(f"FACTORY_UI_URL=https://factory.example.test\n"
+                        panel.write_text(f"FACTORY_UI_URL={panel_url}\n"
                                          f"FACTORY_CONTROL_PLANE_TOKEN={panel_token}\n")
                         panel.chmod(0o600)
                         receipt["control_panel_env"] = str(panel)
@@ -133,20 +134,23 @@ class CoordinatorPreparationContracts(unittest.TestCase):
         self.panel_status = result["control_panel"]
         return dict(line.split("=", 1) for line in (base / "runtime.env").read_text().splitlines())
 
-    def test_preparation_enables_metadata_pair_and_reruns_remove_stale_delivery(self):
-        enabled = self.prepare_runtime({**metadata(), "evidence_download_origin": ORIGIN})
-        self.assertEqual(enabled[BUCKET_KEY], "synthetic-evidence")
-        self.assertEqual(enabled[ORIGIN_KEY], ORIGIN)
+    def test_control_panel_url_enables_evidence_pages_and_stale_keys_are_removed(self):
+        enabled = self.prepare_runtime(metadata(), panel_token=PANEL_TOKEN)
+        self.assertEqual(enabled[PAGE_KEY], PANEL_URL)
         self.assertEqual(enabled["FACTORY_QA_EVIDENCE_BUCKET"], "synthetic-evidence")
         self.assertEqual(enabled["SYNTHETIC_TOKEN"], SYNTHETIC_SECRET)
         # The native Cloud bridge adopts renewed Codex logins from this pinned owner's bucket.
         self.assertEqual(enabled["FACTORY_CREDENTIALS_ACCOUNT_ID"], "123456789012")
-        for disabled in (metadata(), {**metadata(), "evidence_download_origin": None}):
+        for key in RETIRED_KEYS:
+            self.assertNotIn(key, enabled)
+        # Retired S3 download metadata no longer enables anything, and is not a refusal.
+        legacy = {**metadata(), "evidence_download_origin": "https://legacy.example.test"}
+        for disabled in (metadata(), legacy):
             with self.subTest(metadata=disabled):
                 settings = self.prepare_runtime(disabled)
-                self.assertNotIn(BUCKET_KEY, settings)
-                self.assertNotIn(ORIGIN_KEY, settings)
-                self.assertEqual(settings["FACTORY_QA_EVIDENCE_BUCKET"], "synthetic-evidence")
+                self.assertNotIn(PAGE_KEY, settings)
+                for key in RETIRED_KEYS:
+                    self.assertNotIn(key, settings)
 
     def test_optional_control_panel_env_is_private_token_matched_and_removable(self):
         panel = self.root / "factory" / "control-panel.env"
@@ -166,29 +170,22 @@ class CoordinatorPreparationContracts(unittest.TestCase):
         self.assertEqual(self.panel_status, "not-configured")
         self.assertFalse(panel.exists())
 
-    def test_plan_refuses_unsafe_origin_without_echo_or_provider_access(self):
-        for origin in (
-            "", 123, "http://example.test", "https://",
+    def test_unsafe_control_panel_url_is_refused_before_publication(self):
+        for url in (
+            "", "http://example.test", "https://",
             f"https://{SYNTHETIC_SECRET}:password@example.test",
-            "https://@example.test", "https://example.test/report.md",
+            "https://@example.test", "https://example.test/evidence",
             "https://example.test/", "https://example.test?token=" + SYNTHETIC_SECRET,
-            "https://example.test#", "https://example.test?",
-            "https://example.test:invalid", "https://example.test:99999",
-            "https://example.test\n", " https://example.test",
+            "https://example.test#", "https://example.test:invalid",
+            "https://example.test:99999", " https://example.test",
             "https://example.test:443", "https://example.test:08443",
         ):
-            with self.subTest(origin=origin):
-                self.write_metadata({**metadata(), "evidence_download_origin": origin})
-                result = subprocess.run(
-                    [sys.executable, str(Path(prepare.__file__)), "--plan",
-                     "--resources-json", str(self.resources), "--image", IMAGE],
-                    capture_output=True, text=True, check=False,
-                )
-                self.assertEqual(result.returncode, 1)
-                self.assertEqual(result.stdout, "")
-                self.assertEqual(json.loads(result.stderr)["status"], "refused")
-                self.assertNotIn(SYNTHETIC_SECRET, result.stderr)
-                self.assertFalse((self.root / "factory").exists())
+            with self.subTest(url=url):
+                with self.assertRaises(prepare.Refusal) as refused:
+                    self.prepare_runtime(metadata(), panel_token=PANEL_TOKEN, panel_url=url)
+                self.assertEqual(str(refused.exception), "control-panel-url")
+                self.assertNotIn(SYNTHETIC_SECRET, str(refused.exception))
+                self.assertFalse((self.root / "factory" / "runtime.env").exists())
 
 
 if __name__ == "__main__":

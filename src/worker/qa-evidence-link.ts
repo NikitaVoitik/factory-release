@@ -1,6 +1,7 @@
 import type { QaReportRecord } from "../persistence/task-store.ts";
 
-export interface QaEvidenceDownload {
+/** Where accepted QA evidence is published: control-panel pages backed by this bucket. */
+export interface QaEvidencePages {
   readonly bucket: string;
   readonly origin: string;
 }
@@ -11,24 +12,20 @@ export interface QaEvidenceLink {
   readonly url: string;
 }
 
-export function createQaEvidenceDownloadConfig(
+// The control panel's /evidence/<task>/<attempt> route serves only these identifiers.
+const PAGE_ID = /^[A-Za-z0-9_-]{1,128}$/u;
+
+export function createQaEvidencePageConfig(
   environment: NodeJS.ProcessEnv = process.env,
-): QaEvidenceDownload | undefined {
-  const bucket = environment.FACTORY_QA_EVIDENCE_DOWNLOAD_BUCKET;
-  const origin = environment.FACTORY_QA_EVIDENCE_DOWNLOAD_ORIGIN;
+): QaEvidencePages | undefined {
+  const origin = environment.FACTORY_QA_EVIDENCE_PAGE_ORIGIN;
 
-  if (!bucket && !origin) {
-    return undefined;
-  }
-
-  if (!bucket || !origin) {
-    throw new Error("QA evidence download bucket and HTTPS origin must be configured together");
-  }
-
-  return validateQaEvidenceDownload({ bucket, origin });
+  return origin
+    ? validateQaEvidencePages({ bucket: environment.FACTORY_QA_EVIDENCE_BUCKET ?? "", origin })
+    : undefined;
 }
 
-export function validateQaEvidenceDownload(config: QaEvidenceDownload): QaEvidenceDownload {
+export function validateQaEvidencePages(config: QaEvidencePages): QaEvidencePages {
   const url = new URL(config.origin);
 
   if (
@@ -42,44 +39,37 @@ export function validateQaEvidenceDownload(config: QaEvidenceDownload): QaEviden
     !config.bucket.trim()
   ) {
     throw new Error(
-      "QA evidence download requires a bucket and HTTPS origin only, without credentials, path, query or fragment",
+      "QA evidence pages require a bucket and an HTTPS origin only, without credentials, path, query or fragment",
     );
   }
 
   return { bucket: config.bucket, origin: url.origin };
 }
 
-/** Call only with an accepted report from the regular coordinator gate.
- * No publication or verification is performed here. HTML is selected only when
- * the accepted reference declares that verified file; legacy refs retain MD. */
+/** Call only with an accepted report from the regular coordinator gate. A link is
+ * published only for an attempt whose own verified package is in the configured bucket. */
 export function resolveQaEvidenceLink(
   candidate: Pick<QaReportRecord, "taskId" | "attemptId" | "report">,
-  download?: QaEvidenceDownload,
+  pages?: QaEvidencePages,
 ): QaEvidenceLink | null {
-  if (!download) {
+  if (!pages || !PAGE_ID.test(candidate.taskId) || !PAGE_ID.test(candidate.attemptId)) {
     return null;
   }
 
-  const config = validateQaEvidenceDownload(download);
+  const config = validateQaEvidencePages(pages);
   const evidence = candidate.report.evidencePackage;
 
-  if (!("manifestRef" in evidence) || evidence.manifestRef.bucket !== config.bucket) {
+  if (
+    !("manifestRef" in evidence) ||
+    evidence.manifestRef.bucket !== config.bucket ||
+    !evidence.manifestRef.key.startsWith(`qa/${candidate.taskId}/${candidate.attemptId}/`)
+  ) {
     return null;
   }
-
-  const ref = evidence.manifestRef;
-  const expectedPrefix = `qa/${encodeURIComponent(candidate.taskId)}/${encodeURIComponent(candidate.attemptId)}/`;
-
-  if (!ref.key.startsWith(expectedPrefix) || !ref.key.endsWith("/manifest.json")) {
-    return null;
-  }
-
-  // Preserve literal encoded identifiers in S3 when constructing the HTTP URL.
-  const key = ref.key.slice(0, -"manifest.json".length) + (ref.reportFile ?? "report.md");
 
   return {
     taskId: candidate.taskId,
     attemptId: candidate.attemptId,
-    url: `${config.origin}/${key.split("/").map(encodeURIComponent).join("/")}`,
+    url: `${config.origin}/evidence/${candidate.taskId}/${candidate.attemptId}`,
   };
 }
