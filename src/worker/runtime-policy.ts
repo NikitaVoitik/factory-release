@@ -8,6 +8,7 @@ export interface RuntimeConfiguration {
   readonly local: {
     readonly web: RuntimeEndpoint;
     readonly api: RuntimeEndpoint;
+    readonly signaling: RuntimeEndpoint;
   };
   readonly staging?: {
     readonly web: RuntimeEndpoint;
@@ -18,6 +19,8 @@ export interface RuntimeConfiguration {
 export interface ResolvedRuntime {
   readonly web: RuntimeEndpoint;
   readonly api: RuntimeEndpoint;
+  /** Published only beside a local backend, whose tickets it must verify. */
+  readonly signaling?: RuntimeEndpoint;
 }
 
 export interface RuntimePolicy {
@@ -32,10 +35,14 @@ export class ProductRuntimePolicy implements RuntimePolicy {
   }
 
   resolve(selection: RuntimeSelection): ResolvedRuntime {
-    return {
-      web: this.resolveTarget(selection.client, "web"),
-      api: this.resolveTarget(selection.backend, "api"),
-    };
+    const web = this.resolveTarget(selection.client, "web");
+    const api = this.resolveTarget(selection.backend, "api");
+
+    if (selection.backend !== "local") {
+      return { web, api };
+    }
+
+    return { web, api, signaling: this.configuration.local.signaling };
   }
 
   private resolveTarget(
@@ -63,6 +70,7 @@ export function createProductRuntimeConfiguration(
   const stagingApiUrl = optionalUrl(environment.FACTORY_QA_STAGING_API_URL);
   const localWebPort = localPort(environment.FACTORY_QA_LOCAL_WEB_PORT, 3001);
   const localApiPort = localPort(environment.FACTORY_QA_LOCAL_API_PORT, 3000);
+  const localSignalingPort = localPort(environment.FACTORY_QA_LOCAL_SIGNALING_PORT, 4444);
 
   if ((stagingWebUrl === null) !== (stagingApiUrl === null)) {
     throw new Error("Staging web and API URLs must be configured together");
@@ -70,6 +78,10 @@ export function createProductRuntimeConfiguration(
 
   if (localWebPort === localApiPort) {
     throw new Error("FACTORY_QA_LOCAL_WEB_PORT and FACTORY_QA_LOCAL_API_PORT must differ");
+  }
+
+  if ([localWebPort, localApiPort].includes(localSignalingPort)) {
+    throw new Error("FACTORY_QA_LOCAL_SIGNALING_PORT must differ from the web and API ports");
   }
 
   // Next.js dev only accepts dev resources from localhost by default; from
@@ -81,6 +93,7 @@ export function createProductRuntimeConfiguration(
   const local = {
     web: { url: localWebUrl },
     api: { url: localApiUrl },
+    signaling: { url: `http://localhost:${localSignalingPort}` },
   };
 
   return stagingWebUrl && stagingApiUrl

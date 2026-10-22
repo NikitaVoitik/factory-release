@@ -3,12 +3,15 @@
 Run with FACTORY_QA_APP_SMOKE=1 as root on an isolated Docker-capable host.
 Failure cases: wrong profile/ports, staging DB fallback, absent pgvector,
 unready services, readable backend secrets, editable envs, leaked logs,
+a signaling secret that differs from the server's or reaches logs, an
+unreachable signaling port, a client still pointed at staging signaling,
 missing/editable/leaked GitHub Packages npm auth, interrupted commands left
 running in app containers, or dependencies left behind after release/crash.
 Existing credential-copy
 tests cannot exercise these application and container lifecycle contracts.
 """
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -56,8 +59,14 @@ class QaAppRuntimeContract(unittest.TestCase):
                 "NEXT_PUBLIC_API_URL=https://wrong.invalid\n"
                 "BACKEND_URL=https://wrong.invalid\n"
                 "NEXT_PUBLIC_APP_URL=http://127.0.0.1:1\n"
+                "NEXT_PUBLIC_SIGNALING_URL=wss://signaling.staging.invalid\n"
+                "COLLAB_JWT_SECRET='" + self.secret + "-collab'\n"
             )
             base.chmod(0o600)
+        # Signaling has no uploaded snapshot; Factory writes its whole profile.
+        signaling = self.workspace / "signaling"
+        signaling.mkdir()
+        os.chown(signaling, 65534, 65534)
         self.github_token = "ghp_" + uuid.uuid4().hex + uuid.uuid4().hex
         token = self.bases / "github-packages.token"
         token.write_text(self.github_token)
@@ -102,13 +111,27 @@ class QaAppRuntimeContract(unittest.TestCase):
         return reply
 
     def prepare(self, backend):
+        local = {"signalingUrl": "http://localhost:43873"} if backend == "local" else {}
         reply = self.request(action="prepare", runId=self.run_id, ownerPid=os.getpid(),
                              workspace=str(self.workspace), client="local", backend=backend,
                              webUrl="http://localhost:43871", apiUrl=(
                                  "http://localhost:43872" if backend == "local"
-                                 else "https://api.staging.example.com"))
+                                 else "https://api.staging.example.com"), **local)
         self.assertTrue(reply["ok"], "Profile preparation must succeed")
         return reply["result"]
+
+    def reachable(self, port, body):
+        import urllib.request
+        deadline = time.monotonic() + 20
+        while True:
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:" + str(port), timeout=1) as response:
+                    self.assertEqual(response.read(), body)
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    self.fail("Agent-selected app did not become reachable on " + str(port))
+                time.sleep(0.05)
 
     def as_agent(self, code, *args):
         def identity():
@@ -185,8 +208,10 @@ class QaAppRuntimeContract(unittest.TestCase):
         )
         self.assertEqual(cli.returncode, 0, cli.stderr)
         self.assertEqual(json.loads(cli.stdout), {"url": "https://api.staging.example.com", "privateMissing": True})
-        self.assertFalse(self.request(action="run", runId=self.run_id, repository="server",
-                                      command=["node", "-e", "process.exit(0)"])["ok"])
+        for repo in ("server", "signaling"):
+            self.assertFalse(self.request(action="run", runId=self.run_id, repository=repo,
+                                          command=["node", "-e", "process.exit(0)"])["ok"])
+        self.assertIn("NEXT_PUBLIC_SIGNALING_URL=wss://signaling.staging.invalid", read.stdout)
         check = "import { verifyQaAppRuntimeCleanup } from '" + str(ROOT / "src/worker/qa-app-runtime.ts") + "';" + \
                 "await verifyQaAppRuntimeCleanup({FACTORY_QA_APP_RUNTIME_SOCKET:process.argv[1]});"
         gate = self.as_agent("import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:]).returncode)",
@@ -302,17 +327,7 @@ function get(host, port) {
             ".listen(Number(process.env.APP_PORT),'0.0.0.0')",
         ])
         self.assertTrue(start["ok"])
-        import urllib.request
-        deadline = time.monotonic() + 20
-        while True:
-            try:
-                with urllib.request.urlopen("http://127.0.0.1:43872", timeout=1) as response:
-                    self.assertEqual(response.read(), b"qa-app-ready")
-                break
-            except OSError:
-                if time.monotonic() >= deadline:
-                    self.fail("Agent-selected app did not become reachable")
-                time.sleep(0.05)
+        self.reachable(43872, b"qa-app-ready")
         unknown = self.request(action="run", runId=self.run_id, repository="../server", command=["node"])
         self.assertFalse(unknown["ok"])
         released = self.request(action="release", runId=self.run_id)
@@ -325,6 +340,92 @@ function get(host, port) {
                                 "label=product.factory.qa-run=" + self.run_id], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0)
             self.assertEqual(r.stdout.strip(), "")
+        self.contract_passed = True
+
+    def test_local_signaling_shares_a_generated_secret_with_the_server_and_is_reachable(self):
+        # ECM-2598: the server issued collab tickets with a secret no local profile had,
+        # and the client could reach no local signaling server to verify them.
+        self.prepare("local")
+        profile = self.workspace / "signaling/.env"
+        for code in ["open(sys.argv[1]).read()", "open(sys.argv[1],'w').write('changed')"]:
+            self.assertNotEqual(self.as_agent("import sys; " + code, profile).returncode, 0)
+        client = self.as_agent("import sys; print(open(sys.argv[1]).read())", self.workspace / "client/.env")
+        self.assertEqual(client.returncode, 0)
+        self.assertIn("NEXT_PUBLIC_SIGNALING_URL=ws://localhost:43873", client.stdout)
+        self.assertIn("NEXT_PUBLIC_SIGNALING_HTTP_URL=http://localhost:43873", client.stdout)
+        self.assertNotIn("signaling.staging.invalid", client.stdout)
+        describe = ("const crypto=require('crypto');const s=process.env.COLLAB_JWT_SECRET||'';"
+                    "console.log(JSON.stringify({digest:crypto.createHash('sha256').update(s).digest('hex'),"
+                    "length:s.length,port:process.env.PORT||null,node:process.versions.node.split('.')[0],"
+                    "staging:process.env.OPENAI_API_KEY!==undefined,"
+                    "npm:process.env.NPM_CONFIG_USERCONFIG!==undefined}))")
+        seen = {}
+        for repo in ("signaling", "server"):
+            reply = self.request(action="run", runId=self.run_id, repository=repo, command=["node", "-e", describe])
+            self.assertTrue(reply["ok"])
+            self.assertEqual(reply["result"]["exitCode"], 0)
+            seen[repo] = json.loads(reply["result"]["output"])
+        self.assertGreaterEqual(seen["signaling"]["length"], 32)
+        self.assertEqual(seen["signaling"]["digest"], seen["server"]["digest"])
+        stale = hashlib.sha256((self.secret + "-collab").encode()).hexdigest()
+        self.assertNotEqual(seen["server"]["digest"], stale, "Factory's secret must replace the snapshot's")
+        self.assertEqual(seen["signaling"]["port"], "43873")
+        self.assertEqual(seen["signaling"]["node"], "22")
+        self.assertFalse(seen["signaling"]["staging"], "Signaling must not receive another repository's snapshot")
+        self.assertFalse(seen["signaling"]["npm"])
+        leaked = self.request(action="run", runId=self.run_id, repository="signaling",
+                              command=["node", "-e", "console.log(process.env.COLLAB_JWT_SECRET)"])
+        self.assertEqual(leaked["result"]["output"].strip(), "[REDACTED]")
+        start = self.request(action="start", runId=self.run_id, repository="signaling", command=[
+            "node", "-e", "require('http').createServer((q,s)=>s.end('signaling-ready'))"
+            ".listen(Number(process.env.PORT),'0.0.0.0')",
+        ])
+        self.assertTrue(start["ok"])
+        self.reachable(43873, b"signaling-ready")
+        inspected = subprocess.run(["docker", "inspect", "-f", "{{.HostConfig.Memory}}",
+                                    "qa-app-signaling-" + self.run_id], capture_output=True, text=True)
+        self.assertEqual(int(inspected.stdout), 3 * 1024 ** 3)
+        self.assertTrue(self.request(action="release", runId=self.run_id)["ok"])
+        self.assertFalse(profile.exists())
+        self.contract_passed = True
+
+    def test_worker_handoff_publishes_local_signaling(self):
+        actor = "import { QaAppRuntime } from '" + str(ROOT / "src/worker/qa-app-runtime.ts") + "';" + r"""
+import fs from 'node:fs/promises';
+const [socket,workspace,helper] = process.argv.slice(1);
+const app = new QaAppRuntime(socket);
+try {
+ const instructions = await app.prepare(workspace,{client:'local',backend:'local'},
+  {web:{url:'http://localhost:43871'},api:{url:'http://localhost:43872'},
+   signaling:{url:'http://localhost:43873'}},helper);
+ const profile = await fs.readFile(workspace+'/client/.env','utf8');
+ if (!profile.includes('NEXT_PUBLIC_SIGNALING_URL=ws://localhost:43873')) process.exitCode=51;
+ if (!instructions.includes('signaling 43873')) process.exitCode=52;
+ console.log('signaling-handoff-verified');
+} finally { await app.release(); }
+"""
+        handoff = self.as_agent("import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:]).returncode)",
+                                shutil.which("node"), "--input-type=module", "-e", actor,
+                                self.socket, self.workspace, ROOT / "tools/qa-app-command.ts")
+        self.assertEqual(handoff.returncode, 0, handoff.stderr)
+        self.assertIn("signaling-handoff-verified", handoff.stdout)
+        self.contract_passed = True
+
+    def test_local_signaling_endpoint_is_required_distinct_and_local(self):
+        def attempt(backend, api, **extra):
+            return self.request(action="prepare", runId=self.run_id, ownerPid=os.getpid(),
+                                workspace=str(self.workspace), client="local", backend=backend,
+                                webUrl="http://localhost:43871", apiUrl=api, **extra)
+        for backend, api, extra in (
+            ("local", "http://localhost:43872", {}),
+            ("local", "http://localhost:43872", {"signalingUrl": "http://localhost:43872"}),
+            ("local", "http://localhost:43872", {"signalingUrl": "http://localhost:43871"}),
+            ("local", "http://localhost:43872", {"signalingUrl": "http://signaling.invalid:43873"}),
+            ("staging", "https://api.staging.example.com", {"signalingUrl": "http://localhost:43873"}),
+        ):
+            with self.subTest(backend=backend, extra=extra):
+                self.assertFalse(attempt(backend, api, **extra)["ok"])
+                self.assertFalse((self.workspace / "client/.env").exists())
         self.contract_passed = True
 
     def test_private_packages_npm_auth_is_read_only_redacted_and_backend_only(self):
@@ -393,7 +494,8 @@ function get(host, port) {
                     token.chmod(0o600 if hazard == "malformed" else 0o644)
                 result = self.request(action="prepare", runId=self.run_id, ownerPid=os.getpid(),
                                       workspace=str(self.workspace), client="local", backend="local",
-                                      webUrl="http://127.0.0.1:43871", apiUrl="http://127.0.0.1:43872")
+                                      webUrl="http://127.0.0.1:43871", apiUrl="http://127.0.0.1:43872",
+                                      signalingUrl="http://127.0.0.1:43873")
                 self.assertFalse(result["ok"])
                 self.assertFalse((self.workspace / "client/.env").exists())
                 self.assertFalse((self.root / "state" / self.run_id).exists())
@@ -586,7 +688,8 @@ function get(host, port) {
         try:
             reply = self.request(action="prepare", runId=self.run_id, ownerPid=owner.pid,
                                  workspace=str(self.workspace), client="local", backend="local",
-                                 webUrl="http://127.0.0.1:43871", apiUrl="http://127.0.0.1:43872")
+                                 webUrl="http://127.0.0.1:43871", apiUrl="http://127.0.0.1:43872",
+                                 signalingUrl="http://127.0.0.1:43873")
             self.assertTrue(reply["ok"])
             running = executor.submit(self.request, action="run", runId=self.run_id,
                                       repository="server", command=["sh", "-c", "touch /tmp/factory-active-command; exec sleep 300"])
@@ -622,7 +725,8 @@ function get(host, port) {
         (self.bases / "parser.env").unlink()
         result = self.request(action="prepare", runId=self.run_id, ownerPid=os.getpid(),
                               workspace=str(self.workspace), client="local", backend="local",
-                              webUrl="http://127.0.0.1:43871", apiUrl="http://127.0.0.1:43872")
+                              webUrl="http://127.0.0.1:43871", apiUrl="http://127.0.0.1:43872",
+                              signalingUrl="http://127.0.0.1:43873")
         self.assertFalse(result["ok"])
         self.assertFalse((self.workspace / "client/.env").exists())
         result = subprocess.run(["docker", "container", "ls", "-aq", "--filter",

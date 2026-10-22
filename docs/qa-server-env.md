@@ -108,8 +108,8 @@ exits and memory kills before restarting an app. The runner saves job receipts i
 `diagnostics/app-runtime.json` before cleanup, including jobs from stopped apps.
 
 Factory prepares both client profiles privately and exposes the selected one as
-`client/.env`. Server, parser and social-data-package receive their private `.env`
-only for local-backend runs. Each exposed file uses a read-only bind mount: the
+`client/.env`. Server, parser, social-data-package and signaling receive their
+private `.env` only for local-backend runs. Each exposed file uses a read-only bind mount: the
 native agent cannot write, replace or unlink it. Backend env files also deny
 native reads. Other repositories' env files are hidden by empty mounts inside
 each app container. Docker socket access stays with the root helper.
@@ -124,6 +124,13 @@ answer before the helper admits commands. `DB_SYNC=false`: the agent chooses and
 the candidate's migrations and seeds. There is no staging database copy or
 automatic entitlement/auth bypass.
 
+Signaling has no uploaded snapshot. For local-backend runs Factory generates its
+whole profile: `PORT` (the worker's `FACTORY_QA_LOCAL_SIGNALING_PORT`, default 4444) and a per-run random `COLLAB_JWT_SECRET`, which also replaces the server
+snapshot's value so the server's collab tickets verify locally. The local client
+profile points `NEXT_PUBLIC_SIGNALING_URL` (`ws://`) and
+`NEXT_PUBLIC_SIGNALING_HTTP_URL` at that port; the staging client profile keeps
+the snapshot's signaling URLs. The agent installs and starts signaling itself.
+
 The native agent chooses/fetches/checks out candidate branches and uses the
 helper for installs, migrations, seeds, builds, tests and application startup:
 
@@ -136,7 +143,7 @@ node /opt/product-factory-qa/service/qa-app-command.ts --manifest MANIFEST stop 
 
 Factory supplies the manifest path, URLs and command syntax in each invocation.
 Commands run at `/workspace/REPOSITORY` in persistent per-run Node containers:
-Node 22 for client/server/social-data-package and Node 24 for parser. `npm` is
+Node 22 for client/server/social-data-package/signaling and Node 24 for parser. `npm` is
 available; agents can use the candidate's pinned package manager via `npx`.
 Server, parser and social-data-package containers install private `@example-org`
 packages from GitHub Packages: worker `--qa-envs` sync installs the existing
@@ -148,8 +155,8 @@ the `npm.pkg.github.com` auth token, mounts it read-only and sets
 The token is never placed in repository envs or container env, helper output
 redacts it, and release removes the per-run file. The client has no private
 packages and receives none of this.
-App servers must bind `0.0.0.0`; only the selected `127.0.0.1` frontend/API ports
-are exposed to the native browser. Container-created files may be root-owned;
+App servers must bind `0.0.0.0`; only the selected `127.0.0.1` frontend/API ports,
+plus the signaling port for local-backend runs, are exposed to the native browser. Container-created files may be root-owned;
 agents modify them through the helper. Never change or override supplied envs,
 read backend secret files, or invoke Docker from the agent.
 

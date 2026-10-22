@@ -20,7 +20,10 @@ const MANAGED = "product.factory.qa-runtime";
 
 const RUN = "product.factory.qa-run";
 
-const REPOSITORIES = ["client", "server", "parser", "social-data-package"] as const;
+const REPOSITORIES = ["client", "server", "parser", "social-data-package", "signaling"] as const;
+
+// Signaling has no uploaded snapshot; its local profile is generated per run.
+const SNAPSHOTS = ["client", "server", "parser", "social-data-package"] as const;
 
 const IMAGES = {
   postgres: "pgvector/pgvector:0.8.1-pg17",
@@ -29,6 +32,7 @@ const IMAGES = {
   server: "node:22.21.1-bookworm",
   parser: "node:24.10.0-bookworm",
   "social-data-package": "node:22.21.1-bookworm",
+  signaling: "node:22.21.1-bookworm",
 };
 
 const LIMIT = 4 * 1024 * 1024;
@@ -63,6 +67,7 @@ const PREPARE_SCHEMA = v.strictObject({
   backend: v.picklist(["local", "staging"]),
   webUrl: v.string(),
   apiUrl: v.string(),
+  signalingUrl: v.optional(v.string()),
 });
 
 const REQUEST_SCHEMA = v.union([
@@ -185,6 +190,7 @@ type ActiveState = CleanupState & {
   backend: "local" | "staging";
   webPort: string;
   apiPort: string;
+  signalingPort?: string;
   abort: AbortController;
 };
 
@@ -381,7 +387,7 @@ function endpoint(value: string, local: boolean): URL {
   return url;
 }
 
-async function base(repo: Repository): Promise<Env> {
+async function base(repo: (typeof SNAPSHOTS)[number]): Promise<Env> {
   const file = await rootPath(path.join(config.baseRoot, repo + ".env"));
   const info = await fs.stat(file);
   assert(
@@ -423,6 +429,7 @@ function clientProfile(
   apiUrl: string,
   backendUrl: string,
   mode: string,
+  signaling?: URL,
 ) {
   const safe = Object.fromEntries(
     Object.entries(values).filter(
@@ -431,7 +438,7 @@ function clientProfile(
     ),
   );
 
-  return {
+  const profile = {
     ...safe,
     ENVIRONMENT: mode,
     NEXT_PUBLIC_ENVIRONMENT: mode,
@@ -441,6 +448,17 @@ function clientProfile(
     NEXT_PUBLIC_APP_URL: webUrl,
     // React Scan's non-production overlay intercepts pointer input in QA browsers.
     NEXT_PUBLIC_REACT_SCAN_DISABLED: "true",
+  };
+
+  if (!signaling) {
+    return profile;
+  }
+
+  // Staging signaling cannot verify tickets signed with a local run's secret.
+  return {
+    ...profile,
+    NEXT_PUBLIC_SIGNALING_URL: `ws://${signaling.host}`,
+    NEXT_PUBLIC_SIGNALING_HTTP_URL: `http://${signaling.host}`,
   };
 }
 
@@ -633,11 +651,15 @@ async function prepare(request: PrepareRequest): Promise<RuntimeResult> {
     api = endpoint(request.apiUrl, request.backend === "local");
 
   assert(web.port !== api.port || request.backend !== "local");
+  assert((request.signalingUrl !== undefined) === (request.backend === "local"));
+
+  const signaling =
+    request.signalingUrl === undefined ? undefined : endpoint(request.signalingUrl, true);
+
+  assert(!signaling || ![web.port, api.port].includes(signaling.port));
 
   // Validate every required snapshot before allocating anything.
-  const [clientBase, serverBase, parserBase, socialBase] = await Promise.all(
-    REPOSITORIES.map(base),
-  );
+  const [clientBase, serverBase, parserBase, socialBase] = await Promise.all(SNAPSHOTS.map(base));
 
   const token = await packagesToken();
 
@@ -677,6 +699,7 @@ async function prepare(request: PrepareRequest): Promise<RuntimeResult> {
     backend: request.backend,
     webPort: web.port,
     apiPort: api.port,
+    signalingPort: signaling?.port,
     abort: new AbortController(),
   };
 
@@ -707,7 +730,9 @@ async function prepare(request: PrepareRequest): Promise<RuntimeResult> {
         redis = "qa-redis-" + id;
 
       const password = randomBytes(32).toString("hex");
-      current().secrets.push(password);
+      // Signs the server's collab tickets; local signaling must verify them.
+      const collabSecret = randomBytes(32).toString("hex");
+      current().secrets.push(password, collabSecret);
       const volume = "qa-pg-data-" + id;
       await checked([
         "docker",
@@ -762,6 +787,7 @@ async function prepare(request: PrepareRequest): Promise<RuntimeResult> {
         COOKIE_DOMAIN: "",
         NODE_ENV: "local",
         ENV_FILE_PATH: "/workspace/server/.env",
+        COLLAB_JWT_SECRET: collabSecret,
       });
       await mountedProfile("parser", {
         ...bases.parser,
@@ -776,6 +802,8 @@ async function prepare(request: PrepareRequest): Promise<RuntimeResult> {
         ENVIROMENT_FILE_PATH: "/workspace/parser/.env",
       });
       await mountedProfile("social-data-package", bases["social-data-package"]);
+      assert(signaling !== undefined);
+      await mountedProfile("signaling", { PORT: signaling.port, COLLAB_JWT_SECRET: collabSecret });
     } else {
       // Docker must not create untracked host files under the workspace bind.
       // Empty private placeholders expose no backend env and are removed on release.
@@ -783,6 +811,7 @@ async function prepare(request: PrepareRequest): Promise<RuntimeResult> {
       await mountedFile("server", empty);
       await mountedFile("parser", empty);
       await mountedFile("social-data-package", empty);
+      await mountedFile("signaling", empty);
     }
 
     // Both client profiles are prepared from the same snapshot; only the selected one is exposed.
@@ -795,7 +824,14 @@ async function prepare(request: PrepareRequest): Promise<RuntimeResult> {
 
     const profiles = {
       staging: clientProfile(bases.client, request.webUrl, stageApi, stageApi, "staging"),
-      local: clientProfile(bases.client, request.webUrl, request.apiUrl, localApi, "local"),
+      local: clientProfile(
+        bases.client,
+        request.webUrl,
+        request.apiUrl,
+        localApi,
+        "local",
+        signaling,
+      ),
     };
 
     await Promise.all(
@@ -834,7 +870,13 @@ async function app(repo: Repository): Promise<string> {
   const name = `qa-app-${repo}-${current().id}`;
 
   const port =
-    repo === "client" ? current().webPort : repo === "server" ? current().apiPort : undefined;
+    repo === "client"
+      ? current().webPort
+      : repo === "server"
+        ? current().apiPort
+        : repo === "signaling"
+          ? current().signalingPort
+          : undefined;
 
   const packages = PACKAGE_REPOSITORIES.has(repo);
 

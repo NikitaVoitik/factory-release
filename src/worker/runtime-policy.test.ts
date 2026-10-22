@@ -27,6 +27,14 @@ describe("ProductRuntimePolicy", () => {
     });
   });
 
+  it.each([
+    [{ client: "local", backend: "local" } as const, { url: "http://localhost:4444" }],
+    [{ client: "local", backend: "staging" } as const, undefined],
+    [{ client: "staging", backend: "staging" } as const, undefined],
+  ])("publishes local signaling only beside the local backend", (selection, signaling) => {
+    expect(new ProductRuntimePolicy(configuration()).resolve(selection).signaling).toEqual(signaling);
+  });
+
   it("builds the standard URL policy without process commands", () => {
     expect(
       createProductRuntimeConfiguration({
@@ -41,10 +49,12 @@ describe("ProductRuntimePolicy", () => {
       createProductRuntimeConfiguration({
         FACTORY_QA_LOCAL_WEB_PORT: "43171",
         FACTORY_QA_LOCAL_API_PORT: "43172",
+        FACTORY_QA_LOCAL_SIGNALING_PORT: "43173",
       }).local,
     ).toEqual({
       web: { url: "http://localhost:43171" },
       api: { url: "http://localhost:43172" },
+      signaling: { url: "http://localhost:43173" },
     });
   });
 
@@ -53,6 +63,9 @@ describe("ProductRuntimePolicy", () => {
     { FACTORY_QA_LOCAL_API_PORT: "65536" },
     { FACTORY_QA_LOCAL_WEB_PORT: "not-a-port" },
     { FACTORY_QA_LOCAL_WEB_PORT: "43171", FACTORY_QA_LOCAL_API_PORT: "43171" },
+    { FACTORY_QA_LOCAL_SIGNALING_PORT: "0" },
+    { FACTORY_QA_LOCAL_SIGNALING_PORT: "3000" },
+    { FACTORY_QA_LOCAL_SIGNALING_PORT: "3001" },
   ])("rejects invalid local ports", (environment) => {
     expect(() => createProductRuntimeConfiguration(environment)).toThrow(/PORT|ports/u);
   });
@@ -88,6 +101,7 @@ function configuration() {
     local: {
       web: { url: "http://localhost:3001" },
       api: { url: "http://localhost:3000" },
+      signaling: { url: "http://localhost:4444" },
     },
     staging: {
       web: { url: "https://staging.test" },
