@@ -13,6 +13,7 @@ import {
   CLOUD_TURN_IMAGES_BYTES,
   CONVERSATION_TEXT_BYTES,
 } from "../payload-limits.ts";
+import { imageMimeType } from "../image-types.ts";
 import { CODEX_REASONING_EFFORTS } from "../worker/codex-mcp.ts";
 
 // Factory-owned native bridge. No browser, cookies, Keychain lookup, credential
@@ -168,24 +169,6 @@ async function conversationPrompt() {
   return prompt;
 }
 
-// Image types identified by their bytes, never by name or a caller's claim.
-const IMAGE_SIGNATURES = [
-  {
-    mime: "image/png",
-    matches: (b: Buffer) => b.subarray(0, 8).equals(Buffer.from("\x89PNG\r\n\x1a\n", "latin1")),
-  },
-  { mime: "image/jpeg", matches: (b: Buffer) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
-  {
-    mime: "image/gif",
-    matches: (b: Buffer) => ["GIF87a", "GIF89a"].includes(b.toString("latin1", 0, 6)),
-  },
-  {
-    mime: "image/webp",
-    matches: (b: Buffer) =>
-      b.toString("latin1", 0, 4) === "RIFF" && b.toString("latin1", 8, 12) === "WEBP",
-  },
-];
-
 /**
  * Hosted Codex accepts inline data-URL images in turn input and moves them to
  * its own storage. Callers pass private absolute paths of regular files.
@@ -241,7 +224,7 @@ async function turnImages(paths: readonly string[] = []) {
       fail("image-size-invalid");
     }
 
-    const mime = IMAGE_SIGNATURES.find((signature) => signature.matches(bytes))?.mime;
+    const mime = imageMimeType(bytes);
 
     if (!mime) {
       fail("image-type-unsupported");

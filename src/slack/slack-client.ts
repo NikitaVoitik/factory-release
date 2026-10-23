@@ -15,6 +15,37 @@ const fileMetadataSchema = v.object({
   url_private: v.string(),
 });
 
+/** File metadata read from Slack's copy of a message; bytes are fetched by ID. */
+export interface SlackFileRef {
+  fileId: string;
+  /** Display-only name. Never use this value as a filesystem path. */
+  filename: string;
+  mimeType: string | null;
+  size: number | null;
+}
+
+// Slack allows 10 files per message; a turn reads at most this many replies.
+const MAX_MESSAGE_FILES = 10;
+
+const MAX_THREAD_PAGES = 10;
+
+const repliesSchema = v.object({
+  messages: v.array(
+    v.object({
+      ts: v.string(),
+      files: v.optional(v.array(v.unknown()), []),
+    }),
+  ),
+  response_metadata: v.optional(v.object({ next_cursor: v.optional(v.string()) })),
+});
+
+const threadFileSchema = v.object({
+  id: fileIdSchema,
+  name: v.optional(v.string()),
+  mimetype: v.optional(v.string()),
+  size: v.optional(v.number()),
+});
+
 export interface SlackDownloadedFile {
   fileId: string;
   /** Display-only name. Never use this value as a filesystem path. */
@@ -121,16 +152,7 @@ function normalizedFileError(
     : new SlackFileTransportError(fallback, fileId);
 }
 
-export interface SlackUserMessage {
-  workspaceId: string;
-  channelId: string;
-  threadTs: string;
-  ts: string;
-  userId: string;
-  text: string;
-  eventId: string;
-  initialMention: boolean;
-}
+export type { SlackUserMessage } from "./thread-store.ts";
 
 export interface SlackReply {
   channelId: string;
@@ -434,6 +456,72 @@ export class SlackClient {
     } catch (error) {
       throw normalizedFileError(error, "completion_unknown", "files:write", fileId);
     }
+  }
+
+  /**
+   * Files attached to the given messages of one thread, read from Slack rather
+   * than from event payloads or stored text, so they cannot be forged.
+   */
+  async threadFiles(
+    channelId: string,
+    threadTs: string,
+    timestamps: readonly string[],
+  ): Promise<Map<string, SlackFileRef[]>> {
+    const wanted = new Set(timestamps);
+    const files = new Map<string, SlackFileRef[]>();
+    let cursor: string | undefined;
+
+    for (let page = 0; page < MAX_THREAD_PAGES && wanted.size > files.size; page++) {
+      // eslint-disable-next-line no-await-in-loop -- each page depends on the previous cursor
+      const response = await this.fileClient.conversations.replies({
+        channel: channelId,
+        ts: threadTs,
+        limit: 200,
+        cursor,
+      });
+
+      const parsed = v.safeParse(repliesSchema, response);
+
+      if (!parsed.success) {
+        throw new Error("Slack thread replies were invalid");
+      }
+
+      for (const message of parsed.output.messages) {
+        if (!wanted.has(message.ts) || files.has(message.ts)) {
+          continue;
+        }
+
+        files.set(
+          message.ts,
+          message.files.slice(0, MAX_MESSAGE_FILES).flatMap((file) => {
+            const metadata = v.safeParse(threadFileSchema, file);
+
+            if (!metadata.success) {
+              return [];
+            }
+
+            const { id, name, mimetype, size } = metadata.output;
+
+            return [
+              {
+                fileId: id,
+                filename: displayName(name ?? id),
+                mimeType: mimetype && /^[\w.+-]+\/[\w.+-]+$/.test(mimetype) ? mimetype : null,
+                size: size !== undefined && Number.isInteger(size) && size >= 0 ? size : null,
+              },
+            ];
+          }),
+        );
+      }
+
+      cursor = parsed.output.response_metadata?.next_cursor || undefined;
+
+      if (!cursor) {
+        break;
+      }
+    }
+
+    return files;
   }
 
   async getIdentity(): Promise<{ botUserId: string; workspaceId: string }> {

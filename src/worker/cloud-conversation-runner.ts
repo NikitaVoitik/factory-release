@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { mkdir } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -11,7 +12,13 @@ import {
   corroborateNewCloudEnvironment,
   requireNewCloudEnvironment,
 } from "../dispatcher/codex-new-cloud-cli.ts";
-import { CONVERSATION_TEXT_BYTES } from "../payload-limits.ts";
+import { imageMimeType } from "../image-types.ts";
+import {
+  CLOUD_TURN_IMAGE_BYTES,
+  CLOUD_TURN_IMAGE_COUNT,
+  CLOUD_TURN_IMAGES_BYTES,
+  CONVERSATION_TEXT_BYTES,
+} from "../payload-limits.ts";
 import type {
   CloudConversationRecord,
   CloudConversationStore,
@@ -24,6 +31,7 @@ import {
   type AgentConfig,
 } from "./agent-config.ts";
 import { prepareAgentGuidance } from "./agent-guidance.ts";
+import type { TurnImage } from "./agent-turn-runner.ts";
 import { CloudInvocationDiagnostics } from "./cloud-invocation-diagnostics.ts";
 import type {
   CloudDiagnosticIdentity,
@@ -42,6 +50,7 @@ const ENVIRONMENT_WAIT_MS = 60_000;
 
 /** Cloud owns the rollout; the factory owns admission, receipts and final delivery. */
 export class CloudConversationRunner {
+  readonly acceptsImages = true;
   private readonly store: CloudConversationStore;
   private readonly options: {
     readonly environmentId: string;
@@ -55,8 +64,14 @@ export class CloudConversationRunner {
     this.options = options;
   }
 
-  async start(name: string, message: string, sourceRef?: string) {
+  async start(
+    name: string,
+    message: string,
+    sourceRef?: string,
+    images: readonly TurnImage[] = [],
+  ) {
     requireSource(sourceRef);
+    requireImages(images);
 
     let config: AgentConfig;
 
@@ -115,7 +130,7 @@ export class CloudConversationRunner {
       throw blocked(id);
     }
 
-    return this.runTurn(id, prompt, config.codex);
+    return this.runTurn(id, prompt, config.codex, images);
   }
 
   async continue(
@@ -123,6 +138,7 @@ export class CloudConversationRunner {
     message: string,
     expectedAgentName?: string,
     sourceRef?: string,
+    images: readonly TurnImage[] = [],
   ) {
     const id = SESSION_REF.exec(sessionRef)?.[1];
 
@@ -131,6 +147,7 @@ export class CloudConversationRunner {
     }
 
     requireSource(sourceRef);
+    requireImages(images);
     const conversation = this.store.get(id);
 
     if (
@@ -166,7 +183,7 @@ export class CloudConversationRunner {
       throw new Error("Cloud conversation authentication identity changed");
     }
 
-    return this.runTurn(id, prompt, config.codex);
+    return this.runTurn(id, prompt, config.codex, images);
   }
 
   private async waitForEnvironment(threadId: string, actor: string): Promise<void> {
@@ -192,7 +209,12 @@ export class CloudConversationRunner {
     throw new Error("Cloud conversation environment was not corroborated");
   }
 
-  private async runTurn(id: string, prompt: string, settings: AgentConfig["codex"]) {
+  private async runTurn(
+    id: string,
+    prompt: string,
+    settings: AgentConfig["codex"],
+    images: readonly TurnImage[] = [],
+  ) {
     const conversation = this.store.get(id);
 
     if (!conversation?.cloudThreadId) {
@@ -245,6 +267,7 @@ export class CloudConversationRunner {
             turnId,
             prompt,
             settings,
+            images,
             diagnostics,
           );
 
@@ -263,6 +286,7 @@ export class CloudConversationRunner {
     turnId: string,
     prompt: string,
     settings: AgentConfig["codex"],
+    images: readonly TurnImage[],
     diagnostics?: CloudInvocationDiagnostics,
   ) {
     const id = conversation.id;
@@ -271,14 +295,17 @@ export class CloudConversationRunner {
 
     try {
       const accepted = await cloudStage(diagnostics, "accept", "unknown", () =>
-        continueCloudConversation(
-          this.options.executable,
-          conversation.cloudThreadId,
-          conversation.environmentId,
-          conversation.authActor,
-          prompt,
-          settings,
-          diagnostics,
+        withImageFiles(images, (paths) =>
+          continueCloudConversation(
+            this.options.executable,
+            conversation.cloudThreadId,
+            conversation.environmentId,
+            conversation.authActor,
+            prompt,
+            settings,
+            diagnostics,
+            paths,
+          ),
         ),
       );
 
@@ -398,6 +425,53 @@ function conversationPrompt(instructions: string, message: string, baseBranch?: 
   }
 
   return prompt;
+}
+
+function requireImages(images: readonly TurnImage[]): void {
+  let total = 0;
+
+  for (const image of images) {
+    total += image.bytes.length;
+
+    if (
+      image.bytes.length === 0 ||
+      image.bytes.length > CLOUD_TURN_IMAGE_BYTES ||
+      !imageMimeType(image.bytes)
+    ) {
+      throw new Error("Cloud conversation image is invalid");
+    }
+  }
+
+  if (images.length > CLOUD_TURN_IMAGE_COUNT || total > CLOUD_TURN_IMAGES_BYTES) {
+    throw new Error("Cloud conversation images exceed the operating bound");
+  }
+}
+
+/** Private copies exist only until the bridge has submitted the turn. */
+async function withImageFiles<T>(
+  images: readonly TurnImage[],
+  submit: (paths: string[]) => Promise<T>,
+): Promise<T> {
+  if (images.length === 0) {
+    return submit([]);
+  }
+
+  const directory = await mkdtemp(join(tmpdir(), "factory-cloud-images-"));
+
+  try {
+    const paths = await Promise.all(
+      images.map(async (image, index) => {
+        const path = join(directory, `image-${index}`);
+        await writeFile(path, image.bytes, { mode: 0o600, flag: "wx" });
+
+        return path;
+      }),
+    );
+
+    return await submit(paths);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 }
 
 function blocked(id: string): Error {

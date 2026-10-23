@@ -4,7 +4,7 @@ import { digestAttemptCredential } from "../attempt-credential.ts";
 import { WORKER_LAUNCH_REQUEST_SCHEMA } from "../dispatcher/local-software-process-launcher.ts";
 import { openFactoryDatabase } from "../persistence/database.ts";
 import { TaskStore } from "../persistence/task-store.ts";
-import { AgentTurnRunner } from "./agent-turn-runner.ts";
+import { AgentTurnRunner, type TurnImage } from "./agent-turn-runner.ts";
 import { QaTurnWorkflow } from "./qa-turn-workflow.ts";
 
 const runDecision = JSON.stringify({
@@ -188,5 +188,52 @@ describe("named agent text turns", () => {
       runner.stop();
       database.$client.close();
     }
+  });
+
+  it("passes images only to a backend that accepts them and tells other agents they were dropped", async () => {
+    const image = { name: "screen.png", bytes: Buffer.from("png") };
+    const calls: { message: string; images: unknown }[] = [];
+
+    const backend = (acceptsImages: boolean) => ({
+      acceptsImages,
+      start: async (
+        _name: string,
+        message: string,
+        _source?: string,
+        images?: readonly TurnImage[],
+      ) => {
+        calls.push({ message, images });
+
+        return { conversationId: "c", reply: "ok" };
+      },
+      continue: async () => ({ conversationId: "c", reply: "ok" }),
+    });
+
+    const runner = new AgentTurnRunner({
+      conversations: backend(false),
+      softwareConversations: backend(true),
+    });
+
+    await runner.executeTurn({
+      agentName: "software",
+      sessionRef: null,
+      message: "Fix this",
+      images: [image],
+    });
+    await runner.executeTurn({
+      agentName: "other",
+      sessionRef: null,
+      message: "Look at this",
+      images: [image],
+    });
+
+    expect(calls).toEqual([
+      { message: "Fix this", images: [image] },
+      {
+        message:
+          "Look at this\n\n[Factory: 1 attached image(s) were not delivered because this agent cannot view images yet. Tell the user if they matter.]",
+        images: [],
+      },
+    ]);
   });
 });

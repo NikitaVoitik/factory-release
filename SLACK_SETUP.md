@@ -19,6 +19,9 @@ Free Slack supports this integration, subject to its app and history limits.
 - For private channels, also add `groups:history`.
 - Subscribe to `app_mention`, `message.channels`, and, if needed, `message.groups`.
 - Invite the bot into each allowed channel.
+- For images sent to agents, also add `files:read`. A turn reads the thread's file list
+  with `conversations.replies` (covered by the history scopes) and downloads images with
+  `files:read`. Without `files:read`, the agent is told which images it could not receive.
 - Reinstall the app after changing OAuth scopes.
 
 Socket Mode needs neither a public coordinator URL nor a signing secret. The app-level token
@@ -195,3 +198,16 @@ of actual product-workspace provisioning, QA browser tools or a real QA run; rea
 product setup must be validated separately. Authentication stays local and is not attached.
 The Playwright report includes `live-slack-codex-receipt.json` with selections and thread replies.
 Without `FACTORY_LIVE_SLACK_CODEX=1`, the test is skipped.
+
+## Images
+
+Replies that share files (`file_share` messages) are admitted like text replies, including
+file-only replies. When a turn runs, Factory reads that thread's files from Slack by message
+timestamp; file details in event payloads are not trusted and nothing about files is stored.
+
+- **Software (Codex Cloud):** PNG, JPEG, GIF and WebP images are downloaded, checked by their
+  bytes and attached to the Cloud turn (up to 8 per turn, 10 MiB each, 20 MiB in total).
+  Private copies on the coordinator are deleted once the turn is submitted.
+- **QA and other agents:** images are not delivered yet; the agent is told how many were
+  attached so it can say so.
+- Other file types are named in the message but not delivered.

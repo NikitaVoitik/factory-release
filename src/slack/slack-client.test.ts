@@ -648,3 +648,68 @@ it("rejects gzip API headers and closes the peer before any body is available to
     await provider.close();
   }
 }, 10_000);
+
+it("reads only the requested messages' files from Slack's thread replies across pages", async () => {
+  const requests: URLSearchParams[] = [];
+
+  const provider = await fileProvider(async (request, response) => {
+    expect(request.url).toBe("/conversations.replies");
+    let body = "";
+
+    for await (const chunk of request) {
+      body += chunk;
+    }
+
+    const parameters = new URLSearchParams(body);
+    requests.push(parameters);
+    response.setHeader("Content-Type", "application/json");
+    response.end(
+      JSON.stringify(
+        parameters.get("cursor")
+          ? { ok: true, messages: [{ ts: "1.003", files: [{ id: "F3", name: "late.gif" }] }] }
+          : {
+              ok: true,
+              messages: [
+                { ts: "1.001", text: "root", files: [{ id: "F0", name: "root.png" }] },
+                {
+                  ts: "1.002",
+                  files: [
+                    {
+                      id: "F1",
+                      name: "../screen.png",
+                      mimetype: "image/png",
+                      size: 12,
+                      url_private: "https://files.slack.com/private",
+                    },
+                    { id: "not-a-file-id", name: "hidden" },
+                    { id: "F2", mimetype: "not a type", size: -1 },
+                  ],
+                },
+              ],
+              response_metadata: { next_cursor: "next" },
+            },
+      ),
+    );
+  });
+
+  try {
+    const files = await provider.client.threadFiles("C1", "1.001", ["1.002", "1.003"]);
+
+    expect(Object.fromEntries(files)).toEqual({
+      "1.002": [
+        { fileId: "F1", filename: "screen.png", mimeType: "image/png", size: 12 },
+        { fileId: "F2", filename: "F2", mimeType: null, size: null },
+      ],
+      "1.003": [{ fileId: "F3", filename: "late.gif", mimeType: null, size: null }],
+    });
+    expect(requests.map((parameters) => [parameters.get("channel"), parameters.get("ts")])).toEqual(
+      [
+        ["C1", "1.001"],
+        ["C1", "1.001"],
+      ],
+    );
+    expect(requests[1]?.get("cursor")).toBe("next");
+  } finally {
+    await provider.close();
+  }
+});

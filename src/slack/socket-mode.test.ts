@@ -13,6 +13,7 @@ interface SlackEventFixture {
   bot_id?: string;
   subtype?: string;
   channel_type?: string;
+  files?: unknown[];
 }
 
 interface SlackBodyFixture {
@@ -147,10 +148,59 @@ it("ACKs but does not route unauthorized workspaces, bot/self, edit/delete, malf
     [{ ...mention, type: "message", text: "root without mention" }, {}],
     [{ ...mention, type: "reaction_added" }, {}],
     [{ ...mention, type: "message", channel_type: "im", thread_ts: "1" }, {}],
+    [{ ...mention, text: "" }, {}],
+    [{ ...mention, type: "message", thread_ts: "1.000", text: " ", subtype: "file_share" }, {}],
   ];
 
   await Promise.all(rejected.map(([event, body]) => f.deliver(event, body).acked));
   expect(messages).toEqual([]);
+  await f.adapter.stop();
+});
+
+it("routes thread replies that share files, including file-only replies", async () => {
+  const messages: SlackUserMessage[] = [];
+
+  const f = fixture(async (message) => {
+    messages.push(message);
+  });
+
+  await f.adapter.start();
+
+  const reply = {
+    type: "message",
+    user: "U1",
+    channel: "C1",
+    thread_ts: "1.001",
+    subtype: "file_share",
+    files: [{ id: "F1", name: "screen.png", mimetype: "image/png", size: 10 }],
+  };
+
+  await f.deliver({ ...reply, ts: "1.002", text: "see screenshot" }, { event_id: "E2" }).acked;
+  await f.deliver({ ...reply, ts: "1.003", text: "" }, { event_id: "E3" }).acked;
+
+  // File metadata stays out of the message; the turn reads it back from Slack.
+  expect(messages).toEqual([
+    {
+      workspaceId: "T1",
+      channelId: "C1",
+      threadTs: "1.001",
+      ts: "1.002",
+      userId: "U1",
+      text: "see screenshot",
+      eventId: "E2",
+      initialMention: false,
+    },
+    {
+      workspaceId: "T1",
+      channelId: "C1",
+      threadTs: "1.001",
+      ts: "1.003",
+      userId: "U1",
+      text: "",
+      eventId: "E3",
+      initialMention: false,
+    },
+  ]);
   await f.adapter.stop();
 });
 

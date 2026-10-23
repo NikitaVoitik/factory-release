@@ -31,11 +31,14 @@ const BODY_SCHEMA = v.object({
     channel: ID_SCHEMA,
     ts: ID_SCHEMA,
     user: ID_SCHEMA,
-    text: ID_SCHEMA,
+    // A message carrying only files has empty text. The turn reads the files
+    // from Slack by this message's timestamp; event file metadata is not trusted.
+    text: v.optional(v.string(), ""),
     thread_ts: v.optional(ID_SCHEMA),
     channel_type: v.optional(v.picklist(["channel", "group"])),
     bot_id: v.optional(v.string()),
     subtype: v.optional(v.string()),
+    files: v.optional(v.array(v.unknown()), []),
   }),
 });
 
@@ -156,8 +159,12 @@ export class SlackSocketMode {
       !this.options.workspaceIds.includes(workspaceId) ||
       event.bot_id ||
       userId === this.options.botUserId ||
-      event.subtype
+      (event.subtype !== undefined && event.subtype !== "file_share")
     ) {
+      return undefined;
+    }
+
+    if (!text.trim() && event.files.length === 0) {
       return undefined;
     }
 

@@ -565,7 +565,11 @@ if (slackConfig && slackThreads && sessionObjects) {
 
   agentTurns = agents;
 
-  const executor = new SlackTurnExecutor({ agents });
+  const executor = new SlackTurnExecutor({
+    agents,
+    files: slack,
+    onError: (error) => console.error(error.message),
+  });
 
   const status = new SlackTurnStatus({
     client: slack,

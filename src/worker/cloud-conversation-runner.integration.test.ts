@@ -206,6 +206,110 @@ else if (args[0]==="conversation-create") {
   }
 }, 30_000);
 
+// Failures: images reach the bridge as something other than private files with
+// their exact bytes; copies outlive the submission; invalid bytes reach Cloud.
+test("Cloud turns hand images to the bridge as private files removed after submission", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "cloud-images-")));
+  const database = openFactoryDatabase(join(root, "factory.sqlite"));
+  const store = new CloudConversationStore(database);
+  const configRoot = join(root, "agents");
+  const cli = join(root, "cloud");
+  const log = join(root, "images.jsonl");
+  const png = Buffer.concat([Buffer.from("\x89PNG\r\n\x1a\n", "latin1"), Buffer.from("one")]);
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 2]);
+
+  const config: AgentConfig = {
+    instructions: "Synthetic software role.",
+    codex: {
+      executable: "codex",
+      model: null,
+      reasoningEffort: null,
+      mcps: { enabled: [], disabled: [] },
+      plugins: { enabled: [], disabled: [] },
+    },
+    workspace: "product-software",
+    invocations: { conversation: { input: "message", completion: "reply" } },
+  };
+
+  try {
+    await mkdir(join(configRoot, "software"), { recursive: true });
+    await writeFile(join(configRoot, "software/config.json"), JSON.stringify(config));
+    vi.stubEnv("FACTORY_AGENT_RUN_ROOT", root);
+    vi.stubEnv("FACTORY_AGENT_SESSION_BUCKET", "");
+    vi.stubEnv("FACTORY_AGENT_SESSION_REGION", "");
+    vi.stubEnv("CODEX_HOME", join(root, "absent-credentials"));
+    await writeFile(
+      cli,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const actor = "${"a".repeat(64)}";
+const env = "synthetic-config";
+const receipt = id => ({id,url:"https://chatgpt.com/c/"+id,auth_actor:actor,environment_id:env});
+if (args[0]==="envs") console.log(JSON.stringify([{id:env,name:"synthetic",auth_actor:actor}]));
+else if (args[0]==="conversation-create") console.log(JSON.stringify(receipt("thread-1")));
+else if (args[0]==="conversation-continue") {
+  const images = args.flatMap((arg, i) => arg === "--image" ? [args[i + 1]] : []);
+  fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(images.map(path => ({
+    path,
+    mode: (fs.statSync(path).mode & 0o777).toString(8),
+    bytes: fs.readFileSync(path).toString("base64"),
+  })))+"\\n");
+  process.stdin.resume();
+  process.stdin.on("end",()=>console.log(JSON.stringify({...receipt(args[1]),turn_id:"turn-1",status:"completed"})));
+} else if (args[0]==="conversation-turn") {
+  console.log(JSON.stringify({...receipt(args[1]),turn_id:args[2],status:"completed",reply:"Seen."}));
+} else process.exit(2);
+`,
+    );
+    await chmod(cli, 0o700);
+
+    const runner = new CloudConversationRunner(store, {
+      environmentId: "synthetic-config",
+      baseBranch: "main",
+      executable: cli,
+      agentConfigRoot: configRoot,
+    });
+
+    await expect(
+      runner.start("software", "Not an image", "slack-invalid", [
+        { name: "fake.png", bytes: Buffer.from("text") },
+      ]),
+    ).rejects.toThrow("Cloud conversation image is invalid");
+    expect(store.getBySourceRef("slack-invalid")).toBeUndefined();
+
+    const result = await runner.start("software", "Look at these", "slack-images", [
+      { name: "screen.png", bytes: png },
+      { name: "photo.jpg", bytes: jpeg },
+    ]);
+
+    expect(result.reply).toBe("Seen.");
+
+    const [submitted] = (await readFile(log, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) =>
+        v.parse(
+          v.array(v.object({ path: v.string(), mode: v.string(), bytes: v.string() })),
+          JSON.parse(line),
+        ),
+      );
+
+    expect(submitted?.map(({ mode, bytes }) => ({ mode, bytes }))).toEqual([
+      { mode: "600", bytes: png.toString("base64") },
+      { mode: "600", bytes: jpeg.toString("base64") },
+    ]);
+
+    await Promise.all(
+      (submitted ?? []).map((image) => expect(readFile(image.path)).rejects.toThrow("ENOENT")),
+    );
+  } finally {
+    vi.unstubAllEnvs();
+    database.$client.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
 // Failure inventory before implementation: child exit/signal/spawn/timeout/limit;
 // JSON/schema/identity/result validation; provider terminal failure/deadline;
 // accepted/complete/block persistence; auxiliary allocation/redaction/publication.
