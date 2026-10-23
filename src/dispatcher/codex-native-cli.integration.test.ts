@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
-import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn } from "node:child_process";
@@ -31,7 +31,11 @@ const PARAMS = v.object({
   cursor: v.optional(v.string()),
   model: v.optional(v.string()),
   effort: v.optional(v.string()),
-  input: v.optional(v.array(v.object({ type: v.string(), text: v.string() }))),
+  input: v.optional(
+    v.array(
+      v.object({ type: v.string(), text: v.optional(v.string()), url: v.optional(v.string()) }),
+    ),
+  ),
 });
 
 type FixtureResult = {
@@ -493,6 +497,91 @@ test.each([undefined, "high"] as const)(
       expect(f.calls.filter((call) => call.method === "turn/start")).toHaveLength(1);
     } finally {
       await f.cleanup();
+    }
+  },
+  30_000,
+);
+
+const PNG = Buffer.concat([Buffer.from("\x89PNG\r\n\x1a\n", "latin1"), Buffer.from("synthetic")]);
+
+const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+
+test("a Cloud conversation turn carries attached images inline after its text", async () => {
+  const f = await fixture();
+  const directory = await mkdtemp(join(tmpdir(), "native-cli-images-"));
+
+  try {
+    await writeFile(join(directory, "first.png"), PNG);
+    // The type comes from the bytes, not the name.
+    await writeFile(join(directory, "second"), JPEG);
+
+    const result = await f.run([
+      "conversation-continue",
+      "thread-1",
+      "--env",
+      environment,
+      "--auth-actor",
+      actor,
+      "--image",
+      join(directory, "first.png"),
+      "--image",
+      join(directory, "second"),
+      "-",
+    ]);
+
+    expect(result.code).toBe(0);
+    expect(f.calls.find((call) => call.method === "turn/start")?.params?.input).toEqual([
+      { type: "text", text: "Synthetic pinned software instructions." },
+      { type: "image", url: `data:image/png;base64,${PNG.toString("base64")}` },
+      { type: "image", url: `data:image/jpeg;base64,${JPEG.toString("base64")}` },
+    ]);
+  } finally {
+    await f.cleanup();
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test.each(["relative", "symlink", "unsupported", "oversized", "too-many", "other-command"])(
+  "an invalid image attachment fails before any remote request: %s",
+  async (mode) => {
+    const f = await fixture();
+    const directory = await mkdtemp(join(tmpdir(), "native-cli-images-"));
+
+    try {
+      const image = join(directory, "image.png");
+      await writeFile(image, PNG);
+      let paths = [image];
+
+      if (mode === "relative") {
+        paths = ["image.png"];
+      } else if (mode === "symlink") {
+        paths = [join(directory, "link.png")];
+        await symlink(image, paths[0]);
+      } else if (mode === "unsupported") {
+        await writeFile(image, "not an image");
+      } else if (mode === "oversized") {
+        await writeFile(image, Buffer.concat([PNG, Buffer.alloc(10 * 1024 * 1024)]));
+      } else if (mode === "too-many") {
+        paths = Array.from({ length: 9 }, () => image);
+      }
+
+      const command =
+        mode === "other-command"
+          ? ["conversation-create", "--env", environment, "--auth-actor", actor]
+          : ["conversation-continue", "thread-1", "--env", environment, "--auth-actor", actor];
+
+      const result = await f.run([
+        ...command,
+        ...paths.flatMap((path) => ["--image", path]),
+        ...(mode === "other-command" ? [] : ["-"]),
+      ]);
+
+      expect(result.code).not.toBe(0);
+      expect(result.stderr.trim()).toMatch(/^image-[a-z-]+$/u);
+      expect(f.calls).toHaveLength(0);
+    } finally {
+      await f.cleanup();
+      await rm(directory, { recursive: true, force: true });
     }
   },
   30_000,

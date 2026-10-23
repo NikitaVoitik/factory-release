@@ -1,11 +1,18 @@
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { parseArgs } from "node:util";
 import { text } from "node:stream/consumers";
 import * as v from "valibot";
-import { CLOUD_COMMAND_BYTES, CONVERSATION_TEXT_BYTES } from "../payload-limits.ts";
+import {
+  CLOUD_COMMAND_BYTES,
+  CLOUD_TURN_IMAGE_BYTES,
+  CLOUD_TURN_IMAGE_COUNT,
+  CLOUD_TURN_IMAGES_BYTES,
+  CONVERSATION_TEXT_BYTES,
+} from "../payload-limits.ts";
 import { CODEX_REASONING_EFFORTS } from "../worker/codex-mcp.ts";
 
 // Factory-owned native bridge. No browser, cookies, Keychain lookup, credential
@@ -159,6 +166,91 @@ async function conversationPrompt() {
   }
 
   return prompt;
+}
+
+// Image types identified by their bytes, never by name or a caller's claim.
+const IMAGE_SIGNATURES = [
+  {
+    mime: "image/png",
+    matches: (b: Buffer) => b.subarray(0, 8).equals(Buffer.from("\x89PNG\r\n\x1a\n", "latin1")),
+  },
+  { mime: "image/jpeg", matches: (b: Buffer) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
+  {
+    mime: "image/gif",
+    matches: (b: Buffer) => ["GIF87a", "GIF89a"].includes(b.toString("latin1", 0, 6)),
+  },
+  {
+    mime: "image/webp",
+    matches: (b: Buffer) =>
+      b.toString("latin1", 0, 4) === "RIFF" && b.toString("latin1", 8, 12) === "WEBP",
+  },
+];
+
+/**
+ * Hosted Codex accepts inline data-URL images in turn input and moves them to
+ * its own storage. Callers pass private absolute paths of regular files.
+ */
+async function turnImages(paths: readonly string[] = []) {
+  if (paths.length > CLOUD_TURN_IMAGE_COUNT) {
+    fail("image-arguments-invalid");
+  }
+
+  const images: { type: "image"; url: string }[] = [];
+  let total = 0;
+
+  for (const path of paths) {
+    if (!isAbsolute(path)) {
+      fail("image-arguments-invalid");
+    }
+
+    let bytes: Buffer;
+
+    try {
+      // eslint-disable-next-line no-await-in-loop -- bounded, sequential non-following reads
+      const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        const info = await handle.stat();
+
+        if (!info.isFile() || info.size === 0 || info.size > CLOUD_TURN_IMAGE_BYTES) {
+          fail("image-size-invalid");
+        }
+
+        // eslint-disable-next-line no-await-in-loop
+        bytes = await handle.readFile();
+      } finally {
+        // eslint-disable-next-line no-await-in-loop
+        await handle.close();
+      }
+    } catch (error) {
+      if (error instanceof SafeFailure) {
+        throw error;
+      }
+
+      fail("image-unreadable");
+    }
+
+    total += bytes.length;
+
+    if (
+      bytes.length === 0 ||
+      bytes.length > CLOUD_TURN_IMAGE_BYTES ||
+      total > CLOUD_TURN_IMAGES_BYTES
+    ) {
+      fail("image-size-invalid");
+    }
+
+    const mime = IMAGE_SIGNATURES.find((signature) => signature.matches(bytes))?.mime;
+
+    if (!mime) {
+      fail("image-type-unsupported");
+    }
+
+    images.push({ type: "image", url: `data:${mime};base64,${bytes.toString("base64")}` });
+  }
+
+  return images;
 }
 
 function conversationReceipt(
@@ -431,8 +523,16 @@ async function main() {
       "reasoning-effort": { type: "string" },
       limit: { type: "string" },
       "auth-actor": { type: "string" },
+      image: { type: "string", multiple: true },
     },
   });
+
+  if (values.image && !["exec", "conversation-continue"].includes(command ?? "")) {
+    fail("image-arguments-invalid");
+  }
+
+  // Read and validate before any credential use or remote request.
+  const images = await turnImages(values.image);
 
   const effort =
     values["reasoning-effort"] === undefined
@@ -521,7 +621,7 @@ async function main() {
           "turn/start",
           {
             threadId: receipt.id,
-            input: [{ type: "text", text: prompt }],
+            input: [{ type: "text", text: prompt }, ...images],
             effort,
           },
           RPC_RESULT,
@@ -610,7 +710,7 @@ async function main() {
           "turn/start",
           {
             threadId,
-            input: [{ type: "text", text: prompt }],
+            input: [{ type: "text", text: prompt }, ...images],
             model: values.model,
             effort,
           },

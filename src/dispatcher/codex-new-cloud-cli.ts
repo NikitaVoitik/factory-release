@@ -73,6 +73,7 @@ export async function submitNewCloud(
   model: string | null,
   authActor: string,
   reasoningEffort: CodexReasoningEffort | null = null,
+  images: readonly string[] = [],
 ) {
   const output = await command(
     executable,
@@ -84,6 +85,7 @@ export async function submitNewCloud(
       authActor,
       ...(model ? ["--model", model] : []),
       ...(reasoningEffort ? ["--reasoning-effort", reasoningEffort] : []),
+      ...images.flatMap((path) => ["--image", path]),
       "-",
     ],
     prompt,

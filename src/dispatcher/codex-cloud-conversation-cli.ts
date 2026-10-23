@@ -109,6 +109,7 @@ export async function continueCloudConversation(
   prompt: string,
   settings: Pick<CodexRuntimeSettings, "model" | "reasoningEffort"> = {},
   diagnostics?: CloudInvocationDiagnostics,
+  images: readonly string[] = [],
 ) {
   try {
     const receipt = parseOutput(
@@ -124,6 +125,7 @@ export async function continueCloudConversation(
           authActor,
           ...(settings.model ? ["--model", settings.model] : []),
           ...(settings.reasoningEffort ? ["--reasoning-effort", settings.reasoningEffort] : []),
+          ...images.flatMap((path) => ["--image", path]),
           "-",
         ],
         prompt,
