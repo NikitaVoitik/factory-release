@@ -15,3 +15,7 @@ export const CLOUD_TURN_IMAGE_COUNT = 8;
 export const CLOUD_TURN_IMAGE_BYTES = 10 * 1024 * 1024;
 
 export const CLOUD_TURN_IMAGES_BYTES = 20 * 1024 * 1024;
+
+// QA conversation images travel base64 inside the worker's work payload, which
+// is read under CONVERSATION_BODY_BYTES together with the message.
+export const QA_TURN_IMAGES_BYTES = 4 * 1024 * 1024;

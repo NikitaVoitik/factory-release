@@ -194,8 +194,8 @@ describe("named agent text turns", () => {
     const image = { name: "screen.png", bytes: Buffer.from("png") };
     const calls: { message: string; images: unknown }[] = [];
 
-    const backend = (acceptsImages: boolean) => ({
-      acceptsImages,
+    const backend = (accepts: boolean) => ({
+      imageLimit: accepts ? { count: 8, bytes: 1024 } : undefined,
       start: async (
         _name: string,
         message: string,

@@ -171,3 +171,38 @@ it("resumes an explicit persisted thread instead of starting a new Codex session
     "Continue from the previous turn.",
   );
 });
+
+it("attaches each image with one attached-value flag before the session and prompt arguments", async () => {
+  const runner = {
+    read: vi.fn<OutputCommandRunner["read"]>().mockResolvedValue("answer"),
+    run: vi.fn<OutputCommandRunner["run"]>().mockResolvedValue(true),
+  };
+
+  const runtime = new CodexRuntime(
+    { executable: "codex", mcps: { enabled: [], disabled: [] } },
+    runner,
+  );
+
+  const thread = "11111111-1111-4111-8111-111111111111";
+  const images = ["/private/a.png", "/private/b.jpg"];
+
+  await runtime.run({ workspace: "/work", prompt: "first", images });
+  await runtime.runResume(thread, { workspace: "/work", prompt: "next", images });
+
+  expect(runner.run.mock.calls[0]?.[1].slice(-3)).toEqual([
+    "--image=/private/a.png",
+    "--image=/private/b.jpg",
+    "-",
+  ]);
+  expect(runner.run.mock.calls[1]?.[1].slice(-4)).toEqual([
+    "--image=/private/a.png",
+    "--image=/private/b.jpg",
+    thread,
+    "-",
+  ]);
+  // Rejected while building arguments, before any process starts.
+  expect(() => runtime.run({ workspace: "/work", prompt: "x", images: ["relative.png"] })).toThrow(
+    "Codex image paths must be absolute",
+  );
+  expect(runner.run).toHaveBeenCalledTimes(2);
+});

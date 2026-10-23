@@ -1,3 +1,4 @@
+import { isAbsolute } from "node:path";
 import {
   appendCodexMcpArguments,
   appendCodexReasoningEffortArgument,
@@ -27,6 +28,8 @@ export interface CodexExecutionRequest {
   readonly ephemeral?: boolean;
   /** Code-owned Codex --config values, applied after the role's settings. */
   readonly overrides?: readonly string[];
+  /** Absolute paths of private image files attached to this turn's prompt. */
+  readonly images?: readonly string[];
 }
 
 export class CodexRuntime<Runner extends CommandRunner = OutputCommandRunner> {
@@ -70,6 +73,7 @@ export class CodexRuntime<Runner extends CommandRunner = OutputCommandRunner> {
     }
 
     this.appendSettings(args, request.overrides);
+    appendImages(args, request.images);
     args.push(threadId, "-");
 
     // `codex exec resume` has no --cd option: the runner must start in
@@ -110,6 +114,7 @@ export class CodexRuntime<Runner extends CommandRunner = OutputCommandRunner> {
     }
 
     this.appendSettings(args, request.overrides);
+    appendImages(args, request.images);
 
     args.push("-");
 
@@ -127,5 +132,17 @@ export class CodexRuntime<Runner extends CommandRunner = OutputCommandRunner> {
     for (const override of overrides ?? []) {
       args.push("--config", override);
     }
+  }
+}
+
+// `--image` accepts several values; the attached `=` form keeps each flag to
+// exactly one path so it can never consume the session ID or prompt argument.
+function appendImages(args: string[], images: readonly string[] | undefined): void {
+  for (const image of images ?? []) {
+    if (!isAbsolute(image)) {
+      throw new Error("Codex image paths must be absolute");
+    }
+
+    args.push(`--image=${image}`);
   }
 }

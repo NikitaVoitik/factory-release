@@ -1,6 +1,12 @@
 import * as v from "valibot";
 import { QA_WORKER_PROCESS_INPUT_SCHEMA } from "../dispatcher/local-qa-process-launcher.ts";
-import { CONVERSATION_TEXT_BYTES, SESSION_SNAPSHOT_BYTES } from "../payload-limits.ts";
+import { imageMimeType } from "../image-types.ts";
+import {
+  CLOUD_TURN_IMAGE_COUNT,
+  CONVERSATION_TEXT_BYTES,
+  QA_TURN_IMAGES_BYTES,
+  SESSION_SNAPSHOT_BYTES,
+} from "../payload-limits.ts";
 
 const UUID = v.pipe(
   v.string(),
@@ -15,6 +21,32 @@ export const QA_SESSION_SNAPSHOT_SCHEMA = v.strictObject({
   sha256: v.pipe(v.string(), v.regex(/^[a-f0-9]{64}$/u)),
   bytes: v.pipe(v.number(), v.safeInteger(), v.minValue(1), v.maxValue(SESSION_SNAPSHOT_BYTES)),
 });
+
+// Conversation images, already type-checked by the coordinator and checked
+// again here after decoding. Names are display-only.
+const QA_TURN_IMAGES = v.pipe(
+  v.array(
+    v.strictObject({
+      name: v.pipe(v.string(), v.minLength(1), v.maxLength(200)),
+      data: v.pipe(v.string(), v.regex(/^[A-Za-z0-9+/]+={0,2}$/u)),
+    }),
+  ),
+  v.maxLength(CLOUD_TURN_IMAGE_COUNT),
+  v.check((images) => {
+    let total = 0;
+
+    for (const image of images) {
+      const bytes = Buffer.from(image.data, "base64");
+      total += bytes.length;
+
+      if (!imageMimeType(bytes) || total > QA_TURN_IMAGES_BYTES) {
+        return false;
+      }
+    }
+
+    return true;
+  }, "QA conversation images must be supported images within the per-turn bound"),
+);
 
 const SESSION = {
   leaseId: UUID,
@@ -37,6 +69,7 @@ export const QA_SESSION_WORK_SCHEMA = v.pipe(
         TEXT,
         v.check((value) => Buffer.byteLength(value) <= CONVERSATION_TEXT_BYTES),
       ),
+      images: v.optional(QA_TURN_IMAGES),
     }),
     v.strictObject({
       ...SESSION,

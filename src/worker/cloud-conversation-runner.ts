@@ -50,7 +50,7 @@ const ENVIRONMENT_WAIT_MS = 60_000;
 
 /** Cloud owns the rollout; the factory owns admission, receipts and final delivery. */
 export class CloudConversationRunner {
-  readonly acceptsImages = true;
+  readonly imageLimit = { count: CLOUD_TURN_IMAGE_COUNT, bytes: CLOUD_TURN_IMAGES_BYTES };
   private readonly store: CloudConversationStore;
   private readonly options: {
     readonly environmentId: string;

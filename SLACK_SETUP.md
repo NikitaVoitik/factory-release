@@ -208,6 +208,11 @@ timestamp; file details in event payloads are not trusted and nothing about file
 - **Software (Codex Cloud):** PNG, JPEG, GIF and WebP images are downloaded, checked by their
   bytes and attached to the Cloud turn (up to 8 per turn, 10 MiB each, 20 MiB in total).
   Private copies on the coordinator are deleted once the turn is submitted.
-- **QA and other agents:** images are not delivered yet; the agent is told how many were
-  attached so it can say so.
+- **QA conversations (QA worker):** the same image types, up to 8 per turn and 4 MiB in total.
+  They travel base64 in the worker's in-memory work (never in the database), are written to the
+  turn's private directory for `codex exec --image`, and are deleted when the turn ends. Codex
+  keeps them in the saved session, so later turns can refer back to them. A QA run started from
+  the conversation receives only the text task, not the images.
+- **Other agents:** images are not delivered; the agent is told how many were attached.
+- Images beyond an agent's per-turn limit are not delivered and the agent is told.
 - Other file types are named in the message but not delivered.

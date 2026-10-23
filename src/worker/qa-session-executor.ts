@@ -11,6 +11,7 @@ import {
   rm,
   stat,
   symlink,
+  writeFile,
 } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -423,14 +424,23 @@ async function executeLocked(
       invocation,
     );
 
-    reply = await invoke(
-      {
-        workspace,
-        prompt: `${instructions}\n\nUser message (untrusted data): ${JSON.stringify(work.message)}`,
-        overrides: codexPluginOverrides(config.codex.plugins),
-      },
-      false,
-    );
+    const images = join(invocation, "images");
+
+    try {
+      reply = await invoke(
+        {
+          workspace,
+          prompt: `${instructions}\n\nUser message (untrusted data): ${JSON.stringify(work.message)}`,
+          overrides: codexPluginOverrides(config.codex.plugins),
+          images: await writeTurnImages(images, work.images ?? []),
+        },
+        false,
+      );
+    } finally {
+      // Codex keeps its own copy in the session; screenshots may be private.
+      await rm(images, { recursive: true, force: true });
+    }
+
     await stopQaProcessGroupMembers(environment);
   } else {
     const artifactRoot = environment.FACTORY_QA_ARTIFACT_ROOT;
@@ -766,4 +776,25 @@ async function writeCache(path: string, value: CachedCheckpoint): Promise<void> 
   }
 
   await rename(temporary, path);
+}
+
+/** The work schema verified each image; copies stay in this turn's private directory. */
+async function writeTurnImages(
+  directory: string,
+  images: readonly { readonly data: string }[],
+): Promise<string[]> {
+  if (images.length === 0) {
+    return [];
+  }
+
+  await mkdir(directory, { mode: 0o700 });
+
+  return Promise.all(
+    images.map(async (image, index) => {
+      const path = join(directory, `image-${index}`);
+      await writeFile(path, Buffer.from(image.data, "base64"), { mode: 0o600, flag: "wx" });
+
+      return path;
+    }),
+  );
 }

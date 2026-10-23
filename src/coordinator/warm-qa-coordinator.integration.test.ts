@@ -311,23 +311,59 @@ test.each(["publication failure", "blocked HTTP action"])(
       });
     });
 
+    const png = Buffer.concat([Buffer.from("\x89PNG\r\n\x1a\n", "latin1"), Buffer.from("qa")]);
+
     try {
-      const settlement = coordinator.start("qa", "Synthetic conversation").then(
-        () => null,
-        (error: Error) => error,
-      );
+      // An unverified image fails before any lease, publication or Start.
+      await expect(
+        coordinator.start("qa", "Synthetic conversation", undefined, [
+          { name: "fake.png", bytes: Buffer.from("text") },
+        ]),
+      ).rejects.toThrow("QA conversation image is invalid");
+
+      const settlement = coordinator
+        .start("qa", "Synthetic conversation", undefined, [{ name: "screen.png", bytes: png }])
+        .then(
+          () => null,
+          (error: Error) => error,
+        );
 
       const statuses: number[] = [];
+      const delivered: string[] = [];
 
       if (scenario === "blocked HTTP action") {
         await launchReady;
-        launching = false;
         await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
         const address = v.parse(v.object({ port: v.number() }), server.address());
 
         if (!published) {
           throw new Error("No published invocation");
         }
+
+        // Boot as the worker does before fetching, then fetch exactly once.
+        // Images travel only in the fetched work, never in the saved lease.
+        const boot = await fetch(
+          `http://127.0.0.1:${address.port}/qa-sessions/${published.leaseId}/boot`,
+          {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${published.bearerToken}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ workerId: "qa", bootId: "boot-1", bootstrapVersion: 1 }),
+          },
+        );
+
+        statuses.push(boot.status);
+
+        const work = await fetch(
+          `http://127.0.0.1:${address.port}/qa-sessions/${published.leaseId}/work`,
+          { headers: { authorization: `Bearer ${published.bearerToken}` } },
+        );
+
+        delivered.push(await work.text(), JSON.stringify(sessions.get(published.leaseId)));
+        // Boot and delivery notifications belong to the launch, not to quarantine.
+        launching = false;
 
         const response = await fetch(
           `http://127.0.0.1:${address.port}/qa-sessions/${published.leaseId}/blocked`,
@@ -344,7 +380,14 @@ test.each(["publication failure", "blocked HTTP action"])(
         statuses.push(response.status);
       }
 
-      expect(statuses).toEqual(scenario === "blocked HTTP action" ? [204] : []);
+      expect(statuses).toEqual(scenario === "blocked HTTP action" ? [204, 204] : []);
+      // The fetched work carries the image; the saved lease never does.
+      const image = JSON.stringify({ name: "screen.png", data: png.toString("base64") });
+      expect(delivered.length).toBe(scenario === "blocked HTTP action" ? 2 : 0);
+      expect(delivered.slice(0, 1).every((body) => body.includes(image))).toBe(true);
+      expect(
+        delivered.some((body, index) => index > 0 && body.includes(png.toString("base64"))),
+      ).toBe(false);
       await expect(settlement).resolves.toEqual(
         new Error("QA invocation is blocked and needs operator recovery"),
       );

@@ -80,6 +80,8 @@ if (args[0] === "mcp" && args[1] === "list" && args[2] === "--json") {
 }
 if (args[0] !== "exec") process.exit(5);
 fs.writeFileSync(path.join(directory, "last-prompt.txt"), fs.readFileSync(0, "utf8"));
+const images = args.filter(arg => arg.startsWith("--image=")).map(arg => arg.slice("--image=".length));
+if (images.length) fs.writeFileSync(path.join(directory, "images-seen.json"), JSON.stringify(images.map(image => ({path: image, mode: (fs.statSync(image).mode & 0o777).toString(8), data: fs.readFileSync(image).toString("base64")}))));
 // Structured QA reaches the real CLI transport, then fails without a model turn.
 if (args.includes("mcp_servers.playwright.enabled=true")) {
   const gitProof = cp.spawnSync("/usr/bin/git", ["credential", "fill"], {input: "protocol=https\\nhost=github.com\\n\\n", encoding: "utf8", env: process.env});
@@ -370,6 +372,42 @@ test("native QA start and resume refresh current S3 guidance without changing th
     await f.cleanup();
   }
 }, 30_000);
+
+// Failures: images miss Codex, reach it as other bytes or shared files, survive
+// the turn on the worker, or an unverified payload is accepted.
+test("conversation images reach Codex as private files that are removed after the turn", async () => {
+  const f = await fixture([]);
+  const png = Buffer.concat([Buffer.from("\x89PNG\r\n\x1a\n", "latin1"), Buffer.from("qa")]);
+
+  try {
+    const completed = await f.run({
+      ...f.work,
+      images: [{ name: "screen.png", data: png.toString("base64") }],
+    });
+
+    expect(completed).toMatchObject({ code: 0, output: { result: { reply: "CONVERSATION_OK" } } });
+
+    const seen = v.parse(
+      v.array(v.object({ path: v.string(), mode: v.string(), data: v.string() })),
+      JSON.parse(await readFile(join(f.sessionDirectory, "images-seen.json"), "utf8")),
+    );
+
+    expect(seen.map(({ mode, data }) => ({ mode, data }))).toEqual([
+      { mode: "600", data: png.toString("base64") },
+    ]);
+    await expect(readFile(seen[0]?.path ?? "")).rejects.toThrow("ENOENT");
+
+    const invalid = await f.run({
+      ...f.work,
+      images: [{ name: "fake.png", data: Buffer.from("text").toString("base64") }],
+    });
+
+    expect(invalid.code).not.toBe(0);
+    expect(invalid.output.error).toContain("QA conversation images must be supported images");
+  } finally {
+    await f.cleanup();
+  }
+});
 
 test.each([
   { registry: [] },

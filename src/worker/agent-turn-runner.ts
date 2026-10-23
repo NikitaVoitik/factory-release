@@ -21,9 +21,14 @@ export interface AgentTextReply {
   readonly reply: string;
 }
 
+export interface TurnImageLimit {
+  readonly count: number;
+  readonly bytes: number;
+}
+
 interface ConversationExecution {
-  /** Backends without this flag never receive images. */
-  readonly acceptsImages?: boolean;
+  /** Backends without a limit never receive images. */
+  readonly imageLimit?: TurnImageLimit;
   start(
     name: string,
     message: string,
@@ -93,12 +98,27 @@ export class AgentTurnRunner {
           : this.options.conversations;
 
     const attached = turn.images ?? [];
-    const images = conversations.acceptsImages ? attached : [];
+    const limit = conversations.imageLimit;
+    const images: TurnImage[] = [];
+    let total = 0;
+
+    if (limit) {
+      for (const image of attached) {
+        if (images.length < limit.count && total + image.bytes.length <= limit.bytes) {
+          images.push(image);
+          total += image.bytes.length;
+        }
+      }
+    }
+
+    const dropped = attached.length - images.length;
 
     const text =
-      attached.length > images.length
-        ? `${turn.message}\n\n[Factory: ${attached.length} attached image(s) were not delivered because this agent cannot view images yet. Tell the user if they matter.]`
-        : turn.message;
+      dropped === 0
+        ? turn.message
+        : limit
+          ? `${turn.message}\n\n[Factory: ${dropped} attached image(s) were not delivered because they exceed this agent's per-turn image limit. Tell the user if they matter.]`
+          : `${turn.message}\n\n[Factory: ${dropped} attached image(s) were not delivered because this agent cannot view images yet. Tell the user if they matter.]`;
 
     const message =
       turn.agentName === "qa"

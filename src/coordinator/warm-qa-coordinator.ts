@@ -10,7 +10,12 @@ import type { S3SessionStore } from "../conversation/s3-session-store.ts";
 import type { Ec2WorkerControlPlane } from "../dispatcher/ec2-worker-control-plane.ts";
 import type { Dispatcher, DispatchResult, LaunchRequest } from "../dispatcher/local-dispatcher.ts";
 import { qaRuntimeSelection } from "../dispatcher/local-qa-process-launcher.ts";
-import { CONVERSATION_TEXT_BYTES } from "../payload-limits.ts";
+import { imageMimeType } from "../image-types.ts";
+import {
+  CLOUD_TURN_IMAGE_COUNT,
+  CONVERSATION_TEXT_BYTES,
+  QA_TURN_IMAGES_BYTES,
+} from "../payload-limits.ts";
 import type { FactoryDatabase } from "../persistence/database.ts";
 import {
   QaSessionStore,
@@ -31,6 +36,7 @@ import {
   type QaSessionResult,
   type QaSessionWork,
 } from "../worker/qa-session-work.ts";
+import type { TurnImage } from "../worker/agent-turn-runner.ts";
 import type { WorkerBootstrapMailbox } from "../worker/ssm-bootstrap.ts";
 
 export type { QaSessionWork, QaSessionResult } from "../worker/qa-session-work.ts";
@@ -82,6 +88,7 @@ const BOOT = v.strictObject({
 
 /** One pinned host, one durable invocation at a time, one native thread across modes. */
 export class WarmQaCoordinator implements Dispatcher {
+  readonly imageLimit = { count: CLOUD_TURN_IMAGE_COUNT, bytes: QA_TURN_IMAGES_BYTES };
   private readonly options: WarmQaCoordinatorOptions;
   private readonly sessions: QaSessionStore;
   private readonly live = new Map<string, LiveInvocation>();
@@ -389,8 +396,10 @@ export class WarmQaCoordinator implements Dispatcher {
     name: string,
     message: string,
     sourceRef?: string,
+    images: readonly TurnImage[] = [],
   ): Promise<{ conversationId: string; reply: string }> {
     this.requireConversation(name, message, sourceRef);
+    const encoded = encodeImages(images);
 
     if (sourceRef && !this.sessions.sourceMatches(sourceRef, null)) {
       throw new Error("QA source actor or existing conversation does not match");
@@ -408,7 +417,7 @@ export class WarmQaCoordinator implements Dispatcher {
       throw new Error("QA source already owns a conversation; continue its raw UUID");
     }
 
-    return this.conversation(conversationId, message, source, configSnapshot);
+    return this.conversation(conversationId, message, source, configSnapshot, encoded);
   }
 
   async continue(
@@ -416,8 +425,10 @@ export class WarmQaCoordinator implements Dispatcher {
     message: string,
     expectedAgentName = "qa",
     sourceRef?: string,
+    images: readonly TurnImage[] = [],
   ): Promise<{ conversationId: string; reply: string }> {
     this.requireConversation(expectedAgentName, message, sourceRef);
+    const encoded = encodeImages(images);
 
     if (!UUID.test(id)) {
       throw new Error("Warm QA requires the raw conversation UUID");
@@ -448,7 +459,7 @@ export class WarmQaCoordinator implements Dispatcher {
     // Wait for that exact saved lease; never take an earlier S3 snapshot here.
     await this.waitHeld(id);
 
-    return this.conversation(id, message, source, configSnapshot);
+    return this.conversation(id, message, source, configSnapshot, encoded);
   }
 
   async dispatchNext(canAdmit: () => boolean = () => true): Promise<DispatchResult> {
@@ -584,6 +595,7 @@ export class WarmQaCoordinator implements Dispatcher {
     message: string,
     sourceRef: string,
     configSnapshot: string,
+    images: readonly EncodedImage[] = [],
   ): Promise<{ conversationId: string; reply: string }> {
     const observed = await this.preflight(true);
 
@@ -617,16 +629,18 @@ export class WarmQaCoordinator implements Dispatcher {
       ) {
         // Shutdown won the atomic reservation after preflight. No invocation
         // was created, so wait for its handoff rather than block this message.
-        return this.conversation(conversationId, message, sourceRef, configSnapshot);
+        return this.conversation(conversationId, message, sourceRef, configSnapshot, images);
       }
 
       throw error;
     }
 
+    // Images live only in this in-memory work, never in the lease record.
     const work = v.parse(QA_SESSION_WORK_SCHEMA, {
       ...this.common(lease),
       kind: "conversation",
       message,
+      images: images.length > 0 ? images : undefined,
     });
 
     const live = await this.launch(lease, work, bearerToken);
@@ -1023,4 +1037,26 @@ async function readBody(request: IncomingMessage): Promise<string> {
   }
 
   return Buffer.concat(chunks).toString("utf8");
+}
+
+type EncodedImage = { readonly name: string; readonly data: string };
+
+function encodeImages(images: readonly TurnImage[]): EncodedImage[] {
+  let total = 0;
+
+  const encoded = images.map((image) => {
+    total += image.bytes.length;
+
+    if (!imageMimeType(image.bytes)) {
+      throw new Error("QA conversation image is invalid");
+    }
+
+    return { name: image.name.slice(0, 200) || "image", data: image.bytes.toString("base64") };
+  });
+
+  if (images.length > CLOUD_TURN_IMAGE_COUNT || total > QA_TURN_IMAGES_BYTES) {
+    throw new Error("QA conversation images exceed the operating bound");
+  }
+
+  return encoded;
 }
