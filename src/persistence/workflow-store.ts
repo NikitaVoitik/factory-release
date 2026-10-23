@@ -1147,7 +1147,9 @@ export class TaskStore {
 
     return this.database.transaction(
       () => {
-        const next = this.getQueuedEntries()[0];
+        // Software runs in Codex Cloud, independent of the QA worker slot, so it
+        // takes the oldest queued software entry rather than waiting behind QA.
+        const next = this.getQueuedEntries().find((entry) => entry.workType === "software");
 
         if (
           prepared &&
@@ -1157,7 +1159,7 @@ export class TaskStore {
           return null;
         }
 
-        if (!next || next.workType !== "software") {
+        if (!next) {
           return null;
         }
 

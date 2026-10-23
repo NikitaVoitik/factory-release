@@ -172,12 +172,21 @@ process.stdout.write(JSON.stringify({html_url:"https://github.com/example-org/cl
     );
     await chmod(gh, 0o700);
 
+    let qaDispatches = 0;
+
     const dispatcher = new CodexCloudDispatcher(store, {
       environmentId: "env-synthetic",
       baseBranch: "main",
       codexExecutable: cli,
       githubExecutable: gh,
-      qaDispatcher: { dispatchNext: async () => ({ type: "queue_empty" as const }) },
+      // The single QA slot is busy for the whole test.
+      qaDispatcher: {
+        dispatchNext: async () => {
+          qaDispatches += 1;
+
+          return { type: "paused" as const };
+        },
+      },
     });
 
     for (const invalid of [
@@ -219,8 +228,12 @@ process.stdout.write(JSON.stringify({html_url:"https://github.com/example-org/cl
     await writeFile(join(guidance, "software/playbook.md"), "SOFTWARE_GUIDANCE_SECOND");
     await dispatcher.reconcile();
     expect(store.getCloudAttempt(first.attemptId)?.status).toBe("submitted");
+    // QA queued ahead of software must not hold it back while the QA slot is busy.
+    store.admitAgentQa(null, { ...input, source: "agent", sourceId: "qa-conversation" });
     store.createTask("next-role-task", { ...input, source: "cli", sourceId: undefined });
     const second = await dispatcher.dispatchNext();
+    expect(qaDispatches).toBe(1);
+    expect(store.getQueuedEntries().map((entry) => entry.workType)).toEqual(["qa"]);
 
     if (second.type !== "started") {
       throw new Error("Missing next Cloud attempt");

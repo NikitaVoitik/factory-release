@@ -61,16 +61,30 @@ export class CodexCloudDispatcher implements Dispatcher {
       return { type: "paused" };
     }
 
-    const next = this.store.getQueuedEntries()[0];
+    const head = this.store.getQueuedEntries()[0];
 
-    if (!next) {
+    if (!head) {
       return { type: "queue_empty" };
     }
 
-    if (next.workType === "qa") {
+    let qaResult: DispatchResult | undefined;
+
+    if (head.workType === "qa") {
       // The QA adapter must call reserveNextQaReusableWorkOrder. A queue peek
       // alone does not protect against another SQLite writer changing the head.
-      return this.options.qaDispatcher.dispatchNext(canAdmit);
+      qaResult = await this.options.qaDispatcher.dispatchNext(canAdmit);
+
+      if (qaResult.type === "started" || !canAdmit()) {
+        return qaResult;
+      }
+    }
+
+    // A busy QA slot never holds back software: it runs in Codex Cloud with its
+    // own capacity, so take the oldest queued software entry.
+    const next = this.store.getQueuedEntries().find((entry) => entry.workType === "software");
+
+    if (!next) {
+      return qaResult ?? { type: "queue_empty" };
     }
 
     // Snapshot the authoritative role before reservation: invalid local config
