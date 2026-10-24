@@ -13,8 +13,47 @@ on:
 permissions:
   contents: read
 
+# A newer commit supersedes a PR's in-progress validation. Main and manual runs
+# each get their own group, so publication is never cancelled.
+concurrency:
+  group: coordinator-image-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  # A main push whose tree equals one a successful PR run of this workflow already
+  # validated reuses that result. Any other push, including direct pushes and merges
+  # of out-of-date branches, runs full validation. Lookup failure also runs it.
+  validated-tree:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run-id: ${{ steps.find.outputs.run-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          for run in $(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=validated-tree-$tree&per_page=100" \
+            --jq '.artifacts[] | select(.expired | not) | .workflow_run.id'); do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq \
+              'select(.path == ".github/workflows/coordinator-image.yml" and .event == "pull_request" and .conclusion == "success") | .id' \
+              | grep -qx "$run"; then
+              echo "run-id=$run" >> "$GITHUB_OUTPUT"
+              echo "Tree \`$tree\` was validated by PR run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          done
+          echo "Tree \`$tree\` has no validated PR run; running full validation." >> "$GITHUB_STEP_SUMMARY"
   private-qa-apps:
+    needs: validated-tree
+    if: ${{ !cancelled() && !needs.validated-tree.outputs.run-id }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -94,23 +133,50 @@ jobs:
           print("CI runs independently; publication is not verification or deployment approval.")
           PY
   checks:
+    needs: validated-tree
+    if: ${{ !cancelled() && !needs.validated-tree.outputs.run-id }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
+    outputs:
+      tree: ${{ steps.tree.outputs.tree }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # For pull_request this is the tree of GitHub's test merge, which is what CI validates.
+      - id: tree
+        run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22.21.1
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # Chromium's system packages come from a shared Ubuntu mirror that throttles bursts of
+      # runs (7 of 40 container runs lost 4-12 minutes). Reuse downloaded .debs; apt still
+      # checks each against the freshly updated index and downloads anything missing.
+      - name: Restore Chromium system packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/chromium-apt
+          key: chromium-apt-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: chromium-apt-${{ runner.os }}-${{ runner.arch }}-
+      - name: Offer cached Chromium system packages to apt
+        run: |
+          echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' | sudo tee /etc/apt/apt.conf.d/99keep-downloaded-packages >/dev/null
+          mkdir -p ~/.cache/chromium-apt
+          find ~/.cache/chromium-apt -name '*.deb' -exec sudo cp -t /var/cache/apt/archives/ {} +
       - run: pnpm --filter factory-client exec playwright install --with-deps chromium
+      - name: Keep downloaded Chromium system packages
+        run: find /var/cache/apt/archives -maxdepth 1 -name '*.deb' -exec cp -t ~/.cache/chromium-apt/ {} +
       - run: pnpm check
-  container-validation:
+  # Boundary specs and native release validation each build the same image and run in
+  # parallel; only the boundary job writes the shared build cache.
+  container-boundaries:
+    needs: validated-tree
+    if: ${{ !cancelled() && !needs.validated-tree.outputs.run-id }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -174,6 +240,61 @@ jobs:
             tests/api/reusable-worker-cycle.spec.ts \
             tests/api/worker-docker-boundary.spec.ts \
             --project=api --workers=1 --retries=0
+      - name: Upload synthetic receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coordinator-container-evidence-boundaries-${{ github.run_attempt }}
+          include-hidden-files: true
+          path: |
+            playwright-report/
+            test-results/
+          if-no-files-found: ignore
+          retention-days: 14
+  container-native:
+    needs: validated-tree
+    if: ${{ !cancelled() && !needs.validated-tree.outputs.run-id }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # pnpm/action-setup reads the exact version from package.json's packageManager field.
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.21.1
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: Build coordinator image
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          tags: factory-coordinator:${{ github.sha }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=coordinator-container
+      # Chromium's system packages come from a shared Ubuntu mirror that throttles bursts of
+      # runs (7 of 40 container runs lost 4-12 minutes). Reuse downloaded .debs; apt still
+      # checks each against the freshly updated index and downloads anything missing.
+      - name: Restore Chromium system packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/chromium-apt
+          key: chromium-apt-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: chromium-apt-${{ runner.os }}-${{ runner.arch }}-
+      - name: Offer cached Chromium system packages to apt
+        run: |
+          echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' | sudo tee /etc/apt/apt.conf.d/99keep-downloaded-packages >/dev/null
+          mkdir -p ~/.cache/chromium-apt
+          find ~/.cache/chromium-apt -name '*.deb' -exec sudo cp -t /var/cache/apt/archives/ {} +
       - name: Prepare native browser validation from the candidate image
         env:
           REVISION: ${{ github.sha }}
@@ -218,6 +339,8 @@ jobs:
             sudo apparmor_parser -r /etc/apparmor.d/factory-ci-chromium
             [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" == 1 ]]
           fi
+      - name: Keep downloaded Chromium system packages
+        run: find /var/cache/apt/archives -maxdepth 1 -name '*.deb' -exec cp -t ~/.cache/chromium-apt/ {} +
       - name: Verify real root-to-nonroot release validation
         env:
           REVISION: ${{ github.sha }}
@@ -241,7 +364,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: coordinator-container-evidence-${{ github.run_attempt }}
+          name: coordinator-container-evidence-native-${{ github.run_attempt }}
           include-hidden-files: true
           path: |
             playwright-report/
@@ -250,18 +373,38 @@ jobs:
             native-validation.failure.log
           if-no-files-found: ignore
           retention-days: 14
-  # Keep the existing required check name; neither parallel job alone authorizes merge.
+  # Keep the existing required check name; no validation job alone authorizes merge.
   container:
-    needs: [checks, container-validation]
+    needs: [validated-tree, checks, container-boundaries, container-native]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
       contents: read
     steps:
-      - name: Require both validation jobs to pass
+      - name: Require every validation job to pass
         env:
+          REUSED_RUN: ${{ needs.validated-tree.outputs.run-id }}
           CHECKS_RESULT: ${{ needs.checks.result }}
-          VALIDATION_RESULT: ${{ needs.container-validation.result }}
+          BOUNDARIES_RESULT: ${{ needs.container-boundaries.result }}
+          NATIVE_RESULT: ${{ needs.container-native.result }}
         run: |
-          [[ "$CHECKS_RESULT" == success && "$VALIDATION_RESULT" == success ]]
+          if [[ -n "$REUSED_RUN" ]]; then
+            echo "Identical tree validated by PR run $REUSED_RUN"
+            exit 0
+          fi
+          [[ "$CHECKS_RESULT" == success && "$BOUNDARIES_RESULT" == success && "$NATIVE_RESULT" == success ]]
+      # Lets a main push of this exact tree reuse the result; see validated-tree.
+      - name: Record the validated tree
+        if: github.event_name == 'pull_request'
+        env:
+          TREE: ${{ needs.checks.outputs.tree }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/validated-tree"
+          echo "$TREE" > "$RUNNER_TEMP/validated-tree/tree"
+      - if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: validated-tree-${{ needs.checks.outputs.tree }}
+          path: ${{ runner.temp }}/validated-tree/tree
+          retention-days: 30

@@ -58,43 +58,71 @@ it("publishes trusted main images independently without weakening the validation
     expect(runInNewContext(guard ?? "", { github: { event_name, ref, repository } })).toBe(allowed);
   }
 
-  // Both required gates run independently; publishing never substitutes for either.
+  // Validation jobs depend only on the reuse lookup, which can only skip them by
+  // naming a run; publishing never substitutes for any of them.
+  const skipGuard = "    if: ${{ !cancelled() && !needs.validated-tree.outputs.run-id }}";
+
+  for (const name of ["checks", "container-boundaries", "container-native", "private-qa-apps"]) {
+    const job = jobs.get(name);
+    expect(job).toContain("    needs: validated-tree\n" + skipGuard + "\n");
+    expect(job).not.toContain("id-token: write");
+    expect(job).not.toContain("docker push");
+  }
+
   const checks = jobs.get("checks");
   expect(checks).toContain("pnpm check");
-  expect(checks).not.toMatch(/^\s+needs:/m);
-  expect(checks).not.toContain("id-token: write");
-  expect(checks).not.toContain("docker push");
 
-  const validation = jobs.get("container-validation");
-  expect(validation).not.toContain("pnpm check");
-  expect(validation).not.toMatch(/^\s+needs:/m);
-  expect(validation).toContain("tests/api/coordinator-deploy.spec.ts");
-  expect(validation).toContain("tests/api/worker-https.spec.ts");
-  expect(validation).toContain("--workers=1 --retries=0");
-  expect(validation).toContain("FACTORY_RELEASE_NATIVE_SMOKE=1");
-  expect(validation).toContain("test_release_validation_native.py");
-  expect(validation).toContain("FACTORY_RELEASE_USER=");
+  const boundaries = jobs.get("container-boundaries");
+  expect(boundaries).not.toContain("pnpm check");
+  expect(boundaries).toContain("tests/api/coordinator-deploy.spec.ts");
+  expect(boundaries).toContain("tests/api/worker-https.spec.ts");
+  expect(boundaries).toContain("--workers=1 --retries=0");
+
+  const native = jobs.get("container-native");
+  expect(native).not.toContain("pnpm check");
+  expect(native).toContain("FACTORY_RELEASE_NATIVE_SMOKE=1");
+  expect(native).toContain("test_release_validation_native.py");
+  expect(native).toContain("FACTORY_RELEASE_USER=");
   // The native proof must preserve Chromium's sandbox and the host-wide
   // namespace restriction, even when Ubuntu requires an executable profile.
-  expect(validation).toContain("profile factory-ci-chromium");
-  expect(validation).toContain("apparmor_parser -r /etc/apparmor.d/factory-ci-chromium");
-  expect(validation).not.toMatch(/apparmor_restrict_unprivileged_userns\s*=\s*0/);
-  expect(validation).not.toContain("--no-sandbox");
-  expect(validation).not.toContain("id-token: write");
-  expect(validation).not.toContain("docker push");
+  expect(native).toContain("profile factory-ci-chromium");
+  expect(native).toContain("apparmor_parser -r /etc/apparmor.d/factory-ci-chromium");
+  expect(native).not.toMatch(/apparmor_restrict_unprivileged_userns\s*=\s*0/);
+  expect(native).not.toContain("--no-sandbox");
 
-  // Preserve the existing required check even if either parallel job fails or is skipped.
+  // Only a successful pull_request run of this workflow may stand in for validation.
+  const lookup = jobs.get("validated-tree");
+  expect(lookup).toContain("    if: github.event_name == 'push'\n");
+  expect(lookup).toContain("actions: read");
+  expect(lookup).not.toContain("id-token: write");
+  expect(lookup).toContain("name=validated-tree-$tree");
+  expect(lookup).toContain(
+    'select(.path == ".github/workflows/coordinator-image.yml" and .event == "pull_request" and .conclusion == "success")',
+  );
+
+  // Preserve the existing required check even if any parallel job fails or is skipped.
   const gate = jobs.get("container");
-  expect(gate).toContain("needs: [checks, container-validation]");
+  expect(gate).toContain("needs: [validated-tree, checks, container-boundaries, container-native]");
   expect(gate).toContain("if: always()");
+  expect(gate).toContain("REUSED_RUN: ${{ needs.validated-tree.outputs.run-id }}");
   expect(gate).toContain("${{ needs.checks.result }}");
-  expect(gate).toContain("${{ needs.container-validation.result }}");
-  expect(gate).toContain('[[ "$CHECKS_RESULT" == success && "$VALIDATION_RESULT" == success ]]');
+  expect(gate).toContain("${{ needs.container-boundaries.result }}");
+  expect(gate).toContain("${{ needs.container-native.result }}");
+  expect(gate).toContain(
+    '[[ "$CHECKS_RESULT" == success && "$BOUNDARIES_RESULT" == success && "$NATIVE_RESULT" == success ]]',
+  );
+  // The tree is recorded only by pull_request runs, after the gate step passes.
+  expect(gate?.indexOf("name: validated-tree-${{ needs.checks.outputs.tree }}")).toBeGreaterThan(
+    gate?.indexOf("Require every validation job to pass") ?? Infinity,
+  );
+  expect(gate?.match(/if: github\.event_name == 'pull_request'/g)).toHaveLength(2);
 
-  for (const [jobName, cacheScope] of [
-    ["publish", "coordinator-publish"],
-    ["container-validation", "coordinator-container"],
-  ]) {
+  // Parallel builds read the shared cache; only one of them writes it.
+  for (const [jobName, cacheScope, writesCache] of [
+    ["publish", "coordinator-publish", true],
+    ["container-boundaries", "coordinator-container", true],
+    ["container-native", "coordinator-container", false],
+  ] as const) {
     const job = jobs.get(jobName);
     expect(job).toMatch(/uses: docker\/setup-buildx-action@[0-9a-f]{40}/);
 
@@ -112,6 +140,6 @@ it("publishes trusted main images independently without weakening the validation
     expect(build).toContain("tags: factory-coordinator:${{ github.sha }}");
     expect(build).toContain("labels: org.opencontainers.image.revision=${{ github.sha }}");
     expect(build).toContain(`cache-from: type=gha,scope=${cacheScope}`);
-    expect(build).toContain(`cache-to: type=gha,mode=max,scope=${cacheScope}`);
+    expect(build?.includes(`cache-to: type=gha,mode=max,scope=${cacheScope}`)).toBe(writesCache);
   }
 });

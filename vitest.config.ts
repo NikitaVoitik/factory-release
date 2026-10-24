@@ -1,3 +1,4 @@
+import { availableParallelism } from "node:os";
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
@@ -34,5 +35,12 @@ export default defineConfig({
       },
     },
     include: ["src/**/*.test.ts"],
+    // Most suites wait on child processes and local servers rather than CPU. Vitest's
+    // default (CPUs - 1) gives a 2-vCPU CI runner one worker; four ran the coverage
+    // suite in about 70 s there instead of 182 s.
+    maxWorkers: Math.max(4, availableParallelism() - 1),
+    // A hang guard, not a speed assertion: integration tests start real processes,
+    // which take over 5 s when four workers share two CPUs.
+    testTimeout: 15_000,
   },
 });

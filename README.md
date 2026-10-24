@@ -253,7 +253,10 @@ The [Coordinator image workflow](.github/workflows/coordinator-image.yml) checks
 and container boundaries and publishes a Linux amd64 image from `main` to ECR.
 Its publisher uses `AWS_FACTORY_IMAGE_PUBLISH_ROLE_ARN`. Publication can finish
 independently of validation: select an immutable image digest only after the required
-checks pass. The workflow does not automatically deploy it.
+checks pass. The workflow does not automatically deploy it. A `main` push whose file tree
+is identical to one a successful PR run already validated reuses that result: `container`
+passes and links the PR run instead of repeating the suites. Any other push, including
+a direct push or a merge of an out-of-date branch, runs full validation.
 
 Follow [release preparation](docs/release-preparation.md) before opening a maintenance
 window. It covers verified single-platform publication, S3 image transfer for workers
