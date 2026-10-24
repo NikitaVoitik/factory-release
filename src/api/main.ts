@@ -43,6 +43,7 @@ import { LocalConversationRunner } from "../worker/local-conversation-runner.ts"
 import { CloudConversationRunner } from "../worker/cloud-conversation-runner.ts";
 import { createSlackConfig } from "../slack/config.ts";
 import { SlackClient } from "../slack/slack-client.ts";
+import { SlackMembership } from "../slack/membership.ts";
 import { SlackSocketMode } from "../slack/socket-mode.ts";
 import { JevSelector } from "../slack/jev-selector.ts";
 import { SlackThreadStore } from "../slack/thread-store.ts";
@@ -540,6 +541,9 @@ if (slackConfig && slackThreads && sessionObjects) {
     throw new Error("Slack bot workspace is not in FACTORY_SLACK_WORKSPACE_IDS");
   }
 
+  const membership = new SlackMembership({ slack, workspaceIds: slackConfig.workspaceIds });
+  await membership.verify(identity.botUserId);
+
   const jev = new JevSelector({
     codex: {
       executable: process.env.FACTORY_CODEX_EXECUTABLE ?? "codex",
@@ -604,6 +608,15 @@ if (slackConfig && slackThreads && sessionObjects) {
     appToken: slackConfig.appToken,
     botUserId: identity.botUserId,
     workspaceIds: slackConfig.workspaceIds,
+    admits: async (userId) => {
+      const admitted = await membership.admits(userId);
+
+      if (!admitted) {
+        console.error(`Ignored Slack message from ${userId}: not a full member of the workspace`);
+      }
+
+      return admitted;
+    },
     onMessage: async (message) => {
       router.accept(message);
     },

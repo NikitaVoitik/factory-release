@@ -154,6 +154,26 @@ function normalizedFileError(
 
 export type { SlackUserMessage } from "./thread-store.ts";
 
+const userSchema = v.object({
+  team_id: v.string(),
+  deleted: v.boolean(),
+  is_bot: v.boolean(),
+  is_restricted: v.boolean(),
+  is_ultra_restricted: v.boolean(),
+  is_stranger: v.optional(v.boolean(), false),
+});
+
+export interface SlackUser {
+  teamId: string;
+  deleted: boolean;
+  isBot: boolean;
+  /** Multi-channel guest; single-channel guests set both guest flags. */
+  isRestricted: boolean;
+  isUltraRestricted: boolean;
+  /** A Slack Connect user outside this bot's workspace. */
+  isStranger: boolean;
+}
+
 export interface SlackReply {
   channelId: string;
   threadTs: string;
@@ -532,6 +552,55 @@ export class SlackClient {
     }
 
     return { botUserId: identity.user_id, workspaceId: identity.team_id };
+  }
+
+  /**
+   * The sender's membership flags, or null when Slack cannot resolve the user for this
+   * bot or omits a flag. Throws when Slack does not answer.
+   */
+  async userInfo(userId: string): Promise<SlackUser | null> {
+    let user: unknown;
+
+    try {
+      user = (await this.client.users.info({ user: userId })).user;
+    } catch (error) {
+      const failure = v.safeParse(
+        v.object({
+          code: v.string(),
+          data: v.optional(v.object({ error: v.string() })),
+        }),
+        error,
+      );
+
+      const code = failure.success
+        ? (failure.output.data?.error ?? failure.output.code)
+        : "unknown";
+
+      if (code === "user_not_found") {
+        return null;
+      }
+
+      throw new Error(
+        code === "missing_scope"
+          ? "Slack membership checks require the users:read bot scope"
+          : `Slack users.info failed: ${code}`,
+        { cause: error },
+      );
+    }
+
+    // Guest flags are required: a record without them is unresolved, not a full member.
+    const parsed = v.safeParse(userSchema, user);
+
+    return parsed.success
+      ? {
+          teamId: parsed.output.team_id,
+          deleted: parsed.output.deleted,
+          isBot: parsed.output.is_bot,
+          isRestricted: parsed.output.is_restricted,
+          isUltraRestricted: parsed.output.is_ultra_restricted,
+          isStranger: parsed.output.is_stranger,
+        }
+      : null;
   }
 
   async postReply(reply: SlackReply): Promise<void> {

@@ -6,6 +6,8 @@ export interface SlackSocketModeOptions {
   appToken: string;
   botUserId: string;
   workspaceIds: readonly string[];
+  /** Whether the sender may drive Factory; throws when that cannot be decided. */
+  admits(userId: string): Promise<boolean>;
   /** Resolves after durable acceptance, not after the agent finishes its turn. */
   onMessage(message: SlackUserMessage): Promise<void>;
   onError(error: Error): void;
@@ -118,7 +120,7 @@ export class SlackSocketMode {
       let pending = this.accepting.get(key);
 
       if (!pending) {
-        pending = this.options.onMessage(message);
+        pending = this.accept(message);
         this.accepting.set(key, pending);
       }
 
@@ -140,6 +142,13 @@ export class SlackSocketMode {
 
     // Failures above intentionally leave the envelope unACKed for Slack redelivery.
     await envelope.ack();
+  }
+
+  // A failed membership lookup rejects, leaving the envelope unACKed for redelivery.
+  private async accept(message: SlackUserMessage): Promise<void> {
+    if (await this.options.admits(message.userId)) {
+      await this.options.onMessage(message);
+    }
   }
 
   private normalize(envelope: SlackEnvelope): SlackUserMessage | undefined {

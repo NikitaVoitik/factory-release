@@ -15,7 +15,7 @@ Create a custom app at <https://api.slack.com/apps> and install it into the work
 Free Slack supports this integration, subject to its app and history limits.
 
 - Enable Socket Mode and generate an app-level token with `connections:write`.
-- Bot scopes: `app_mentions:read`, `chat:write`, `channels:history`.
+- Bot scopes: `app_mentions:read`, `chat:write`, `channels:history`, `users:read`.
 - For private channels, also add `groups:history`.
 - Subscribe to `app_mention`, `message.channels`, and, if needed, `message.groups`.
 - Invite the bot into each allowed channel.
@@ -41,6 +41,16 @@ export FACTORY_SLACK_ENABLED=1
 Approved workspace IDs are comma-separated. Slack remains disabled unless
 `FACTORY_SLACK_ENABLED=1`, even when tokens exist. An enabled but incomplete
 credential/workspace configuration fails before opening the event connection.
+
+Only full members of an approved workspace can drive Factory. Before accepting a
+mention or thread reply, Factory looks up the sender with `users.info` and ignores
+guests (single- and multi-channel), Slack Connect users from other organizations,
+deactivated accounts and bot users. Ignored messages are ACKed and logged, never
+routed to an agent, and the sender sees no reply. A decision is cached per user
+for five minutes, so a promotion, demotion or deactivation takes effect within
+that window. If Slack cannot answer the lookup, the event stays unACKed for
+redelivery rather than being admitted. The coordinator checks `users:read` at
+startup and refuses to start without it.
 
 Factory accepts delivered mentions in every channel inside the approved
 workspaces. There is no channel admission setting. Invite the bot into each
