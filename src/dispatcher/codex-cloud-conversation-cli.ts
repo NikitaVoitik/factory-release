@@ -79,23 +79,31 @@ export async function createCloudConversation(
   environmentId: string,
   authActor: string,
   model: string | null,
+  diagnostics?: CloudInvocationDiagnostics,
 ) {
   try {
-    const receipt = v.parse(
+    const receipt = parseOutput(
       RECEIPT,
-      JSON.parse(
-        await command(executable, [
+      await command(
+        executable,
+        [
           "conversation-create",
           "--env",
           environmentId,
           "--auth-actor",
           authActor,
           ...(model ? ["--model", model] : []),
-        ]),
+        ],
+        "",
+        diagnostics,
       ),
+      diagnostics,
     );
 
-    return identity(receipt, authActor);
+    const checked = identity(receipt, authActor, undefined, diagnostics);
+    diagnostics?.created(receipt.id);
+
+    return checked;
   } catch {
     throw new Error("Cloud conversation creation is uncertain; do not resubmit");
   }

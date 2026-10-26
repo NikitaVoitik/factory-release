@@ -100,6 +100,9 @@ export class CloudInvocationDiagnostics {
   failure(category: CloudFailureCategory): void {
     this.category ??= category;
   }
+  created(threadId: string): void {
+    this.identity.remoteThreadId = threadId;
+  }
   accepted(turnId: string): void {
     this.identity.remoteTurnId = turnId;
   }

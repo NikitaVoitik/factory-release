@@ -348,57 +348,11 @@ test.each([
       invocations: { conversation: { input: "message", completion: "reply" } },
     };
 
-    const objects: Buffer[] = [];
-    const operations: string[] = [];
-
-    const server = createServer((request, response) => {
-      void (async () => {
-        const url = new URL(request.url ?? "/", "http://fixture");
-        operations.push(`${request.method} ${url.search}`);
-
-        if (url.searchParams.has("publicAccessBlock")) {
-          response.end(
-            "<PublicAccessBlockConfiguration><BlockPublicAcls>true</BlockPublicAcls><IgnorePublicAcls>true</IgnorePublicAcls><BlockPublicPolicy>true</BlockPublicPolicy><RestrictPublicBuckets>true</RestrictPublicBuckets></PublicAccessBlockConfiguration>",
-          );
-        } else if (url.searchParams.has("encryption")) {
-          response.end(
-            "<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>",
-          );
-        } else if (request.method === "PUT") {
-          const chunks: Buffer[] = [];
-
-          for await (const chunk of request) {
-            if (!Buffer.isBuffer(chunk)) {
-              throw new Error("Invalid fixture request");
-            }
-
-            chunks.push(chunk);
-          }
-
-          objects.push(Buffer.concat(chunks));
-          response.writeHead(200, { etag: '"fixture"' }).end();
-        } else {
-          response.writeHead(200).end(objects[0]);
-        }
-      })().catch(() => response.writeHead(500).end());
-    });
+    const bucket = await privateBucket();
+    const { objects, operations } = bucket;
 
     try {
-      await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
-      const address = server.address();
-
-      if (!address || !(address instanceof Object)) {
-        throw new Error("Missing fixture address");
-      }
-
-      vi.stubEnv("AWS_ENDPOINT_URL_S3", `http://127.0.0.1:${address.port}`);
-      vi.stubEnv("AWS_ACCESS_KEY_ID", "synthetic-access");
-      vi.stubEnv("AWS_SECRET_ACCESS_KEY", secret);
-      vi.stubEnv("AWS_EC2_METADATA_DISABLED", "true");
-      vi.stubEnv("FACTORY_AGENT_SESSION_BUCKET", "private-sessions");
-      vi.stubEnv("FACTORY_AGENT_SESSION_REGION", "us-east-2");
-      vi.stubEnv("FACTORY_AGENT_RUN_ROOT", root);
-      vi.stubEnv("CODEX_HOME", join(root, "absent-credentials"));
+      stubPrivateDiagnostics(root, bucket.endpoint, secret);
       store.create(
         id,
         "synthetic-source",
@@ -472,23 +426,7 @@ else if(args[0]==="conversation-turn") {
       );
       expect(objects).toHaveLength(1);
 
-      const bundle = v.parse(
-        v.object({
-          cloudTrace: v.object({
-            identity: v.object({
-              factoryConversationId: v.string(),
-              factoryTurnId: v.string(),
-              remoteThreadId: v.string(),
-              remoteTurnId: v.nullable(v.string()),
-            }),
-            stages: v.array(v.object({ stage: v.string(), category: v.nullable(v.string()) })),
-            providerStatus: v.nullable(v.string()),
-            outcome: v.string(),
-          }),
-          stderr: v.string(),
-        }),
-        JSON.parse(objects[0].toString()),
-      );
+      const bundle = publishedBundle(objects[0]);
 
       expect(bundle.cloudTrace.identity).toMatchObject({
         factoryConversationId: id,
@@ -550,10 +488,269 @@ else if(args[0]==="conversation-turn") {
       );
     } finally {
       vi.unstubAllEnvs();
-      await new Promise<void>((done) => server.close(() => done()));
+      await bucket.close();
       database.$client.close();
       await rm(root, { recursive: true, force: true });
     }
   },
   30_000,
 );
+
+// Failure inventory before implementation: create child exit (a safe bridge code on
+// stderr), malformed receipt, receipt identity, environment drift after the receipt,
+// block persistence. Before this, a failed start left no trace: the bridge code was
+// discarded and diagnostics began at the first turn. Creation and its first turn now
+// share one trace, so an operator can name the failing step from the private bundle.
+test.each([
+  "create-exit",
+  "create-malformed",
+  "create-identity",
+  "environment-changed",
+  "block-db",
+  "success",
+] as const)(
+  "Cloud creation diagnostics name the failing step without resubmission: %s",
+  async (scenario) => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "cloud-creation-diagnostics-")));
+    const database = openFactoryDatabase(join(root, "factory.sqlite"));
+    const store = new CloudConversationStore(database);
+    const configRoot = join(root, "agents");
+    const cli = join(root, "cloud");
+    const callsPath = join(root, "calls.jsonl");
+    const secret = "synthetic-cloud-credential-50117";
+
+    const config: AgentConfig = {
+      instructions: "Synthetic role",
+      codex: {
+        executable: "codex",
+        model: null,
+        reasoningEffort: null,
+        mcps: { enabled: [], disabled: [] },
+        plugins: { enabled: [], disabled: [] },
+      },
+      workspace: "product-software",
+      invocations: { conversation: { input: "message", completion: "reply" } },
+    };
+
+    const bucket = await privateBucket();
+    const { objects } = bucket;
+
+    try {
+      stubPrivateDiagnostics(root, bucket.endpoint, secret);
+      await mkdir(join(configRoot, "software"), { recursive: true });
+      await writeFile(join(configRoot, "software/config.json"), JSON.stringify(config));
+
+      if (scenario === "block-db") {
+        database.$client.exec(
+          "CREATE TRIGGER fail_block BEFORE UPDATE OF status ON cloud_conversations WHEN NEW.status = 'blocked' BEGIN SELECT RAISE(ABORT, 'synthetic block failure'); END;",
+        );
+      }
+
+      await writeFile(
+        cli,
+        `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify(args[0])+"\\n");
+const scenario = ${JSON.stringify(scenario)};
+const receipt = {id:"remote-thread",url:"https://chatgpt.com/c/remote-thread",auth_actor:"${"a".repeat(64)}",environment_id:"synthetic-env"};
+if (args[0]==="envs") console.log(JSON.stringify([{id:"synthetic-env",name:"synthetic",auth_actor:receipt.auth_actor}]));
+else if(args[0]==="conversation-create") {
+  console.error("environment-not-ready ${secret}");
+  if(scenario==="create-exit" || scenario==="block-db") process.exit(1);
+  else if(scenario==="create-malformed") console.log("{invalid");
+  else if(scenario==="create-identity") console.log(JSON.stringify({...receipt,auth_actor:"${"b".repeat(64)}"}));
+  else if(scenario==="environment-changed") console.log(JSON.stringify({...receipt,environment_id:"other-env"}));
+  else console.log(JSON.stringify(receipt));
+}
+else if(args[0]==="conversation-continue") { process.stdin.resume(); process.stdin.on("end",()=>console.log(JSON.stringify({...receipt,turn_id:"remote-turn",status:"inProgress"}))); }
+else if(args[0]==="conversation-turn") console.log(JSON.stringify({...receipt,turn_id:"remote-turn",status:"completed",reply:"Synthetic final reply"}));
+else process.exit(2);
+`,
+      );
+      await chmod(cli, 0o700);
+
+      const run = new CloudConversationRunner(store, {
+        environmentId: "synthetic-env",
+        baseBranch: "main",
+        executable: cli,
+        agentConfigRoot: configRoot,
+      }).start("software", "Synthetic request", "synthetic-source");
+
+      const settled = await run.then(
+        (value) => ({ value }),
+        (error: Error) => ({ error: error.message }),
+      );
+
+      const record = store.getBySourceRef("synthetic-source");
+
+      if (!record) {
+        throw new Error("Missing creation intent");
+      }
+
+      expect(settled).toEqual(
+        scenario === "success"
+          ? { value: { conversationId: `cloud:${record.id}`, reply: "Synthetic final reply" } }
+          : {
+              error:
+                scenario === "block-db"
+                  ? "synthetic block failure"
+                  : `Cloud software conversation ${record.id} blocked; inspect its saved receipts before any further submission`,
+            },
+      );
+
+      const remoteThreadId = ["environment-changed", "success"].includes(scenario)
+        ? "remote-thread"
+        : null;
+
+      expect(record).toMatchObject({
+        status: scenario === "success" ? "idle" : scenario === "block-db" ? "creating" : "blocked",
+        cloudThreadId: remoteThreadId,
+      });
+
+      const calls = (await readFile(callsPath, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => v.parse(v.string(), JSON.parse(line)));
+
+      expect(calls.filter((call) => call === "conversation-create")).toHaveLength(1);
+      expect(calls.filter((call) => call === "conversation-continue")).toHaveLength(
+        scenario === "success" ? 1 : 0,
+      );
+
+      // One logical turn, one trace: creation is not a separate invocation.
+      expect(await readdir(join(root, "invocation-diagnostics"))).toHaveLength(1);
+      expect(objects).toHaveLength(1);
+      const bundle = publishedBundle(objects[0]);
+
+      expect(bundle.cloudTrace.identity).toMatchObject({
+        factoryConversationId: record.id,
+        remoteThreadId,
+        remoteTurnId: scenario === "success" ? "remote-turn" : null,
+      });
+
+      const failing = {
+        "create-exit": { stage: "create", category: "cli-nonzero" },
+        "create-malformed": { stage: "create", category: "json" },
+        "create-identity": { stage: "create", category: "identity" },
+        "environment-changed": { stage: "corroborate", category: "identity" },
+        "block-db": { stage: "block", category: "database" },
+        success: { stage: "complete", category: null },
+      }[scenario];
+
+      const created = {
+        "create-exit": "cli-nonzero",
+        "create-malformed": "json",
+        "create-identity": "identity",
+        "environment-changed": null,
+        "block-db": "cli-nonzero",
+        success: null,
+      }[scenario];
+
+      expect(bundle.cloudTrace.stages[0]).toEqual(
+        expect.objectContaining({ stage: "create", category: created }),
+      );
+      expect(bundle.cloudTrace.stages).toContainEqual(expect.objectContaining(failing));
+      expect(bundle.cloudTrace.outcome).toBe(scenario === "success" ? "completed" : "failed");
+      // The bridge's fixed failure code is the operator's answer to "why".
+      expect(bundle.stderr).toContain("environment-not-ready");
+      expect(objects[0].toString()).not.toContain(secret);
+
+      const artifacts = join(process.cwd(), "test-results", "cloud-creation-diagnostics");
+      await mkdir(artifacts, { recursive: true });
+      await writeFile(
+        join(artifacts, `${scenario}.json`),
+        JSON.stringify({ scenario, trace: bundle.cloudTrace, calls }, null, 2),
+      );
+    } finally {
+      vi.unstubAllEnvs();
+      await bucket.close();
+      database.$client.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
+/** Private S3 double: records each upload so tests read the published diagnostic bundle. */
+async function privateBucket() {
+  const objects: Buffer[] = [];
+  const operations: string[] = [];
+
+  const server = createServer((request, response) => {
+    void (async () => {
+      const url = new URL(request.url ?? "/", "http://fixture");
+      operations.push(`${request.method} ${url.search}`);
+
+      if (url.searchParams.has("publicAccessBlock")) {
+        response.end(
+          "<PublicAccessBlockConfiguration><BlockPublicAcls>true</BlockPublicAcls><IgnorePublicAcls>true</IgnorePublicAcls><BlockPublicPolicy>true</BlockPublicPolicy><RestrictPublicBuckets>true</RestrictPublicBuckets></PublicAccessBlockConfiguration>",
+        );
+      } else if (url.searchParams.has("encryption")) {
+        response.end(
+          "<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>",
+        );
+      } else if (request.method === "PUT") {
+        const chunks: Buffer[] = [];
+
+        for await (const chunk of request) {
+          if (!Buffer.isBuffer(chunk)) {
+            throw new Error("Invalid fixture request");
+          }
+
+          chunks.push(chunk);
+        }
+
+        objects.push(Buffer.concat(chunks));
+        response.writeHead(200, { etag: '"fixture"' }).end();
+      } else {
+        response.writeHead(200).end(objects[0]);
+      }
+    })().catch(() => response.writeHead(500).end());
+  });
+
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  const address = server.address();
+
+  if (!address || !(address instanceof Object)) {
+    throw new Error("Missing fixture address");
+  }
+
+  return {
+    objects,
+    operations,
+    endpoint: `http://127.0.0.1:${address.port}`,
+    close: () => new Promise<void>((done) => server.close(() => done())),
+  };
+}
+
+function stubPrivateDiagnostics(root: string, endpoint: string, secret: string) {
+  vi.stubEnv("AWS_ENDPOINT_URL_S3", endpoint);
+  vi.stubEnv("AWS_ACCESS_KEY_ID", "synthetic-access");
+  vi.stubEnv("AWS_SECRET_ACCESS_KEY", secret);
+  vi.stubEnv("AWS_EC2_METADATA_DISABLED", "true");
+  vi.stubEnv("FACTORY_AGENT_SESSION_BUCKET", "private-sessions");
+  vi.stubEnv("FACTORY_AGENT_SESSION_REGION", "us-east-2");
+  vi.stubEnv("FACTORY_AGENT_RUN_ROOT", root);
+  vi.stubEnv("CODEX_HOME", join(root, "absent-credentials"));
+}
+
+function publishedBundle(object: Buffer) {
+  return v.parse(
+    v.object({
+      cloudTrace: v.object({
+        identity: v.object({
+          factoryConversationId: v.string(),
+          factoryTurnId: v.string(),
+          remoteThreadId: v.nullable(v.string()),
+          remoteTurnId: v.nullable(v.string()),
+        }),
+        stages: v.array(v.object({ stage: v.string(), category: v.nullable(v.string()) })),
+        providerStatus: v.nullable(v.string()),
+        outcome: v.string(),
+      }),
+      stderr: v.string(),
+    }),
+    JSON.parse(object.toString()),
+  );
+}

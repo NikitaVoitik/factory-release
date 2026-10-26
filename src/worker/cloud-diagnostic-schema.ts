@@ -30,7 +30,18 @@ const category = v.picklist([
   "unknown",
 ]);
 
-const stage = v.picklist(["claim", "accept", "accepted", "read", "wait", "complete", "block"]);
+const stage = v.picklist([
+  "create",
+  "created",
+  "corroborate",
+  "claim",
+  "accept",
+  "accepted",
+  "read",
+  "wait",
+  "complete",
+  "block",
+]);
 
 const cliSchema = v.strictObject({
   exitCode: v.nullable(v.pipe(v.number(), v.safeInteger())),
@@ -57,7 +68,8 @@ const traceSchema = v.strictObject({
   identity: v.strictObject({
     factoryConversationId: uuid,
     factoryTurnId: uuid,
-    remoteThreadId: remoteId,
+    // Null only when creation failed before a receipt named the remote thread.
+    remoteThreadId: v.nullable(remoteId),
     remoteTurnId: v.nullable(remoteId),
   }),
   startedAt: timestamp,

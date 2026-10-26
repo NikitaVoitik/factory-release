@@ -109,28 +109,43 @@ export class CloudConversationRunner {
       actor,
     );
 
-    try {
-      const receipt = await createCloudConversation(
-        this.options.executable,
-        this.options.environmentId,
-        actor,
-        config.codex.model,
-      );
+    // Creation shares its first turn's trace: a failed start names its failing step.
+    return this.withTurnDiagnostics(id, null, async (turnId, diagnostics) => {
+      let conversation: CloudConversationRecord & { cloudThreadId: string };
 
-      this.store.created(id, receipt.threadId);
+      try {
+        const receipt = await cloudStage(diagnostics, "create", "unknown", () =>
+          createCloudConversation(
+            this.options.executable,
+            this.options.environmentId,
+            actor,
+            config.codex.model,
+            diagnostics,
+          ),
+        );
 
-      // Preserve the receipt before doing any fallible environment corroboration.
-      if (receipt.environmentId === null) {
-        await this.waitForEnvironment(receipt.threadId, actor);
-      } else if (receipt.environmentId !== this.options.environmentId) {
-        throw new Error("Cloud conversation environment changed");
+        const record = await cloudStage(diagnostics, "created", "database", () =>
+          this.store.created(id, receipt.threadId),
+        );
+
+        conversation = { ...record, cloudThreadId: receipt.threadId };
+
+        // Preserve the receipt before doing any fallible environment corroboration.
+        await cloudStage(diagnostics, "corroborate", "unknown", async () => {
+          if (receipt.environmentId === null) {
+            await this.waitForEnvironment(receipt.threadId, actor, diagnostics);
+          } else if (receipt.environmentId !== this.options.environmentId) {
+            diagnostics?.failure("identity");
+            throw new Error("Cloud conversation environment changed");
+          }
+        });
+      } catch {
+        await cloudStage(diagnostics, "block", "database", () => this.store.block(id));
+        throw blocked(id);
       }
-    } catch {
-      this.store.block(id);
-      throw blocked(id);
-    }
 
-    return this.runTurn(id, prompt, config.codex, images);
+      return this.runObservedTurn(conversation, turnId, prompt, config.codex, images, diagnostics);
+    });
   }
 
   async continue(
@@ -186,7 +201,11 @@ export class CloudConversationRunner {
     return this.runTurn(id, prompt, config.codex, images);
   }
 
-  private async waitForEnvironment(threadId: string, actor: string): Promise<void> {
+  private async waitForEnvironment(
+    threadId: string,
+    actor: string,
+    diagnostics?: CloudInvocationDiagnostics,
+  ): Promise<void> {
     const deadline = Date.now() + ENVIRONMENT_WAIT_MS;
 
     while (Date.now() < deadline) {
@@ -206,6 +225,7 @@ export class CloudConversationRunner {
       await new Promise((resolve) => setTimeout(resolve, 1_000));
     }
 
+    diagnostics?.failure("wait-deadline");
     throw new Error("Cloud conversation environment was not corroborated");
   }
 
@@ -221,6 +241,26 @@ export class CloudConversationRunner {
       throw new Error("Cloud conversation has no saved remote identity");
     }
 
+    const cloudThreadId = conversation.cloudThreadId;
+
+    return this.withTurnDiagnostics(id, cloudThreadId, (turnId, diagnostics) =>
+      this.runObservedTurn(
+        { ...conversation, cloudThreadId },
+        turnId,
+        prompt,
+        settings,
+        images,
+        diagnostics,
+      ),
+    );
+  }
+
+  /** One bounded trace per logical turn; diagnostics never change the turn's result. */
+  private async withTurnDiagnostics<Result>(
+    id: string,
+    remoteThreadId: string | null,
+    run: (turnId: string, diagnostics?: CloudInvocationDiagnostics) => Promise<Result>,
+  ): Promise<Result> {
     const turnId = randomUUID();
     const environment = process.env;
 
@@ -238,7 +278,7 @@ export class CloudConversationRunner {
     const identity: CloudDiagnosticIdentity = {
       factoryConversationId: id,
       factoryTurnId: turnId,
-      remoteThreadId: conversation.cloudThreadId,
+      remoteThreadId,
       remoteTurnId: null,
     };
 
@@ -262,14 +302,7 @@ export class CloudConversationRunner {
         let outcome: "completed" | "failed" = "failed";
 
         try {
-          const result = await this.runObservedTurn(
-            { ...conversation, cloudThreadId: identity.remoteThreadId },
-            turnId,
-            prompt,
-            settings,
-            images,
-            diagnostics,
-          );
+          const result = await run(turnId, diagnostics);
 
           outcome = "completed";
 
