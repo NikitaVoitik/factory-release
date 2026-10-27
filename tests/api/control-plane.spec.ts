@@ -205,12 +205,29 @@ test("management requires its own credential and only returns safe operator data
     expect(held.status()).toBe(409);
     expect(store.getTask(heldId)?.state).toBe("blocked");
 
+    const heldQa = await request.post(origin + "/control-plane/v1/actions", {
+      headers,
+      data: {
+        action: "retry-qa",
+        taskId: heldId,
+        expectedVersion: store.getTask(heldId)?.version,
+      },
+    });
+
+    expect(heldQa.status()).toBe(409);
+
     const detail = await request.get(origin + `/control-plane/v1/tasks/${heldId}`, { headers });
 
     expect(detail.ok()).toBe(true);
     const detailBody = await detail.text();
     expect(JSON.parse(detailBody)).toMatchObject({
-      task: { id: heldId, state: "blocked", canRetrySoftware: false, reportOutcome: "blocked" },
+      task: {
+        id: heldId,
+        state: "blocked",
+        canRetrySoftware: false,
+        canRetryQa: false,
+        reportOutcome: "blocked",
+      },
       attempts: [{ id: "attempt-held", workType: "qa", quarantined: false }],
       reports: [
         {

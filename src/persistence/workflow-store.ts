@@ -720,6 +720,117 @@ export class TaskStore {
     );
   }
 
+  canRetryQa(taskId: string): boolean {
+    return this.qaRetryTrigger(taskId) !== null;
+  }
+
+  /** Replay the last attempt's admission, including its local/staging selection.
+   * Do not synthesize a Notion edit or refresh task inputs from a different trigger. */
+  retryQa(taskId: string, expectedVersion: number): TaskUpdateResult {
+    return this.database.transaction(
+      (): TaskUpdateResult => {
+        const task = this.getTask(taskId);
+
+        if (!task) {
+          return { accepted: false, reason: "task_not_found" };
+        }
+
+        if (task.version !== expectedVersion) {
+          return { accepted: false, reason: "version_mismatch" };
+        }
+
+        const trigger = this.qaRetryTrigger(taskId);
+
+        if (!trigger) {
+          return { accepted: false, reason: "invalid_transition" };
+        }
+
+        const queueEntryId = this.createId();
+        this.database
+          .insert(queueEntries)
+          .values({
+            id: queueEntryId,
+            taskId,
+            workType: "qa",
+            status: "queued",
+            createdAt: this.readClock(),
+            notionTriggerStatus: trigger.notionTriggerStatus,
+          })
+          .run();
+        const version = task.version + 1;
+        this.updateTask(taskId, "qa_queued", version);
+        this.insertTransition(
+          taskId,
+          version,
+          "qa.retried",
+          task.state,
+          "qa_queued",
+          queueEntryId,
+          null,
+        );
+
+        return { accepted: true, task: this.requireTask(taskId) };
+      },
+      { behavior: "immediate" },
+    );
+  }
+
+  private qaRetryTrigger(
+    taskId: string,
+  ): { notionTriggerStatus: NotionQaTriggerStatus | null } | null {
+    const task = this.getTask(taskId);
+
+    if (
+      !task ||
+      task.activeAttempt ||
+      task.queueEntry ||
+      !["blocked", "qa_failed", "qa_passed"].includes(task.state)
+    ) {
+      return null;
+    }
+
+    const latest = this.database
+      .select({
+        id: attempts.id,
+        workType: attempts.workType,
+        notionTriggerStatus: queueEntries.notionTriggerStatus,
+      })
+      .from(attempts)
+      .innerJoin(queueEntries, eq(queueEntries.id, attempts.queueEntryId))
+      .where(eq(attempts.taskId, taskId))
+      .orderBy(desc(attempts.startedAt), desc(sql`${attempts}.rowid`))
+      .get();
+
+    if (
+      !latest ||
+      latest.workType !== "qa" ||
+      (task.source === "notion" && latest.notionTriggerStatus === null)
+    ) {
+      return null;
+    }
+
+    const held = this.database
+      .select({ id: qaSessionLeases.id })
+      .from(qaSessionLeases)
+      .innerJoin(attempts, eq(attempts.id, qaSessionLeases.taskAttemptId))
+      .where(
+        and(
+          eq(attempts.taskId, taskId),
+          inArray(qaSessionLeases.status, ["reserved", "running", "blocked"]),
+        ),
+      )
+      .get();
+
+    const quarantined = this.database
+      .select({ id: workOrders.attemptId })
+      .from(workOrders)
+      .innerJoin(attempts, eq(attempts.id, workOrders.attemptId))
+      .where(and(eq(attempts.taskId, taskId), eq(workOrders.status, "quarantined")))
+      .get();
+
+    return held || quarantined ? null : { notionTriggerStatus: latest.notionTriggerStatus };
+  }
+
   finishSoftwareAttempt(
     taskId: string,
     attemptId: string,

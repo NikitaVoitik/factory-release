@@ -74,28 +74,36 @@ export function SummaryTab(props: { detail: ControlDetail }) {
           locally, or In QA to test staging.
         </p>
         {task.canRetrySoftware && (
-          <RetryImplementation taskId={task.id} expectedVersion={task.version} />
+          <RetryAttempt kind="software" taskId={task.id} expectedVersion={task.version} />
+        )}
+        {task.canRetryQa && (
+          <RetryAttempt kind="qa" taskId={task.id} expectedVersion={task.version} />
         )}
       </section>
     </div>
   );
 }
 
-function RetryImplementation(props: { taskId: string; expectedVersion: number }) {
+function RetryAttempt(props: { kind: "software" | "qa"; taskId: string; expectedVersion: number }) {
   const { busy, runAction } = useFactory(),
-    [open, setOpen] = useState(false);
+    [open, setOpen] = useState(false),
+    qa = props.kind === "qa";
 
   return (
     <AlertDialog open={open} onOpenChange={setOpen}>
       <AlertDialogTrigger render={<Button variant="outline" className="self-start" />}>
         <RefreshCw data-icon="inline-start" />
-        Retry implementation
+        {qa ? "Retry QA" : "Retry implementation"}
       </AlertDialogTrigger>
       <AlertDialogContent>
         <AlertDialogHeader>
-          <AlertDialogTitle>Queue a new implementation attempt?</AlertDialogTitle>
+          <AlertDialogTitle>
+            {qa ? "Replay the original QA trigger?" : "Queue a new implementation attempt?"}
+          </AlertDialogTitle>
           <AlertDialogDescription>
-            Factory may publish changes to the linked task branch.
+            {qa
+              ? "Factory will queue QA again with the same trigger and task inputs, keeping its original local or staging target. Previous results will be preserved."
+              : "Factory may publish changes to the linked task branch."}
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
@@ -104,14 +112,14 @@ function RetryImplementation(props: { taskId: string; expectedVersion: number })
             disabled={busy}
             onClick={() => {
               void runAction({
-                action: "retry-software",
+                action: qa ? "retry-qa" : "retry-software",
                 taskId: props.taskId,
                 expectedVersion: props.expectedVersion,
               }).then((ok) => ok && setOpen(false));
             }}
           >
             {busy && <Spinner data-icon="inline-start" />}
-            Confirm retry
+            {qa ? "Confirm QA retry" : "Confirm retry"}
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>

@@ -38,13 +38,18 @@ Style with Tailwind utilities and the theme tokens in `globals.css` (`primary`, 
 - Evidence: `/evidence/<task>/<attempt>` shows one accepted QA attempt (verdict, checks,
   screenshots, video, every artifact and the report downloads) to anyone with the link.
 - Controls: pause/resume admission, import a new Notion task into implementation, retry a settled
-  blocked implementation, and synchronize pending evidence delivery. Pausing leaves active work
+  blocked implementation, replay a completed QA trigger, and synchronize pending evidence delivery. Pausing leaves active work
   running. Retrying uses the observed task version and refuses active/quarantined/native-held work.
 - Agents and connections: inspect current model, reasoning, invocation, connector, plugin and
   integration configuration. These settings are read-only. GitHub App setup, account linking and
   agent configuration editing require future backend capabilities; no pretend controls are shown.
 
-QA still follows Notion events. `Prepped` selects candidate/local QA; `In QA` verifies staging.
+QA follows its original trigger. `Prepped` selects candidate/local QA; `In QA` verifies staging.
+**Retry QA** in task details replays the last QA attempt's saved trigger and task inputs, without
+changing Notion status or starting implementation. Previous attempts and reports remain available.
+It is unavailable if the latest attempt was not QA, its Notion trigger is missing, or work remains
+queued, active, quarantined, or held by a native QA session. The target selection is preserved;
+this is a new QA run, not a guarantee that staging or a branch still points at the old commit.
 The console offers no unguarded worker start/stop or quarantine recovery actions.
 
 ## Authentication and transport

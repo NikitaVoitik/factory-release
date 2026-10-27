@@ -73,5 +73,6 @@ export const actionMessages: Record<ControlAction["action"], string> = {
   resume: "Admission resumed.",
   "import-notion": "Task imported into Factory.",
   "retry-software": "Implementation queued.",
+  "retry-qa": "QA queued.",
   "sync-evidence": "Pending evidence delivery checked.",
 };

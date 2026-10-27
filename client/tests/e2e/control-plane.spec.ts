@@ -86,6 +86,32 @@ test("supported controls import a task and retry a settled implementation throug
   });
 });
 
+test("operator can replay a completed QA trigger without losing its previous result", async ({
+  page,
+  isMobile,
+}, testInfo) => {
+  await page.goto("/");
+  await navigate(page, isMobile, "Tasks");
+  const id = isMobile ? "3183" : "3163";
+  await page.getByPlaceholder("Search tasks, IDs or repositories").fill("ECM-" + id);
+  await page.getByRole("button", { name: new RegExp("^ECM-" + id + " ") }).click();
+  await page.getByRole("button", { name: "Retry QA", exact: true }).click();
+  await expect(page.getByRole("alertdialog")).toContainText("same trigger");
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Retry QA", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Retry QA", exact: true }).click();
+  await page.getByRole("button", { name: "Confirm QA retry", exact: true }).click();
+  await expect(page.getByText("QA queued.", { exact: true })).toBeVisible();
+  await expect(page.getByRole("dialog").getByText("QA queued", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Retry QA", exact: true })).toHaveCount(0);
+  await page.getByRole("tab", { name: "Evidence", exact: true }).click();
+  await expect(page.getByRole("link", { name: "Open full report" })).toBeVisible();
+  await testInfo.attach("qa-trigger-retry", {
+    body: await page.screenshot(),
+    contentType: "image/png",
+  });
+});
+
 test("unauthenticated and cross-origin management requests are rejected", async ({
   context,
   request,

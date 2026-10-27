@@ -185,6 +185,19 @@ export function createControlPlaneHandler(options: ControlPlaneOptions) {
           break;
         }
 
+        case "retry-qa": {
+          const retried = options.store.retryQa(action.taskId, action.expectedVersion);
+
+          if (!retried.accepted) {
+            reply(response, 409, { error: "task_changed" });
+
+            return true;
+          }
+
+          options.changed();
+          break;
+        }
+
         case "retry-software": {
           const retried = options.database.$client
             .transaction(() => {
@@ -300,6 +313,7 @@ function taskSummary(options: ControlPlaneOptions, task: Task | null): ControlTa
 
   return {
     canRetrySoftware: retryAllowed(options, task),
+    canRetryQa: options.store.canRetryQa(task.id),
     id: task.id,
     externalId: task.externalId,
     title: task.title,

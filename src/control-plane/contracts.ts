@@ -21,6 +21,11 @@ export const CONTROL_ACTION_SCHEMA = v.variant("action", [
     taskId: v.pipe(text, v.minLength(1), v.maxLength(128)),
     expectedVersion: v.pipe(v.number(), v.integer(), v.minValue(1)),
   }),
+  v.strictObject({
+    action: v.literal("retry-qa"),
+    taskId: v.pipe(text, v.minLength(1), v.maxLength(128)),
+    expectedVersion: v.pipe(v.number(), v.integer(), v.minValue(1)),
+  }),
 ]);
 
 export type ControlAction = v.InferOutput<typeof CONTROL_ACTION_SCHEMA>;
@@ -37,6 +42,7 @@ export const CONTROL_ATTEMPT_SCHEMA = v.object({
 
 export const CONTROL_TASK_SCHEMA = v.object({
   canRetrySoftware: v.boolean(),
+  canRetryQa: v.boolean(),
   id: text,
   externalId: nullableText,
   title: text,
