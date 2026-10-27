@@ -571,7 +571,9 @@ if (slackConfig && slackThreads && sessionObjects) {
 
   const executor = new SlackTurnExecutor({
     agents,
-    files: slack,
+    slack,
+    // Thread context follows the same rule as driving Factory: full members only.
+    admits: (userId) => membership.admits(userId),
     onError: (error) => console.error(error.message),
   });
 
@@ -582,7 +584,7 @@ if (slackConfig && slackThreads && sessionObjects) {
 
   const router = new SlackThreadRouter({
     store: slackThreads,
-    selectAgent: (message) => jev.select(message),
+    selectAgent: async (turn) => jev.select(await executor.transcript(turn)),
     executeTurn: (turn) => executor.executeTurn(turn),
     showProgress: (progress) => status.showProgress(progress),
     postReply: (reply) => status.postReply(reply),

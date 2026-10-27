@@ -9,6 +9,13 @@ export interface ExecuteTurnInput {
   agentName: string;
   sessionRef: string | null;
   sourceRef: string;
+  /** The thread boundary the agent's saved session already covers; null before its first turn. */
+  seenTs: string | null;
+  messages: SlackUserMessage[];
+}
+
+export interface SelectAgentInput {
+  /** The first turn's messages, oldest first: the mention and any staged replies. */
   messages: SlackUserMessage[];
 }
 
@@ -19,7 +26,7 @@ export interface SlackThreadIssue {
 
 export interface SlackThreadRouterOptions {
   store: SlackThreadStore;
-  selectAgent(initialText: string): Promise<string>;
+  selectAgent(input: SelectAgentInput): Promise<string>;
   // Resolve only once the existing conversation/QA owner has saved its result.
   executeTurn(input: ExecuteTurnInput): Promise<{ sessionRef: string; reply: string }>;
   postReply(input: { channelId: string; threadTs: string; text: string }): Promise<void>;
@@ -127,7 +134,7 @@ export class SlackThreadRouter {
       });
 
       if (agentName === null) {
-        agentName = await this.options.selectAgent(claim.binding.initialText);
+        agentName = await this.options.selectAgent({ messages: claim.messages });
         this.options.store.selected(claim, agentName);
         await this.options.showProgress?.({
           channelId: claim.binding.channelId,
@@ -140,6 +147,7 @@ export class SlackThreadRouter {
         agentName,
         sessionRef: claim.binding.sessionRef,
         sourceRef: claim.binding.id,
+        seenTs: claim.binding.incorporatedTs,
         messages: claim.messages,
       });
 

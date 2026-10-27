@@ -169,8 +169,8 @@ test("fake Slack delivers real Jev selections and real Codex saved-session repli
 
     router = new SlackThreadRouter({
       store: threads,
-      selectAgent: async (message) => {
-        const agent = await jev.select(message);
+      selectAgent: async (turn) => {
+        const agent = await jev.select(await executor.transcript(turn));
 
         selections.push(agent);
 

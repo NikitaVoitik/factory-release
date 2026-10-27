@@ -173,13 +173,16 @@ test("resumes the same Codex thread from S3 in a fresh private home", async ({
   });
 
   try {
-    await mkdir(configRoot);
+    await mkdir(join(configRoot, "software"), { recursive: true });
     await mkdir(sourceHome);
     await writeFile(join(sourceHome, "auth.json"), AUTH_SENTINEL, { mode: 0o600 });
     await writeFile(join(sourceHome, "config.toml"), `# ${CONFIG_SENTINEL}\n`, { mode: 0o600 });
     await writeFile(executable, FAKE_CODEX, { mode: 0o700 });
     await chmod(executable, 0o700);
-    await writeFile(join(configRoot, "software.json"), JSON.stringify(config(executable)));
+    await writeFile(
+      join(configRoot, "software", "config.json"),
+      JSON.stringify(config(executable)),
+    );
 
     const store = new ConversationStore(database);
 
@@ -201,7 +204,7 @@ test("resumes the same Codex thread from S3 in a fresh private home", async ({
     expect(s3.objects.has(original?.snapshot.key ?? "")).toBe(true);
 
     // Existing conversations keep the original setup, not edits to the config file.
-    await writeFile(join(configRoot, "software.json"), "{");
+    await writeFile(join(configRoot, "software", "config.json"), "{");
 
     const second = await runner.continue(first.conversationId, "Continue the work");
     expect(second.reply).toBe("SECOND_TURN_OK");
@@ -279,11 +282,14 @@ test("a separate authenticated worker resumes a coordinator-claimed conversation
   let lostAck: Server | undefined;
 
   try {
-    await mkdir(configRoot);
+    await mkdir(join(configRoot, "software"), { recursive: true });
     await mkdir(sourceHome);
     await writeFile(join(sourceHome, "auth.json"), AUTH_SENTINEL, { mode: 0o600 });
     await writeFile(executable, FAKE_CODEX, { mode: 0o700 });
-    await writeFile(join(configRoot, "software.json"), JSON.stringify(config(executable)));
+    await writeFile(
+      join(configRoot, "software", "config.json"),
+      JSON.stringify(config(executable)),
+    );
 
     const store = new ConversationStore(database);
 
@@ -611,12 +617,12 @@ test("real Codex recalls a prior turn restored from S3 in a fresh home @live", a
     const authPath = join(codexHome, "auth.json");
     await access(authPath);
     await mkdir(sourceHome);
-    await mkdir(configRoot);
+    await mkdir(join(configRoot, "software"), { recursive: true });
     // Authentication stays on the host. No auth file or Codex config is copied
     // into the fixture, and the S3 store uploads only the rollout JSONL.
     await symlink(authPath, join(sourceHome, "auth.json"));
     await writeFile(
-      join(configRoot, "software.json"),
+      join(configRoot, "software", "config.json"),
       JSON.stringify(config(process.env.FACTORY_LIVE_CODEX_EXECUTABLE ?? "codex")),
     );
 

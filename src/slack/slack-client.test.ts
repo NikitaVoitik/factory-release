@@ -649,7 +649,7 @@ it("rejects gzip API headers and closes the peer before any body is available to
   }
 }, 10_000);
 
-it("reads only the requested messages' files from Slack's thread replies across pages", async () => {
+it("reads every message of a Slack thread across pages, naming only people as authors", async () => {
   const requests: URLSearchParams[] = [];
 
   const provider = await fileProvider(async (request, response) => {
@@ -666,13 +666,25 @@ it("reads only the requested messages' files from Slack's thread replies across 
     response.end(
       JSON.stringify(
         parameters.get("cursor")
-          ? { ok: true, messages: [{ ts: "1.003", files: [{ id: "F3", name: "late.gif" }] }] }
+          ? {
+              ok: true,
+              messages: [
+                { ts: "1.004", user: "U2", text: "shared", subtype: "thread_broadcast" },
+                { ts: "1.005", user: "U3", subtype: "channel_join", text: "joined" },
+                { ts: "1.006", user: "UBOT", bot_id: "B1", text: "Factory reply" },
+                { ts: "1.007", bot_id: "B2", subtype: "bot_message", text: "alert" },
+                { ts: "1.008", user: "U1", files: [{ id: "F3", name: "late.gif" }] },
+              ],
+            }
           : {
               ok: true,
               messages: [
-                { ts: "1.001", text: "root", files: [{ id: "F0", name: "root.png" }] },
+                { ts: "1.001", user: "U1", text: "root", files: [{ id: "F0", name: "root.png" }] },
                 {
                   ts: "1.002",
+                  user: "U2",
+                  text: "see these",
+                  subtype: "file_share",
                   files: [
                     {
                       id: "F1",
@@ -693,15 +705,33 @@ it("reads only the requested messages' files from Slack's thread replies across 
   });
 
   try {
-    const files = await provider.client.threadFiles("C1", "1.001", ["1.002", "1.003"]);
-
-    expect(Object.fromEntries(files)).toEqual({
-      "1.002": [
-        { fileId: "F1", filename: "screen.png", mimeType: "image/png", size: 12 },
-        { fileId: "F2", filename: "F2", mimeType: null, size: null },
-      ],
-      "1.003": [{ fileId: "F3", filename: "late.gif", mimeType: null, size: null }],
-    });
+    expect(await provider.client.thread("C1", "1.001")).toEqual([
+      {
+        ts: "1.001",
+        userId: "U1",
+        text: "root",
+        files: [{ fileId: "F0", filename: "root.png", mimeType: null, size: null }],
+      },
+      {
+        ts: "1.002",
+        userId: "U2",
+        text: "see these",
+        files: [
+          { fileId: "F1", filename: "screen.png", mimeType: "image/png", size: 12 },
+          { fileId: "F2", filename: "F2", mimeType: null, size: null },
+        ],
+      },
+      { ts: "1.004", userId: "U2", text: "shared", files: [] },
+      { ts: "1.005", userId: null, text: "joined", files: [] },
+      { ts: "1.006", userId: null, text: "Factory reply", files: [] },
+      { ts: "1.007", userId: null, text: "alert", files: [] },
+      {
+        ts: "1.008",
+        userId: "U1",
+        text: "",
+        files: [{ fileId: "F3", filename: "late.gif", mimeType: null, size: null }],
+      },
+    ]);
     expect(requests.map((parameters) => [parameters.get("channel"), parameters.get("ts")])).toEqual(
       [
         ["C1", "1.001"],

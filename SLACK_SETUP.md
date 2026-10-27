@@ -1,7 +1,7 @@
 # Slack conversations with factory
 
 Factory receives Slack events through Socket Mode. On a new mention, coordinator-hosted Jev
-uses Codex CLI to select a supported named agent. Subsequent user replies use the saved
+uses Codex CLI to select a supported named agent from the thread up to that mention. Subsequent user replies use the saved
 thread binding; Jev does not select again. No OpenAI/Anthropic API key is required.
 
 Jev always chooses an eligible agent, even for greetings or unclear requests. It prefers
@@ -19,7 +19,7 @@ Free Slack supports this integration, subject to its app and history limits.
 - For private channels, also add `groups:history`.
 - Subscribe to `app_mention`, `message.channels`, and, if needed, `message.groups`.
 - Invite the bot into each allowed channel.
-- For images sent to agents, also add `files:read`. A turn reads the thread's file list
+- For images sent to agents, also add `files:read`. A turn reads the thread
   with `conversations.replies` (covered by the history scopes) and downloads images with
   `files:read`. Without `files:read`, the agent is told which images it could not receive.
 - Reinstall the app after changing OAuth scopes.
@@ -112,6 +112,15 @@ but may leave an outdated status behind. A failed final update blocks the turn w
 retrying or posting a second copy of the answer.
 Status references are process-local, not a durable outbox or heartbeat. A hard crash
 can leave an outdated working message; the restart/reconciliation notice takes precedence.
+
+Each turn, and Jev's selection, reads the thread back from Slack, so they see the whole thread, not just
+the messages that mentioned it: on the first turn, everything from the thread's root up to
+the mention; on later turns, everything since the previous turn. This includes messages
+written before Factory was mentioned or invited, "also send to channel" replies, and their
+images (the turn's own images take the per-turn image budget first). Only full members'
+messages are included, by the same rule as driving Factory; bot posts, Factory's own
+replies and system events are left out. The parent channel is never read. If the thread
+cannot be read, the turn runs on the delivered messages alone.
 
 There is one active turn per thread. A turn captures its user messages; messages arriving
 while it runs are batched into the next turn, with authors and exact Slack timestamps.

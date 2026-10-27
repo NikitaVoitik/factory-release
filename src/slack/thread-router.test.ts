@@ -73,14 +73,15 @@ function router(
   overrides: Partial<ConstructorParameters<typeof SlackThreadRouter>[0]> = {},
 ) {
   const calls: ExecuteTurnInput[] = [];
-  const selections: string[] = [];
+  // The timestamps of the messages each selection was shown.
+  const selections: string[][] = [];
   const replies: string[] = [];
   const store = new SlackThreadStore(database);
 
   const instance = new SlackThreadRouter({
     store,
-    selectAgent: async (text) => {
-      selections.push(text);
+    selectAgent: async ({ messages }) => {
+      selections.push(messages.map(({ ts }) => ts));
 
       return "jev";
     },
@@ -568,9 +569,16 @@ describe("explicit blocked selection release", () => {
     expect(retry.store.retryBlockedSelection(pins)).toBe("released");
     retry.instance.start();
     await retry.instance.drain();
-    expect(retry.selections).toEqual([original.text]);
+    // Selection sees the whole first batch, not only the mention.
+    expect(retry.selections).toEqual([[original.ts, followup.ts]]);
     expect(retry.calls).toEqual([
-      { agentName: "jev", sessionRef: null, sourceRef: blocked.id, messages: [original, followup] },
+      {
+        agentName: "jev",
+        sessionRef: null,
+        sourceRef: blocked.id,
+        seenTs: null,
+        messages: [original, followup],
+      },
     ]);
     expect(retry.replies).toEqual(["done"]);
     expect(retry.store.get(original)).toMatchObject({
@@ -642,11 +650,13 @@ describe("durable Slack thread routing", () => {
       ],
     ]);
     expect(calls.map(({ sessionRef }) => sessionRef)).toEqual([null, "existing-session"]);
-    expect(selections).toEqual(["text 100.000001"]);
+    expect(selections).toEqual([["100.000001"]]);
     expect(store.get(message())?.incorporatedTs).toBe("100.000003");
     instance.accept(message("99.999998", { userId: "later" }));
     await instance.drain();
     expect(calls[2]?.messages.map(({ ts }) => ts)).toEqual(["99.999998"]);
+    // The agent has seen the thread up to the previous boundary, never backwards.
+    expect(calls.map(({ seenTs }) => seenTs)).toEqual([null, "100.000001", "100.000003"]);
     expect(store.get(message())?.incorporatedTs).toBe("100.000003");
     expect(instance.accept(message("99.999998", { eventId: "redelivery" }))).toBe("duplicate");
     instance.stop();

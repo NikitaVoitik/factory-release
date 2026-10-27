@@ -24,15 +24,31 @@ export interface SlackFileRef {
   size: number | null;
 }
 
+/** One message of a thread as Slack stores it, not as an event delivered it. */
+export interface SlackThreadMessage {
+  ts: string;
+  /** Null unless a person wrote it: bot posts, Factory's own replies and system events. */
+  userId: string | null;
+  text: string;
+  files: SlackFileRef[];
+}
+
 // Slack allows 10 files per message; a turn reads at most this many replies.
 const MAX_MESSAGE_FILES = 10;
 
 const MAX_THREAD_PAGES = 10;
 
+// Subtypes a person writes; every other subtype is a system or integration event.
+const PERSON_SUBTYPES = new Set([undefined, "file_share", "thread_broadcast"]);
+
 const repliesSchema = v.object({
   messages: v.array(
     v.object({
       ts: v.string(),
+      user: v.optional(v.string()),
+      bot_id: v.optional(v.string()),
+      subtype: v.optional(v.string()),
+      text: v.optional(v.string(), ""),
       files: v.optional(v.array(v.unknown()), []),
     }),
   ),
@@ -479,19 +495,14 @@ export class SlackClient {
   }
 
   /**
-   * Files attached to the given messages of one thread, read from Slack rather
-   * than from event payloads or stored text, so they cannot be forged.
+   * Every message of one thread, root first, read from Slack rather than from
+   * event payloads or stored text, so authors and files cannot be forged.
    */
-  async threadFiles(
-    channelId: string,
-    threadTs: string,
-    timestamps: readonly string[],
-  ): Promise<Map<string, SlackFileRef[]>> {
-    const wanted = new Set(timestamps);
-    const files = new Map<string, SlackFileRef[]>();
+  async thread(channelId: string, threadTs: string): Promise<SlackThreadMessage[]> {
+    const messages = new Map<string, SlackThreadMessage>();
     let cursor: string | undefined;
 
-    for (let page = 0; page < MAX_THREAD_PAGES && wanted.size > files.size; page++) {
+    for (let page = 0; page < MAX_THREAD_PAGES; page++) {
       // eslint-disable-next-line no-await-in-loop -- each page depends on the previous cursor
       const response = await this.fileClient.conversations.replies({
         channel: channelId,
@@ -507,13 +518,18 @@ export class SlackClient {
       }
 
       for (const message of parsed.output.messages) {
-        if (!wanted.has(message.ts) || files.has(message.ts)) {
+        if (messages.has(message.ts)) {
           continue;
         }
 
-        files.set(
-          message.ts,
-          message.files.slice(0, MAX_MESSAGE_FILES).flatMap((file) => {
+        messages.set(message.ts, {
+          ts: message.ts,
+          userId:
+            message.user && !message.bot_id && PERSON_SUBTYPES.has(message.subtype)
+              ? message.user
+              : null,
+          text: message.text,
+          files: message.files.slice(0, MAX_MESSAGE_FILES).flatMap((file) => {
             const metadata = v.safeParse(threadFileSchema, file);
 
             if (!metadata.success) {
@@ -531,7 +547,7 @@ export class SlackClient {
               },
             ];
           }),
-        );
+        });
       }
 
       cursor = parsed.output.response_metadata?.next_cursor || undefined;
@@ -541,7 +557,7 @@ export class SlackClient {
       }
     }
 
-    return files;
+    return [...messages.values()];
   }
 
   async getIdentity(): Promise<{ botUserId: string; workspaceId: string }> {
