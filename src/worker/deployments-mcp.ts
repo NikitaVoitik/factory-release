@@ -4,7 +4,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import * as v from "valibot";
-import { DEPLOYMENT_QUERY_SCHEMA } from "../../tools/qa-deployments.ts";
+import { DEPLOYMENT_QUERY_SCHEMA, DEPLOYMENT_REPOSITORIES } from "../../tools/qa-deployments.ts";
 import { QaDeployments } from "./qa-deployments.ts";
 
 const RPC = v.object({
@@ -21,7 +21,7 @@ const CALL = v.object({
 });
 
 const properties = {
-  repository: { type: "string", enum: ["client", "server", "parser", "social-data-package"] },
+  repository: { type: "string", enum: DEPLOYMENT_REPOSITORIES },
 };
 
 const tools = [

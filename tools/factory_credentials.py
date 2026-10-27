@@ -71,6 +71,7 @@ from pathlib import Path
 
 LIMIT = 128 * 1024
 QA_REPOSITORIES = ("client", "server", "parser", "social-data-package")
+DEPLOYMENT_REPOSITORIES = (*QA_REPOSITORIES, "signaling")
 QA_ENV_OBJECTS = tuple("qa-env/" + repository + ".env" for repository in QA_REPOSITORIES)
 OBJECTS = (
     "codex/auth.json", "github/token", "coordinator/runtime.env",
@@ -289,13 +290,13 @@ def validate_deployments(text):
         if name in value:
             require(isinstance(value[name], str) and 0 < len(value[name]) <= 4096 and re.fullmatch(r"[^\s]+", value[name]) is not None, "Invalid provider credential.")
     targets = value.get("targets")
-    require(isinstance(targets, list) and len(targets) <= 4, "Invalid deployment targets.")
+    require(isinstance(targets, list) and len(targets) <= len(DEPLOYMENT_REPOSITORIES), "Invalid deployment targets.")
     seen = set()
     for target in targets:
         require(isinstance(target, dict), "Invalid deployment target.")
         repository = target.get("repository")
         provider = target.get("provider")
-        require(repository in QA_REPOSITORIES and repository not in seen and provider in ("vercel", "render"), "Invalid or duplicate deployment target.")
+        require(repository in DEPLOYMENT_REPOSITORIES and repository not in seen and provider in ("vercel", "render"), "Invalid or duplicate deployment target.")
         seen.add(repository)
         fields = {"repository", "provider", "gitRepository", "hostname"}
         fields |= {"projectId", "teamId"} if provider == "vercel" else {"serviceId"}

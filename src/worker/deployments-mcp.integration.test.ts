@@ -19,11 +19,13 @@ test("deployment MCP reads through the private helper and captures sanitized rec
   const secret = "synthetic-provider-secret-do-not-publish";
   const queries: object[] = [];
   const responses: string[] = [];
+  const providerRequests: string[] = [];
   let stderr = "";
 
   const catalog = new DeploymentCatalog(
     v.parse(DEPLOYMENT_CONFIGURATION_SCHEMA, {
       vercelToken: secret,
+      renderToken: secret,
       targets: [
         {
           repository: "client",
@@ -32,12 +34,37 @@ test("deployment MCP reads through the private helper and captures sanitized rec
           hostname: "staging.example.com",
           gitRepository: "example-org/client",
         },
+        {
+          repository: "signaling",
+          provider: "render",
+          serviceId: "srv_signaling",
+          hostname: "signaling.staging.example.com",
+          gitRepository: "example-org/signaling",
+        },
       ],
     }),
     async (input, init) => {
       expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${secret}`);
+      expect(init?.method).toBe("GET");
 
       const url = input instanceof Request ? new URL(input.url) : new URL(input);
+      providerRequests.push(url.toString());
+
+      if (url.hostname === "api.render.com") {
+        if (url.pathname === "/v1/services/srv_signaling") {
+          return Response.json({
+            id: "srv_signaling",
+            repo: "https://github.com/example-org/signaling",
+            branch: "staging",
+            suspended: "not_suspended",
+            serviceDetails: { url: "https://signaling.staging.example.com" },
+          });
+        }
+
+        return Response.json([
+          { deploy: { id: "dep_signaling", status: "live", commit: { id: "b".repeat(40) } } },
+        ]);
+      }
 
       return Response.json(
         url.pathname.startsWith("/v4/")
@@ -123,6 +150,7 @@ test("deployment MCP reads through the private helper and captures sanitized rec
     const tools = await call("tools/list", {});
     expect(tools).toContain("get_active_deployment");
     expect(tools).toContain("list_recent_deployments");
+    expect(tools).toContain('"signaling"');
 
     // Codex adds protocol metadata to every tool call; it must not invalidate the lookup.
     const proof = await call("tools/call", {
@@ -149,6 +177,19 @@ test("deployment MCP reads through the private helper and captures sanitized rec
 
     expect(queries).toHaveLength(1);
 
+    const signaling = await call("tools/call", {
+      name: "get_active_deployment",
+      arguments: { repository: "signaling" },
+    });
+
+    expect(signaling).toContain("dep_signaling");
+    expect(signaling).toContain("b".repeat(40));
+    expect(signaling).not.toContain(secret);
+    expect(providerRequests.filter((url) => new URL(url).hostname === "api.render.com")).toEqual([
+      "https://api.render.com/v1/services/srv_signaling",
+      "https://api.render.com/v1/services/srv_signaling/deploys?status=live&limit=2",
+    ]);
+
     const unconfigured = await call("tools/call", {
       name: "get_active_deployment",
       arguments: { repository: "parser" },
@@ -162,6 +203,7 @@ test("deployment MCP reads through the private helper and captures sanitized rec
     );
 
     expect(evidence).toContain("dpl_active");
+    expect(evidence).toContain("dep_signaling");
     expect(evidence).toContain("unconfigured");
     expect(evidence).toContain('{"error":"invalid_call"}');
     expect(evidence).not.toContain(secret);

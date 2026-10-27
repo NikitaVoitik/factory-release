@@ -135,7 +135,8 @@ jobs:
   checks:
     needs: validated-tree
     if: ${{ !cancelled() && !needs.validated-tree.outputs.run-id }}
-    runs-on: ubuntu-latest
+    # The pinned Playwright release supports Ubuntu 24.04, not rolling runner upgrades.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
@@ -159,8 +160,8 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/chromium-apt
-          key: chromium-apt-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
-          restore-keys: chromium-apt-${{ runner.os }}-${{ runner.arch }}-
+          key: chromium-apt-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: chromium-apt-ubuntu-24.04-${{ runner.arch }}-
       - name: Offer cached Chromium system packages to apt
         run: |
           echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' | sudo tee /etc/apt/apt.conf.d/99keep-downloaded-packages >/dev/null
@@ -254,7 +255,7 @@ jobs:
   container-native:
     needs: validated-tree
     if: ${{ !cancelled() && !needs.validated-tree.outputs.run-id }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     permissions:
       contents: read
@@ -288,8 +289,8 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/chromium-apt
-          key: chromium-apt-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
-          restore-keys: chromium-apt-${{ runner.os }}-${{ runner.arch }}-
+          key: chromium-apt-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: chromium-apt-ubuntu-24.04-${{ runner.arch }}-
       - name: Offer cached Chromium system packages to apt
         run: |
           echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' | sudo tee /etc/apt/apt.conf.d/99keep-downloaded-packages >/dev/null

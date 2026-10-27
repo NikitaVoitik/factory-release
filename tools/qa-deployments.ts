@@ -11,7 +11,15 @@ const SHA = v.pipe(v.string(), v.regex(/^[a-f0-9]{40}$/u));
 
 const TEXT = v.pipe(v.string(), v.maxLength(256));
 
-const REPOSITORY = v.picklist(["client", "server", "parser", "social-data-package"]);
+export const DEPLOYMENT_REPOSITORIES = [
+  "client",
+  "server",
+  "parser",
+  "social-data-package",
+  "signaling",
+] as const;
+
+const REPOSITORY = v.picklist(DEPLOYMENT_REPOSITORIES);
 
 const TOKEN = v.pipe(v.string(), v.minLength(1), v.maxLength(4096), v.regex(/^[^\s]+$/u));
 
@@ -37,7 +45,7 @@ export const DEPLOYMENT_CONFIGURATION_SCHEMA = v.pipe(
   v.strictObject({
     vercelToken: v.optional(TOKEN),
     renderToken: v.optional(TOKEN),
-    targets: v.pipe(v.array(TARGET), v.maxLength(4)),
+    targets: v.pipe(v.array(TARGET), v.maxLength(DEPLOYMENT_REPOSITORIES.length)),
   }),
   v.check((c) => new Set(c.targets.map((t) => t.repository)).size === c.targets.length),
   v.check((c) =>

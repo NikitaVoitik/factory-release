@@ -28,7 +28,19 @@ test.each([
       gitRepository: "example-deploy-org/example-org-client",
     };
 
-    const config = { vercelToken: secret, targets: [target] };
+    const config = {
+      vercelToken: secret,
+      renderToken: secret,
+      targets: [
+        target,
+        ...["server", "parser", "social-data-package", "signaling"].map((repository) => ({
+          repository,
+          provider: "render",
+          serviceId: `srv_${repository}`,
+          gitRepository: `example-org/${repository}`,
+        })),
+      ],
+    };
 
     const value =
       scenario === "duplicate"

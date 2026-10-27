@@ -3,7 +3,7 @@
 Factory exposes `deployments.get_active_deployment` and
 `deployments.list_recent_deployments` to QA when the worker is installed with
 `--qa-deployments`. Both accept `repository` (`client`, `server`, `parser` or
-`social-data-package`); history also accepts `limit` from 1 to 20 (default 5).
+`social-data-package` or `signaling`); history also accepts `limit` from 1 to 20 (default 5).
 Only configured targets are queried. The root helper makes fixed GET requests to
 Vercel and Render; callers cannot supply URLs, methods or credentials.
 
@@ -58,6 +58,13 @@ Do not paste tokens into chat, command arguments, logs or Terraform.
       "provider": "render",
       "serviceId": "srv_REPLACE",
       "gitRepository": "example-org/parser"
+    },
+    {
+      "repository": "signaling",
+      "provider": "render",
+      "serviceId": "srv_REPLACE",
+      "hostname": "signaling.staging.example.com",
+      "gitRepository": "example-org/signaling"
     }
   ]
 }
@@ -65,7 +72,7 @@ Do not paste tokens into chat, command arguments, logs or Terraform.
 
 `teamId` is optional for personal Vercel projects. Render's `hostname` is optional
 for internal services. Tokens are required only for providers in `targets`.
-There can be at most four targets, one per repository. Unknown fields fail closed.
+There can be at most five targets, one per repository. Unknown fields fail closed.
 Use the actual hostname from the worker's staging runtime configuration.
 
 Publish using the existing Mac credential tool:
