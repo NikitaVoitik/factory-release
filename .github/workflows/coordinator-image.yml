@@ -81,7 +81,8 @@ jobs:
   # the existing container check remains the independent aggregate merge gate.
   publish:
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.repository == 'example-org/factory'
-    runs-on: ubuntu-latest
+    # Keep publication on the known-working runner; ubuntu-latest moved to Docker 29.
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
