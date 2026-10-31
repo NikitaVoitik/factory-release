@@ -8,7 +8,7 @@ This is a factory-maintained synthesis, not an official upstream skill. It parap
 | Partitions, boundaries, decision tables, transitions | [ISTQB CTFL v4.0.1][istqb], §§4.2.1–4.2.4 | Standard test-design techniques; feasible combinations and justified reductions rather than an exhaustive method quota |
 | Privilege/request reasoning and server-side checks | [OWASP WSTG v4.2, WSTG-ATHZ-02][owasp] | Different-privilege and identity checks at protected requests; GUI restrictions alone are insufficient |
 | Counterexample review | [Superpowers `writing-good-tests`][counterexamples] | Name the incorrect behavior a test would catch; challenge self-confirming coverage |
-| Compact steps, completion criteria, conditional reference | Local `writing-for-agents` authoring guidance | General method stays in the skill; authorization detail is loaded on the branch that needs it |
+| Compact steps | Local `writing-for-agents` authoring guidance | The method and its authorization cases stay short enough to read in one pass |
 | Change-impact trace, oracle distinction, scenario-to-model mapping | Factory synthesis | Bridge task facts and changed boundaries to the standard techniques; do not treat implementation as the sole source of expected behavior |
 | Persistent authority across entitlement changes | Factory application of state-transition testing and OWASP privilege testing | Exercise the same credential before/after a controlling-state change; not a claimed verbatim OWASP entitlement procedure |
 | Availability, isolation, cleanup, evidence, result reconciliation | Factory integration | Fit the plan to the invocation while retaining unavailable obligations; permissions and verdict/publication rules remain with the runner |

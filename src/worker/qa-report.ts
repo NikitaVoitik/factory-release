@@ -20,29 +20,46 @@ const EVIDENCE_PATH = v.pipe(
   ),
 );
 
+// Reports recorded before checks were simplified may still carry a method.
 const VERIFICATION_METHOD = v.picklist(["browser", "http", "command"]);
 
-const CHECK_STARTED_SCHEMA = v.strictObject({
-  event: v.literal("check_started"),
+// One event per check. The check tool assigns the ID and both times: a check
+// covers everything captured since the previous check was recorded.
+const CHECK_RECORDED_SCHEMA = v.strictObject({
+  event: v.literal("check_recorded"),
   checkId: REQUIRED_TEXT,
+  startedAt: ISO_TIMESTAMP,
   recordedAt: ISO_TIMESTAMP,
   name: REQUIRED_TEXT,
   expected: REQUIRED_TEXT,
-  method: v.optional(VERIFICATION_METHOD),
-});
-
-const CHECK_COMPLETED_SCHEMA = v.strictObject({
-  event: v.literal("check_completed"),
-  checkId: REQUIRED_TEXT,
-  recordedAt: ISO_TIMESTAMP,
   status: v.picklist(["passed", "failed", "blocked"]),
   observed: REQUIRED_TEXT,
   evidence: v.optional(v.array(EVIDENCE_PATH), []),
+  // A retry replaces the named earlier check when the outcome is decided.
+  retryOf: v.optional(REQUIRED_TEXT),
 });
 
+// The check tool also journals each API request it made for the agent, so an
+// attached request log can be verified against what Factory actually wrote.
+const API_REQUEST_RECORDED_SCHEMA = v.strictObject({
+  event: v.literal("api_request_recorded"),
+  requestId: REQUIRED_TEXT,
+  file: EVIDENCE_PATH,
+  sha256: v.pipe(v.string(), v.regex(/^[a-f\d]{64}$/u)),
+  startedAt: ISO_TIMESTAMP,
+  finishedAt: ISO_TIMESTAMP,
+  method: REQUIRED_TEXT,
+  url: REQUIRED_TEXT,
+  status: v.nullable(v.pipe(v.number(), v.integer())),
+});
+
+export const QA_CHECK_RECORDED_SCHEMA = CHECK_RECORDED_SCHEMA;
+
+export const QA_API_REQUEST_RECORDED_SCHEMA = API_REQUEST_RECORDED_SCHEMA;
+
 export const QA_CHECK_EVENT_SCHEMA = v.variant("event", [
-  CHECK_STARTED_SCHEMA,
-  CHECK_COMPLETED_SCHEMA,
+  CHECK_RECORDED_SCHEMA,
+  API_REQUEST_RECORDED_SCHEMA,
 ]);
 
 export const QA_REPOSITORY_REVISION_SCHEMA = v.strictObject({
@@ -163,24 +180,34 @@ export type QaAgentReport = v.InferOutput<typeof QA_AGENT_REPORT_SCHEMA>;
 
 export type QaReport = v.InferOutput<typeof QA_REPORT_SCHEMA>;
 
-type QaCheckEvent = v.InferOutput<typeof QA_CHECK_EVENT_SCHEMA>;
+// The agent's final reply carries only its summary; Factory decides the outcome.
+// Replies in the earlier verdict format are accepted and their outcome ignored.
+const QA_REPLY_SCHEMA = v.object({ summary: REQUIRED_TEXT });
 
-export function parseQaFinalVerdict(output: string | null): QaFinalVerdict | null {
-  if (output === null) {
+const REPLY_TEXT_LIMIT = 4000;
+
+export function parseQaReplySummary(output: string | null): string | null {
+  const text = output?.trim();
+
+  if (!text) {
     return null;
   }
 
   try {
-    const decoded = v.safeParse(QA_FINAL_VERDICT_SCHEMA, JSON.parse(output));
+    const decoded = v.safeParse(QA_REPLY_SCHEMA, JSON.parse(text));
 
-    return decoded.success ? decoded.output : null;
+    if (decoded.success) {
+      return decoded.output.summary;
+    }
   } catch {
-    return null;
+    // Plain prose still summarizes the run.
   }
+
+  return text.length > REPLY_TEXT_LIMIT ? `${text.slice(0, REPLY_TEXT_LIMIT)}…` : text;
 }
 
 export function assembleQaReport(
-  verdict: QaFinalVerdict | null,
+  summary: string | null,
   serializedJournal: string | null,
   repositories: readonly QaRepositoryRevision[] = [],
 ): QaAgentReport {
@@ -188,88 +215,53 @@ export function assembleQaReport(
 
   if (diagnostics.length > 0) {
     return blockedReport(
-      verdict?.summary ?? "QA produced an invalid journal.",
-      `QA produced an invalid journal; valid checks are retained for investigation. ${diagnostics.join("; ")}`,
+      summary ?? "QA produced an invalid check journal.",
+      `QA produced an invalid check journal; valid checks are retained for investigation. ${diagnostics.join("; ")}`,
       checks,
       repositories,
     );
   }
 
-  if (!verdict) {
+  if (!summary) {
     return blockedReport(
-      "QA agent did not return a valid final verdict.",
-      "The QA agent did not return a valid final verdict.",
+      "The QA agent did not finish with a reply.",
+      "The QA agent did not finish with a reply.",
       checks,
       repositories,
     );
   }
 
   if (checks.length === 0) {
-    return blockedReport(
-      verdict.summary,
-      "The QA agent did not report any checks.",
-      checks,
-      repositories,
-    );
+    return blockedReport(summary, "QA recorded no checks.", checks, repositories);
   }
 
-  if (checks.some((check) => check.completedAt === null)) {
-    return blockedReport(
-      verdict.summary,
-      "The QA agent did not complete every started check.",
-      checks,
-      repositories,
-    );
-  }
-
-  if (verdict.outcome === "passed" && !checksSupportPassedVerdict(checks)) {
-    return blockedReport(
-      verdict.summary,
-      "The final verdict conflicts with the reported check results.",
-      checks,
-      repositories,
-    );
-  }
-
-  if (verdict.outcome === "failed" && !checks.some((check) => check.status === "failed")) {
-    return blockedReport(
-      verdict.summary,
-      "The failed verdict has no failed check.",
-      checks,
-      repositories,
-    );
-  }
-
-  if (verdict.outcome === "blocked" && !verdict.blockingReason) {
-    return blockedReport(
-      verdict.summary,
-      "The blocked verdict has no blocking reason.",
-      checks,
-      repositories,
-    );
-  }
-
-  if (verdict.outcome === "failed" && verdict.blockingReason) {
-    // A confirmed product failure stands even when other checks were blocked;
-    // those checks keep their own reasons.
+  if (checks.some((check) => check.status === "failed")) {
     return v.parse(QA_AGENT_REPORT_SCHEMA, {
-      ...verdict,
+      outcome: "failed",
+      summary,
       blockingReason: null,
       checks,
       repositories,
     });
   }
 
-  if (verdict.outcome !== "blocked" && verdict.blockingReason) {
+  if (!checks.some((check) => check.status === "passed")) {
     return blockedReport(
-      verdict.summary,
-      "A non-blocked verdict included a blocking reason.",
+      summary,
+      `No check passed. Blocked: ${checks.map((check) => `${check.name} — ${check.observed}`).join("; ")}`,
       checks,
       repositories,
     );
   }
 
-  return v.parse(QA_AGENT_REPORT_SCHEMA, { ...verdict, checks, repositories });
+  // Blocked checks remain listed as not verified next to the passed ones.
+  return v.parse(QA_AGENT_REPORT_SCHEMA, {
+    outcome: "passed",
+    summary,
+    blockingReason: null,
+    checks,
+    repositories,
+  });
 }
 
 export function parseQaAgentReport(serialized: string): QaAgentReport {
@@ -288,118 +280,72 @@ export function createBlockedQaReport(
 }
 
 function parseQaCheckJournal(serializedJournal: string | null) {
-  if (!serializedJournal?.trim()) {
-    return { checks: [], diagnostics: [] };
-  }
-
-  const seen = new Set<string>();
-  const invalidCheckIds = new Set<string>();
+  const checks = new Map<string, QaCheck>();
   const diagnostics: string[] = [];
+  const seen = new Set<string>();
 
-  const checks = new Map<
-    string,
-    {
-      readonly checkId: string;
-      readonly name: string;
-      readonly expected: string;
-      readonly method?: QaCheck["method"];
-      readonly startedAt: string;
-      completed?: Extract<QaCheckEvent, { readonly event: "check_completed" }>;
-    }
-  >();
-
-  for (const [index, line] of serializedJournal.split("\n").entries()) {
+  for (const [index, line] of (serializedJournal ?? "").split("\n").entries()) {
     if (!line.trim()) {
       continue;
     }
 
     const location = `${QA_CHECK_JOURNAL_FILENAME} line ${index + 1}`;
-    const decoded = v.safeParse(v.pipe(v.string(), v.parseJson()), line);
+    const decoded = v.safeParse(v.pipe(v.string(), v.parseJson(), QA_CHECK_EVENT_SCHEMA), line);
 
     if (!decoded.success) {
-      diagnostics.push(`${location}: invalid JSON`);
+      diagnostics.push(`${location}: invalid check`);
       continue;
     }
 
-    const parsed = v.safeParse(QA_CHECK_EVENT_SCHEMA, decoded.output);
+    const event = decoded.output;
 
-    if (!parsed.success) {
-      diagnostics.push(`${location}: invalid event schema`);
+    if (event.event === "api_request_recorded") {
       continue;
     }
 
-    const event = parsed.output;
-    const eventKey = JSON.stringify(event);
-
-    if (seen.has(eventKey) || invalidCheckIds.has(event.checkId)) {
+    if (seen.has(event.checkId)) {
+      diagnostics.push(`${location}: check ${event.checkId} was recorded more than once`);
       continue;
     }
 
-    seen.add(eventKey);
-    const started = checks.get(event.checkId);
+    seen.add(event.checkId);
 
-    const conflict =
-      event.event === "check_started"
-        ? started && "was started more than once"
-        : !started
-          ? "completed before it started"
-          : started.completed && "was completed more than once";
+    const check: QaCheck = {
+      checkId: event.checkId,
+      name: event.name,
+      status: event.status,
+      expected: event.expected,
+      observed: event.observed,
+      evidence: event.evidence,
+      startedAt: event.startedAt,
+      completedAt: event.recordedAt,
+    };
 
-    if (conflict) {
-      diagnostics.push(`${location}: QA check ${event.checkId} ${conflict}; check invalidated`);
-      // Neither first-wins nor last-wins is authoritative. Keep independent
-      // checks, but never let later events rehabilitate this ambiguous check ID.
-      invalidCheckIds.add(event.checkId);
-      checks.delete(event.checkId);
+    if (event.retryOf === undefined) {
+      checks.set(check.checkId, check);
       continue;
     }
 
-    if (event.event === "check_started") {
-      checks.set(event.checkId, {
-        checkId: event.checkId,
-        name: event.name,
-        expected: event.expected,
-        method: event.method,
-        startedAt: event.recordedAt,
-      });
+    // The earlier attempt stays in the report inside its retry, so a retried
+    // failure is still visible but only the latest attempt decides the outcome.
+    const earlier = checks.get(event.retryOf);
+
+    if (!earlier) {
+      diagnostics.push(
+        `${location}: check ${event.checkId} retries unknown or already retried check ${event.retryOf}`,
+      );
       continue;
     }
 
-    if (started) {
-      started.completed = event;
-    }
+    checks.delete(earlier.checkId);
+    checks.set(check.checkId, {
+      ...check,
+      observed: `${check.observed}\n\nRetry of check ${earlier.checkId} (${earlier.name}), which was ${earlier.status}: ${earlier.observed}`,
+      evidence: [...new Set([...earlier.evidence, ...check.evidence])],
+    });
   }
 
-  const retainedChecks: QaCheck[] = [...checks.values()].map((check) =>
-    check.completed
-      ? {
-          checkId: check.checkId,
-          name: check.name,
-          method: check.method,
-          status: check.completed.status,
-          expected: check.expected,
-          observed: check.completed.observed,
-          evidence: check.completed.evidence,
-          startedAt: check.startedAt,
-          completedAt:
-            Date.parse(check.completed.recordedAt) < Date.parse(check.startedAt)
-              ? check.startedAt
-              : check.completed.recordedAt,
-        }
-      : {
-          checkId: check.checkId,
-          name: check.name,
-          method: check.method,
-          status: "blocked",
-          expected: check.expected,
-          observed: "The check started but did not complete.",
-          evidence: [],
-          startedAt: check.startedAt,
-          completedAt: null,
-        },
-  );
-
-  return { checks: retainedChecks, diagnostics };
+  return { checks: [...checks.values()], diagnostics };
 }
 
 function blockedReport(

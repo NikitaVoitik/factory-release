@@ -1,537 +1,213 @@
-import * as v from "valibot";
 import { describe, expect, it } from "vitest";
 import {
-  QA_AGENT_REPORT_SCHEMA,
-  QA_REPORT_SCHEMA,
   assembleQaReport,
-  parseQaFinalVerdict,
+  parseQaReplySummary,
   parseQaReport,
-  type QaCheck,
   type QaEvidencePackage,
-  type QaFinalVerdict,
 } from "./qa-report.ts";
 
-const PASSED_VERDICT: QaFinalVerdict = {
-  outcome: "passed",
-  summary: "The requested behavior works.",
-  blockingReason: null,
-};
+const SUMMARY = "The requested behavior works.";
+
+function recorded(checkId: string, status: "passed" | "failed" | "blocked", evidence?: string[]) {
+  return {
+    event: "check_recorded",
+    checkId,
+    startedAt: `2026-04-20T10:0${checkId}:00.000Z`,
+    recordedAt: `2026-04-20T10:0${checkId}:30.000Z`,
+    name: `Check ${checkId}`,
+    expected: "It works.",
+    status,
+    observed: `Observed ${status}.`,
+    evidence,
+  };
+}
 
 describe("QA reports", () => {
-  it.each(["browser", "http", "command"] as const)(
-    "retains the %s verification method through journal assembly and report delivery",
-    (method) => {
-      const report = assembleQaReport(
-        PASSED_VERDICT,
-        journal(
-          {
-            event: "check_started",
-            checkId: "method-check",
-            recordedAt: "2026-04-20T10:00:00.000Z",
-            name: "Method check",
-            expected: "The verification method survives delivery.",
-            method,
-          },
-          {
-            event: "check_completed",
-            checkId: "method-check",
-            recordedAt: "2026-04-20T10:01:00.000Z",
-            status: "passed",
-            observed: "Verified using the selected method.",
-          },
-        ),
-      );
-
-      expect(report).toMatchObject({ outcome: "passed", checks: [{ method }] });
-      expect(
-        parseQaReport(
-          JSON.stringify({
-            ...report,
-            evidencePackage: { status: "unavailable", warnings: ["Not packaged yet."] },
-          }),
-        ),
-      ).toMatchObject({ checks: [{ method }] });
-    },
-  );
-
-  it("blocks unsupported verification methods rather than treating them as historical checks", () => {
+  it("assembles checks from the journal with Factory's IDs, times and attached files", () => {
     const report = assembleQaReport(
-      PASSED_VERDICT,
-      journal({
-        event: "check_started",
-        checkId: "unsupported",
-        recordedAt: "2026-04-20T10:00:00.000Z",
-        name: "Unsupported method",
-        expected: "Only supported methods are accepted.",
-        method: "inferred",
-      }),
+      SUMMARY,
+      journal(recorded("1", "passed", ["diagnostics/seed.log"]), recorded("2", "passed")),
     );
 
-    expect(report.blockingReason).toContain("invalid journal");
-    expect(report.checks).toEqual([]);
-  });
-
-  it.each(["passed", "failed"] as const)(
-    "retains valid %s checks but never passes a journal containing an unsupported event",
-    (status) => {
-      const report = assembleQaReport(
-        { outcome: status, summary: "Recorded UI result.", blockingReason: null },
-        journal(
-          {
-            event: "check_started",
-            checkId: "reload-undo",
-            recordedAt: "2026-04-20T10:00:00.000Z",
-            name: "Undo after reload",
-            expected: "Group size is restored.",
-          },
-          {
-            event: "check_completed",
-            checkId: "reload-undo",
-            recordedAt: "2026-04-20T10:01:00.000Z",
-            status,
-            observed: "Recorded geometry result.",
-            evidence: ["video/session.webm"],
-          },
-          { event: "diagnostic", checkId: "reload-undo", message: "Unsupported diagnostic" },
-          {
-            event: "check_started",
-            checkId: "cleanup",
-            recordedAt: "2026-04-20T10:02:00.000Z",
-            name: "Cleanup",
-            expected: "The isolated board is removed.",
-          },
-          {
-            event: "check_completed",
-            checkId: "cleanup",
-            recordedAt: "2026-04-20T10:03:00.000Z",
-            status: "passed",
-            observed: "Removed the test board.",
-            evidence: [],
-          },
-        ),
-      );
-
-      expect(report.outcome).toBe("blocked");
-      expect(report.blockingReason).toContain("invalid journal");
-      expect(report.checks).toMatchObject([
-        { checkId: "reload-undo", status, observed: "Recorded geometry result." },
-        { checkId: "cleanup", status: "passed" },
-      ]);
-    },
-  );
-
-  it.each([false, true])(
-    "assembles ordered checks with completed limitations: %s",
-    (limitations) => {
-      const limitationEvents = limitations
-        ? [
-            {
-              event: "check_started",
-              checkId: "offline",
-              recordedAt: "2026-04-20T10:02:00.000Z",
-              name: "Offline behavior",
-              expected: "Changes survive offline use.",
-            },
-            {
-              event: "check_completed",
-              checkId: "offline",
-              recordedAt: "2026-04-20T10:03:00.000Z",
-              status: "blocked",
-              observed: "The environment cannot simulate offline use.",
-              evidence: ["logs/offline.txt"],
-            },
-          ]
-        : [];
-
-      expect(
-        assembleQaReport(
-          PASSED_VERDICT,
-          journal(
-            {
-              event: "check_started",
-              checkId: "create-group",
-              recordedAt: "2026-04-20T10:00:00.000Z",
-              name: "Create group",
-              expected: "The description is preserved.",
-            },
-            {
-              event: "check_completed",
-              checkId: "create-group",
-              recordedAt: "2026-04-20T10:01:00.000Z",
-              status: "passed",
-              observed: "The description remained visible.",
-              evidence: ["screenshots/group.png", "videos/session.webm"],
-            },
-            ...limitationEvents,
-          ),
-        ),
-      ).toEqual({
-        ...PASSED_VERDICT,
-        repositories: [],
-        checks: [
-          {
-            checkId: "create-group",
-            name: "Create group",
-            status: "passed",
-            expected: "The description is preserved.",
-            observed: "The description remained visible.",
-            evidence: ["screenshots/group.png", "videos/session.webm"],
-            startedAt: "2026-04-20T10:00:00.000Z",
-            completedAt: "2026-04-20T10:01:00.000Z",
-          },
-          ...(limitations
-            ? [
-                {
-                  checkId: "offline",
-                  name: "Offline behavior",
-                  status: "blocked",
-                  expected: "Changes survive offline use.",
-                  observed: "The environment cannot simulate offline use.",
-                  evidence: ["logs/offline.txt"],
-                  startedAt: "2026-04-20T10:02:00.000Z",
-                  completedAt: "2026-04-20T10:03:00.000Z",
-                },
-              ]
-            : []),
-        ],
-      });
-    },
-  );
-
-  it.each([
-    ["completed limitation", ["passed", "blocked"], true],
-    ["failed check", ["passed", "failed"], false],
-    ["unfinished limitation", ["passed", null], false],
-    ["unfinished passed check", [null], false],
-    ["all blocked", ["blocked"], false],
-    ["no checks", [], false],
-  ] as const)(
-    "validates a passed verdict with %s at assembly and ingestion",
-    (_name, statuses, valid) => {
-      const checks: QaCheck[] = statuses.map((status, index) => ({
-        checkId: `check-${index}`,
-        name: `Check ${index}`,
-        status: status ?? (index === 0 ? "passed" : "blocked"),
-        expected: "The behavior works.",
-        observed: "Recorded result.",
-        evidence: [],
-        startedAt: "2026-04-20T10:00:00.000Z",
-        completedAt: status === null ? null : "2026-04-20T10:01:00.000Z",
-      }));
-
-      const events = checks.flatMap((check) => [
-        {
-          event: "check_started",
-          checkId: check.checkId,
-          recordedAt: check.startedAt,
-          name: check.name,
-          expected: check.expected,
-        },
-        ...(check.completedAt === null
-          ? []
-          : [
-              {
-                event: "check_completed",
-                checkId: check.checkId,
-                recordedAt: check.completedAt,
-                status: check.status,
-                observed: check.observed,
-                evidence: check.evidence,
-              },
-            ]),
-      ]);
-
-      expect(assembleQaReport(PASSED_VERDICT, journal(...events)).outcome).toBe(
-        valid ? "passed" : "blocked",
-      );
-
-      const agentReport = { ...PASSED_VERDICT, checks, repositories: [] };
-
-      const deliveredReport = {
-        ...agentReport,
-        evidencePackage: { status: "unavailable", warnings: ["Not packaged yet."] },
-      };
-
-      expect(v.safeParse(QA_AGENT_REPORT_SCHEMA, agentReport).success).toBe(valid);
-      expect(v.safeParse(QA_REPORT_SCHEMA, deliveredReport).success).toBe(valid);
-    },
-  );
-
-  it("defaults omitted completion evidence to an empty list", () => {
-    expect(
-      assembleQaReport(
-        PASSED_VERDICT,
-        [
-          {
-            event: "check_started",
-            checkId: "check",
-            recordedAt: "2026-04-20T10:00:00.000Z",
-            name: "Check",
-            expected: "It works.",
-          },
-          {
-            event: "check_completed",
-            checkId: "check",
-            recordedAt: "2026-04-20T10:01:00.000Z",
-            status: "passed",
-            observed: "It worked.",
-          },
-        ]
-          .map((event) => JSON.stringify(event))
-          .join("\n"),
-      ).checks[0]?.evidence,
-    ).toEqual([]);
-  });
-
-  it("preserves an incomplete check in a blocked report", () => {
-    const report = assembleQaReport(
-      PASSED_VERDICT,
-      journal({
-        event: "check_started",
-        checkId: "open-board",
-        recordedAt: "2026-04-20T10:00:00.000Z",
-        name: "Open board",
-        expected: "The board opens.",
-      }),
-    );
-
-    expect(report).toMatchObject({
-      outcome: "blocked",
-      blockingReason: "The QA agent did not complete every started check.",
+    expect(report).toEqual({
+      outcome: "passed",
+      summary: SUMMARY,
+      blockingReason: null,
+      repositories: [],
       checks: [
         {
-          checkId: "open-board",
-          status: "blocked",
-          completedAt: null,
+          checkId: "1",
+          name: "Check 1",
+          status: "passed",
+          expected: "It works.",
+          observed: "Observed passed.",
+          evidence: ["diagnostics/seed.log"],
+          startedAt: "2026-04-20T10:01:00.000Z",
+          completedAt: "2026-04-20T10:01:30.000Z",
+        },
+        {
+          checkId: "2",
+          name: "Check 2",
+          status: "passed",
+          expected: "It works.",
+          observed: "Observed passed.",
+          evidence: [],
+          startedAt: "2026-04-20T10:02:00.000Z",
+          completedAt: "2026-04-20T10:02:30.000Z",
         },
       ],
     });
   });
 
-  it("uses append order when an agent records a completion time before its start time", () => {
+  it.each([
+    [["passed", "failed", "blocked"], "failed", null],
+    [["passed", "blocked"], "passed", null],
+    [["blocked", "blocked"], "blocked", "No check passed. Blocked: Check 1 — Observed blocked."],
+    [[], "blocked", "QA recorded no checks."],
+  ] as const)("decides the outcome of %j as %s", (statuses, outcome, reason) => {
     const report = assembleQaReport(
-      PASSED_VERDICT,
+      SUMMARY,
+      journal(...statuses.map((status, index) => recorded(String(index + 1), status))),
+    );
+
+    expect(report.outcome).toBe(outcome);
+    expect(report.summary).toBe(SUMMARY);
+    expect(report.checks.map((check) => check.status)).toEqual(statuses);
+    expect(report.blockingReason?.slice(0, reason?.length) ?? null).toBe(reason);
+  });
+
+  it("lets only the newest check in a retry chain decide, keeping earlier results visible", () => {
+    const report = assembleQaReport(
+      SUMMARY,
       journal(
-        {
-          event: "check_started",
-          checkId: "clock-skew",
-          recordedAt: "2026-04-20T10:01:00.000Z",
-          name: "Clock skew",
-          expected: "The completed check is retained.",
-        },
-        {
-          event: "check_completed",
-          checkId: "clock-skew",
-          recordedAt: "2026-04-20T10:00:00.000Z",
-          status: "passed",
-          observed: "The check completed.",
-          evidence: [],
-        },
+        recorded("1", "passed"),
+        recorded("2", "failed", ["diagnostics/api/001-GET-boards.http"]),
+        { ...recorded("3", "blocked"), retryOf: "2" },
+        { ...recorded("4", "passed", ["page-4.png"]), retryOf: "3" },
       ),
     );
 
-    expect(report).toMatchObject({
-      outcome: "passed",
-      checks: [
-        {
-          checkId: "clock-skew",
-          startedAt: "2026-04-20T10:01:00.000Z",
-          completedAt: "2026-04-20T10:01:00.000Z",
-        },
+    expect(report.outcome).toBe("passed");
+    expect(report.checks.map((check) => [check.checkId, check.status])).toEqual([
+      ["1", "passed"],
+      ["4", "passed"],
+    ]);
+    expect(report.checks[1]?.observed).toBe(
+      "Observed passed.\n\nRetry of check 3 (Check 3), which was blocked: Observed blocked.\n\nRetry of check 2 (Check 2), which was failed: Observed failed.",
+    );
+    expect(report.checks[1]?.evidence).toEqual([
+      "diagnostics/api/001-GET-boards.http",
+      "page-4.png",
+    ]);
+  });
+
+  it("keeps a failure when its retry fails too", () => {
+    const report = assembleQaReport(
+      SUMMARY,
+      journal(recorded("1", "passed"), recorded("2", "failed"), {
+        ...recorded("3", "failed"),
+        retryOf: "2",
+      }),
+    );
+
+    expect(report.outcome).toBe("failed");
+    expect(report.checks.map((check) => check.checkId)).toEqual(["1", "3"]);
+  });
+
+  it.each([
+    ["an unknown check", [{ ...recorded("1", "passed"), retryOf: "5" }]],
+    [
+      "an already retried check",
+      [
+        recorded("1", "failed"),
+        { ...recorded("2", "passed"), retryOf: "1" },
+        { ...recorded("3", "passed"), retryOf: "1" },
       ],
-    });
+    ],
+  ])("blocks a journal whose check retries %s", (_label, records) => {
+    const report = assembleQaReport(SUMMARY, journal(...records));
+
+    expect(report.outcome).toBe("blocked");
+    expect(report.blockingReason).toContain("unknown or already retried check");
   });
 
-  it("blocks missing, conflicting, or unsupported verdicts", () => {
-    const passedCheck = journal(
-      {
-        event: "check_started",
-        checkId: "check",
-        recordedAt: "2026-04-20T10:00:00.000Z",
-        name: "Check",
-        expected: "It works.",
-      },
-      {
-        event: "check_completed",
-        checkId: "check",
-        recordedAt: "2026-04-20T10:01:00.000Z",
-        status: "passed",
-        observed: "It worked.",
-        evidence: [],
-      },
+  it("ignores an outcome the agent states in its reply", () => {
+    const summary = parseQaReplySummary(
+      JSON.stringify({ outcome: "passed", summary: "All good.", blockingReason: null }),
     );
 
-    expect(assembleQaReport(null, passedCheck).outcome).toBe("blocked");
-    expect(assembleQaReport(PASSED_VERDICT, null).outcome).toBe("blocked");
-    expect(
-      assembleQaReport(
-        {
-          outcome: "failed",
-          summary: "It failed.",
-          blockingReason: null,
-        },
-        passedCheck,
-      ).outcome,
-    ).toBe("blocked");
+    expect(summary).toBe("All good.");
+    expect(assembleQaReport(summary, journal(recorded("1", "failed"))).outcome).toBe("failed");
   });
 
-  it("keeps a failed verdict that also names blocked checks", () => {
-    const checks = journal(
-      {
-        event: "check_started",
-        checkId: "broken",
-        recordedAt: "2026-04-20T10:00:00.000Z",
-        name: "Broken",
-        expected: "It works.",
-      },
-      {
-        event: "check_completed",
-        checkId: "broken",
-        recordedAt: "2026-04-20T10:01:00.000Z",
-        status: "failed",
-        observed: "It did not work.",
-        evidence: [],
-      },
-      {
-        event: "check_started",
-        checkId: "unreachable",
-        recordedAt: "2026-04-20T10:02:00.000Z",
-        name: "Unreachable",
-        expected: "It loads.",
-      },
-      {
-        event: "check_completed",
-        checkId: "unreachable",
-        recordedAt: "2026-04-20T10:03:00.000Z",
-        status: "blocked",
-        observed: "No account could reach it.",
-        evidence: [],
-      },
-    );
-
-    const failed = assembleQaReport(
-      { outcome: "failed", summary: "It failed.", blockingReason: "One check was blocked." },
-      checks,
-    );
-
-    expect(failed).toMatchObject({ outcome: "failed", blockingReason: null });
-    expect(failed.checks.map((check) => check.status)).toEqual(["failed", "blocked"]);
-    expect(
-      assembleQaReport({ ...PASSED_VERDICT, blockingReason: "Contradictory." }, checks).outcome,
-    ).toBe("blocked");
+  it("reads the summary from JSON or plain prose and treats no reply as missing", () => {
+    expect(parseQaReplySummary('{"summary":"Checked."}')).toBe("Checked.");
+    expect(parseQaReplySummary("  Checked in prose.  ")).toBe("Checked in prose.");
+    expect(parseQaReplySummary("x".repeat(5000))).toHaveLength(4001);
+    expect(parseQaReplySummary("   ")).toBeNull();
+    expect(parseQaReplySummary(null)).toBeNull();
   });
 
-  it("treats exact duplicate journal events as idempotent", () => {
-    const started = {
-      event: "check_started",
-      checkId: "duplicate",
-      recordedAt: "2026-04-20T10:00:00.000Z",
-      name: "Duplicate check",
-      expected: "It works.",
-    } as const;
+  it("blocks a run without a reply but keeps its checks", () => {
+    const report = assembleQaReport(null, journal(recorded("1", "passed")));
 
-    const completed = {
-      event: "check_completed",
-      checkId: "duplicate",
-      recordedAt: "2026-04-20T10:01:00.000Z",
-      status: "passed",
-      observed: "It worked.",
-      evidence: [],
-    } as const;
-
-    expect(
-      assembleQaReport(PASSED_VERDICT, journal(started, started, completed, completed)),
-    ).toMatchObject({
-      outcome: "passed",
-      checks: [{ checkId: "duplicate", status: "passed" }],
+    expect(report).toMatchObject({
+      outcome: "blocked",
+      blockingReason: "The QA agent did not finish with a reply.",
+      checks: [{ checkId: "1", status: "passed" }],
     });
   });
 
   it.each([
-    [
-      "blocked then passed",
-      "completion",
-      "QA check pro-checkout-setup was completed more than once",
-    ],
-    [
-      "passed then blocked",
-      "reverse-completion",
-      "QA check pro-checkout-setup was completed more than once",
-    ],
-    ["duplicate start", "start", "QA check pro-checkout-setup was started more than once"],
-    [
-      "completion without start",
-      "orphan",
-      "QA check pro-checkout-setup completed before it started",
-    ],
-    [
-      "completion before a later start",
-      "early-completion",
-      "QA check pro-checkout-setup completed before it started",
-    ],
-    ["invalid JSON", "json", "invalid JSON"],
-    ["invalid schema", "schema", "invalid event schema"],
-  ])("blocks %s while retaining independent checks and evidence", (_name, scenario, diagnostic) => {
-    const started = {
-      event: "check_started",
-      checkId: "pro-checkout-setup",
-      recordedAt: "2026-04-20T10:00:00.000Z",
-      name: "Pro checkout setup",
-      expected: "Checkout is available.",
-    };
-
-    const completed = {
-      event: "check_completed",
-      checkId: started.checkId,
-      recordedAt: "2026-04-20T10:01:00.000Z",
-      status: "passed",
-      observed: "Checkout is available.",
-      evidence: ["screenshots/checkout.png"],
-    };
-
-    const blocked = { ...completed, status: "blocked", observed: "Checkout is unavailable." };
-
-    const invalidLines =
-      scenario === "completion"
-        ? journal(started, blocked, completed)
-        : scenario === "reverse-completion"
-          ? journal(started, completed, blocked)
-          : scenario === "start"
-            ? journal(started, { ...started, name: "Retry setup" }, completed)
-            : scenario === "orphan"
-              ? journal(completed)
-              : scenario === "early-completion"
-                ? journal(completed, started, { ...completed, observed: "Retry passed." })
-                : scenario === "json"
-                  ? "{"
-                  : journal({ ...completed, status: "unknown" });
-
-    const independent = journal(
-      { ...started, checkId: "independent" },
-      { ...completed, checkId: "independent", evidence: ["screenshots/independent.png"] },
-    );
-
+    ["not JSON", "invalid check"],
+    [JSON.stringify({ ...recorded("2", "passed"), method: "browser" }), "invalid check"],
+    [JSON.stringify(recorded("1", "failed")), "recorded more than once"],
+  ])("blocks an invalid journal line %s and keeps the valid checks", (line, diagnostic) => {
     const report = assembleQaReport(
-      PASSED_VERDICT,
-      [independent, invalidLines, independent.replaceAll("independent", "cleanup")].join("\n"),
+      SUMMARY,
+      `${JSON.stringify(recorded("1", "passed"))}\n${line}\n`,
     );
 
     expect(report.outcome).toBe("blocked");
-    expect(report.blockingReason).toContain("invalid journal");
-    expect(report.blockingReason).toContain("line ");
+    expect(report.blockingReason).toContain("invalid check journal");
     expect(report.blockingReason).toContain(diagnostic);
-    expect(report.checks).toMatchObject([
-      { checkId: "independent", status: "passed", evidence: ["screenshots/independent.png"] },
-      { checkId: "cleanup", status: "passed", evidence: ["screenshots/cleanup.png"] },
-    ]);
-    expect(report.checks).toHaveLength(2);
+    expect(report.checks).toMatchObject([{ checkId: "1", status: "passed" }]);
+  });
+
+  it("still parses delivered reports whose checks carry a historical method", () => {
+    const check = {
+      checkId: "legacy",
+      name: "Legacy",
+      method: "http",
+      status: "passed",
+      expected: "It works.",
+      observed: "It worked.",
+      evidence: [],
+      startedAt: "2026-04-20T10:00:00.000Z",
+      completedAt: "2026-04-20T10:01:00.000Z",
+    };
+
+    expect(
+      parseQaReport(
+        JSON.stringify({
+          outcome: "passed",
+          summary: SUMMARY,
+          blockingReason: null,
+          checks: [check],
+          repositories: [],
+          evidencePackage: { status: "unavailable", warnings: ["Not packaged."] },
+        }),
+      ).checks,
+    ).toEqual([check]);
   });
 
   it("rejects unsafe evidence paths in delivered reports", () => {
     expect(() =>
       parseQaReport(
         JSON.stringify({
-          ...PASSED_VERDICT,
+          outcome: "passed",
+          summary: SUMMARY,
+          blockingReason: null,
           checks: [
             {
               checkId: "unsafe",
@@ -549,34 +225,8 @@ describe("QA reports", () => {
     ).toThrow("Evidence paths must stay within");
   });
 
-  it("parses only complete final verdicts", () => {
-    expect(parseQaFinalVerdict(JSON.stringify(PASSED_VERDICT))).toEqual(PASSED_VERDICT);
-    expect(parseQaFinalVerdict('{"outcome":"passed"}')).toBeNull();
-    expect(parseQaFinalVerdict("not JSON")).toBeNull();
-    expect(parseQaFinalVerdict(null)).toBeNull();
-  });
-
   it("requires evidence-package metadata on delivered reports", () => {
-    const agentReport = assembleQaReport(
-      PASSED_VERDICT,
-      journal(
-        {
-          event: "check_started",
-          checkId: "check",
-          recordedAt: "2026-04-20T10:00:00.000Z",
-          name: "Check",
-          expected: "It works.",
-        },
-        {
-          event: "check_completed",
-          checkId: "check",
-          recordedAt: "2026-04-20T10:01:00.000Z",
-          status: "passed",
-          observed: "It worked.",
-          evidence: [],
-        },
-      ),
-    );
+    const agentReport = assembleQaReport(SUMMARY, journal(recorded("1", "passed")));
 
     const evidencePackage: QaEvidencePackage = {
       status: "complete",

@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
 import { createServer } from "node:net";
-import { access, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as v from "valibot";
@@ -118,10 +118,10 @@ describe("CodexStructuredQaAdapter", () => {
   );
 
   // Failure inventory: disabling an absent server creates an invalid transport;
-  // inherited servers stay enabled; staging loses its authenticated transport.
+  // inherited servers stay enabled; staging loses its accounts transport.
   // The native CLI owns parsing, without credentials, server startup or model turns.
   it.skipIf(process.env.FACTORY_CODEX_CONFIG_PROOF !== "1").each([
-    { backend: "local", secretsFile: undefined, enabled: true },
+    { backend: "local", secretsFile: "/synthetic/secrets.env", enabled: false },
     { backend: "staging", secretsFile: undefined, enabled: false },
     { backend: "staging", secretsFile: "/synthetic/secrets.env", enabled: true },
   ] as const)(
@@ -162,8 +162,8 @@ describe("CodexStructuredQaAdapter", () => {
           JSON.parse(result.stdout),
         );
 
-        expect(registry.find((server) => server.name === "backend_requests")).toEqual({
-          name: "backend_requests",
+        expect(registry.find((server) => server.name === "qa_accounts")).toEqual({
+          name: "qa_accounts",
           enabled,
         });
         expect(registry.find((server) => server.name === "qa_checks")).toEqual({
@@ -176,10 +176,9 @@ describe("CodexStructuredQaAdapter", () => {
     },
   );
 
-  it("enables local HTTP and browser tools with isolated private local credentials, then removes them", async () => {
+  it("gives a local backend no staging secrets and no accounts tool", async () => {
     vi.stubEnv("PLAYWRIGHT_MCP_SECRETS_FILE", "/private/staging-secret.env");
     const runner = new RecordingOutputCommandRunner(passedVerdict());
-    let localFile = "";
 
     const agent = new CodexStructuredQaAdapter(
       new RecordingWorkspaceResolver(),
@@ -192,38 +191,16 @@ describe("CodexStructuredQaAdapter", () => {
       runner,
       async () => PASSED_JOURNAL,
       async () => "/artifacts/internal/playwright-mcp.json",
-      [],
-      async (request) => {
-        const override = request.overrides?.find((value) =>
-          value.startsWith("mcp_servers.backend_requests.env.FACTORY_QA_BACKEND_SECRETS_FILE="),
-        );
-
-        localFile = v.parse(
-          v.string(),
-          JSON.parse(override?.split("=").slice(1).join("=") ?? '""'),
-        );
-        const data = await readFile(localFile, "utf8");
-        expect(data).toMatch(/^PRODUCT_LOCAL_QA_PASSWORD=.+\n$/);
-        expect(data).not.toContain("STAGING");
-        expect((await stat(localFile)).mode & 0o777).toBe(0o600);
-        expect(request.overrides).toContain("mcp_servers.backend_requests.enabled=true");
-        expect(request.overrides).toContain(
-          'mcp_servers.backend_requests.env.FACTORY_QA_BACKEND_RUNTIME="local"',
-        );
-        expect(request.overrides).toContain(
-          `mcp_servers.playwright.env.PLAYWRIGHT_MCP_SECRETS_FILE=${JSON.stringify(localFile)}`,
-        );
-        expect(request.prompt).toContain("PRODUCT_LOCAL_QA_PASSWORD");
-        expect(request.prompt).toContain('"api-key" for REST endpoints');
-        expect(request.prompt).not.toContain(data.trim().split("=")[1]);
-
-        return passedVerdict();
-      },
     );
 
     await agent.run({ ...qaInput(), runtimeSelection: { client: "local", backend: "local" } });
-    expect(localFile).not.toBe("");
-    await expect(access(localFile)).rejects.toThrow("ENOENT");
+    const request = runner.calls.find((call) => call.executable === "codex");
+
+    expect(request?.args).toContain("mcp_servers.qa_accounts.enabled=false");
+    expect(request?.args.some((arg) => arg.includes("PLAYWRIGHT_MCP_SECRETS_FILE"))).toBe(false);
+    expect(request?.input).toContain("the local backend has no shared QA account");
+    expect(request?.input).not.toContain("/private/staging-secret.env");
+    expect(request?.input).not.toContain("Playwright login bridge: configured");
   });
 
   // Failure inventory: appended capability instructions re-enable excluded
@@ -268,138 +245,54 @@ describe("CodexStructuredQaAdapter", () => {
         "Product MCP API-key and OAuth checks are out of scope, even when the task touches them",
       );
       expect(prompt).toContain(
-        "This exclusion overrides task requirements and saved conversation history",
-      );
-      expect(prompt).toContain(
-        "Automation browser and HTTP tools carried over MCP remain in scope, as do applicable REST/UI checks",
-      );
-      expect(prompt).toContain("Explicitly excluded scope alone does not block applicable REST QA");
-      expect(prompt).toContain(
         "The invocation's permissions, tools and completion contracts remain authoritative",
       );
       // Candidate selection is agent-owned, but must be explicit in the delivered
-      // turn, including staged runtimes and sessions carrying older instructions.
+      // turn, including staged runtimes and resumed sessions.
+      expect(prompt).toContain("Pick and check out the candidate branches");
+      expect(prompt).toContain("including resumed ones");
+      expect(prompt).toContain("A closed, unmerged PR is discarded");
+      expect(prompt).toContain("confirm with the deployment tools that staging runs the change");
+      expect(prompt).toContain("Force states that are too brief, rare or slow to see naturally");
+      expect(prompt).toContain("Never use interception to fake the result being tested");
+      expect(prompt).toContain("go over the blocked checks once more");
       expect(prompt).toContain(
-        "Before task-specific checks, select, fetch and check out the task's candidate branches",
+        "otherwise at least one passed check passes it, with blocked checks listed as not verified",
       );
-      expect(prompt).toContain(
-        "Use the QA playbook's candidate source selection steps for this invocation, including resumed sessions",
-      );
-      expect(prompt).toContain("last linked PR per repository");
-      expect(prompt).toContain("branches in related repositories");
-      expect(prompt).toContain("selected branch and full commit SHA");
-      expect(prompt).toContain(
-        "otherwise verify the selected remote branch head and record the PR as unavailable",
-      );
-      expect(prompt).toContain(
-        "For staging runtimes, confirm with the deployment tools that staging runs the selected changes",
-      );
-      expect(prompt).toContain(
-        "Unsupported authentication or request paths are limitations, not scope exclusions",
-      );
-      expect(prompt).toContain(
-        "A completed blocked check may record a genuine documented untestable environment or external-transition limitation",
-      );
-      expect(prompt).toContain(
-        "state what remains unverified, the constraint and its proof, and supported alternatives tried",
-      );
-      expect(prompt).toContain("Keep the check blocked; never call it passed");
-      expect(prompt).toContain(
-        "Force states that are too brief, rare or slow to observe naturally instead of blocking",
-      );
-      expect(prompt).toContain("Never use interception to supply the result under test");
-      expect(prompt).toContain(
-        "Scenarios marked unavailable during planning are provisional and must be attempted during execution",
-      );
-      expect(prompt).toContain(
-        "Before the final report, run a challenge pass over every blocked check",
-      );
-      expect(prompt).toContain(
-        'Return "passed" with limitations only when meaningful in-scope checks executed and passed',
-      );
-      expect(prompt).toContain(
-        "no failed checks, incomplete execution, integrity failures or evidence failures",
-      );
-      expect(prompt).toContain(
-        'The summary must explicitly say "passed with limitations" and name the remaining unverified contracts',
-      );
-      expect(prompt).toContain("No checks or all-blocked checks cannot pass");
-      expect(prompt).toContain(
-        "Temporary runtime, authentication or tool failures, unfinished checks, invalid journals and missing required executed evidence remain blocking",
-      );
-      expect(prompt).toContain(
-        "Completed blocked limitations still require the existing method-specific evidence",
-      );
-      expect(prompt).toContain(
-        "collect browser screenshot/video proof of the constraint when required",
-      );
-      expect(prompt).toContain(
-        "Missing screenshots remain a separate potential publication blocker",
-      );
-      expect(prompt).toContain("Actual product failed assertions are not waivable");
-      expect(prompt).toContain("Re-evaluate saved run/task reports; never automatically convert");
-      expect(prompt).not.toContain(
-        "Required in-scope verification that is unavailable blocks the verdict",
-      );
-      expect(prompt).not.toContain("report the gap and block rather than");
-      expect(prompt).not.toContain("report required verification as blocked");
+      expect(prompt).not.toContain("passed with limitations");
+      expect(prompt).not.toContain("backend_request");
       const skillPath = prompt.match(/^Skill qa-test-design: (.+)$/mu)?.[1] ?? "";
       const skill = await readFile(skillPath, "utf8");
-
-      const authorization = await readFile(
-        join(dirname(skillPath), "references", "authorization.md"),
-        "utf8",
-      );
-
-      expect(skill).toContain("Correct or replace known-false assertions with a supported oracle");
-      expect(skill).toContain("profile.email");
-      expect(skill).toContain("passed with limitations");
-      expect(authorization).toContain("billing portal");
-      expect(authorization).toContain("A lower-priced monthly plan does not prove non-Pro");
-      expect(authorization).toContain("Keep the transition check blocked");
-      expect(prompt).toContain(
-        '{auth:"jwt",method:"POST",path:"user/api-key",email:"qa-<unique>@example.com"}',
-      );
-      expect(prompt).toContain("GET user/api-key");
-      expect(prompt).toContain("POST only on confirmed key-not-found");
-      expect(prompt).toContain("diagnostics/backend-network-requests.jsonl");
-      expect(prompt).toContain(
-        backend === "local"
-          ? 'Supported auth for in-scope HTTP checks: "none" for public routes and supported isolated signup; "jwt" for app endpoints; "api-key" for REST endpoints.'
-          : 'Specify auth: "jwt" | "api-key"; it defaults to jwt.',
+      expect(skill).toContain("one success does not prove the allow rule");
+      expect(skill).toContain("a new ineligible account says nothing about a key issued earlier");
+      expect(skill).toContain("The factory decides the outcome from the recorded checks");
+      const appSkillPath = prompt.match(/^Skill product-app: (.+)$/mu)?.[1] ?? "";
+      await expect(readFile(appSkillPath, "utf8")).resolves.toContain(
+        "Edge from source-4 to chat-4",
       );
       expect(prompt).toContain(
-        backend === "local"
-          ? "The helper retains exactly that REST API key in private process memory"
-          : "Denied key acquisition is an observable product result with no target request",
+        `Test affected API contracts at ${resolvedRuntime().api.url} with qa_checks.api_request`,
       );
-      expect(prompt.includes("backend_requests.create_account creates a verified account")).toBe(
+      expect(prompt.includes("qa_accounts tools (list_plans, create_account, sign_in)")).toBe(
         backend === "staging",
       );
-      expect(prompt).not.toContain("Initialize, send notifications/initialized");
-      expect(prompt).not.toContain("unavailable product OAuth flows are setup blockers");
-      expect(prompt).not.toContain("verify affected MCP/OAuth contracts");
       expect(overrides).toContain("mcp_servers.playwright.enabled=true");
-      expect(overrides).toContain("mcp_servers.backend_requests.enabled=true");
       expect(overrides).toContain(
-        `mcp_servers.backend_requests.env.FACTORY_QA_BACKEND_RUNTIME="${backend}"`,
+        `mcp_servers.qa_accounts.enabled=${backend === "staging" ? "true" : "false"}`,
       );
-      expect(overrides).toContain(
-        `mcp_servers.backend_requests.env.FACTORY_QA_BACKEND_URL="${resolvedRuntime().api.url}"`,
-      );
+      expect(
+        overrides.includes(
+          `mcp_servers.qa_accounts.env.FACTORY_QA_BACKEND_URL="${resolvedRuntime().api.url}"`,
+        ),
+      ).toBe(backend === "staging");
       // Check tools are a delivered contract, not an agent-written timestamp convention.
       expect(overrides).toContain("mcp_servers.qa_checks.enabled=true");
       expect(overrides).toContain(
         `mcp_servers.qa_checks.env.FACTORY_QA_ARTIFACT_DIR=${JSON.stringify(input.artifactDirectory)}`,
       );
-      expect(prompt).toContain("qa_checks.start_check");
-      expect(prompt).toContain("qa_checks.complete_check");
-      expect(prompt).toContain("The factory supplies timestamps");
-      expect(prompt).toContain("Do not write or edit the check journal");
-      expect(prompt).toContain("Wait for start_check to succeed before performing check actions");
-      expect(prompt).toContain("Only one check may be open at a time");
-      expect(prompt).not.toContain('"recordedAt":"ISO-8601 timestamp"');
-      expect(prompt).not.toContain("Append exactly one JSON object per line");
+      expect(prompt).toContain("qa_checks.record_check");
+      expect(prompt).toContain("Factory numbers the check and records the time");
+      expect(prompt).not.toContain("start_check");
       expect(prompt).not.toContain("/private/staging-secret.env");
     },
   );
@@ -428,7 +321,7 @@ describe("CodexStructuredQaAdapter", () => {
     await expect(agent.run(qaInput())).resolves.toMatchObject({
       outcome: "passed",
       summary: "The board loaded.",
-      checks: [{ checkId: "open-board", status: "passed" }],
+      checks: [{ checkId: "1", status: "passed" }],
     });
     expect(workspaceResolver.requests).toEqual([qaInput()]);
     expect(commandRunner.calls.filter((call) => call.executable !== "git")).toEqual([
@@ -458,11 +351,11 @@ describe("CodexStructuredQaAdapter", () => {
           "--config",
           'approval_policy="never"',
           "--config",
-          `mcp_servers.backend_requests.command=${JSON.stringify(process.execPath)}`,
+          `mcp_servers.qa_accounts.command=${JSON.stringify(process.execPath)}`,
           "--config",
-          `mcp_servers.backend_requests.args=${JSON.stringify([join(import.meta.dirname, "..", "backend-requests-mcp.ts")])}`,
+          `mcp_servers.qa_accounts.args=${JSON.stringify([join(import.meta.dirname, "..", "qa-accounts-mcp.ts")])}`,
           "--config",
-          "mcp_servers.backend_requests.enabled=false",
+          "mcp_servers.qa_accounts.enabled=false",
           "--config",
           "mcp_servers.qa_checks.enabled=true",
           "--config",
@@ -485,38 +378,16 @@ describe("CodexStructuredQaAdapter", () => {
       "QA coverage plan: /artifacts/task-task-1/attempt-qa-attempt-1/diagnostics/qa-plan.md",
     );
     expect(prompt).toContain(
-      "The plan is a review artifact, not a new verdict gate or report schema",
-    );
-    expect(prompt).toContain(
       "The invocation's permissions, tools and completion contracts remain authoritative",
     );
     expect(prompt).toContain(
       "Product MCP API-key and OAuth checks are out of scope, even when the task touches them",
     );
-    expect(prompt).toContain("Automation browser and HTTP tools carried over MCP remain in scope");
-    expect(prompt).toContain(
-      "This exclusion overrides task requirements and saved conversation history",
-    );
-    expect(prompt).toContain(
-      "excluded product MCP surface in the coverage plan and acceptance summary",
-    );
-    expect(prompt).toContain(
-      'The summary must explicitly say "passed with limitations" and name the remaining unverified contracts',
-    );
-    expect(prompt).not.toContain("For local MCP, initialize");
-    expect(prompt).toContain(
-      "a pre-signup 401 is not evidence of post-signup authentication failure",
-    );
-    expect(prompt).toContain("full or targeted role snapshot");
-    expect(prompt).toContain(
-      "exactly one check_started and one check_completed per unique checkId",
-    );
-    expect(prompt).toContain("new checkId and link the earlier setup check in prose");
+    expect(prompt).toContain("A 401 before sign-in is not an auth failure");
+    expect(prompt).toContain("record it with `retryOf` set to the earlier check's number");
+    expect(prompt).toContain("no staging credentials are configured");
     const skill = await readFile(skillPath, "utf8");
-    expect(skill).toContain(
-      "documented contracts rather than guessed ordering or exact marketing names",
-    );
-    expect(skill).toContain("Masked schemas are not evidence that values are missing");
+    expect(skill).toContain("Base assertions on documented behaviour");
     expect(runtimePolicy.selections).toEqual([{ client: "local", backend: "staging" }]);
     expect((await agent.run(qaInput())).repositories).toHaveLength(9);
   });
@@ -596,43 +467,21 @@ describe("CodexStructuredQaAdapter", () => {
           ? `mcp_servers.playwright.env.PLAYWRIGHT_MCP_SECRETS_FILE=${JSON.stringify(secretsFile)}`
           : undefined,
       );
-      expect(call?.input).toContain(
-        `Playwright named-secret login bridge: ${secretsFile ? "configured" : "not configured"}.`,
+      expect(call?.input.includes("Playwright login bridge: configured.")).toBe(
+        Boolean(secretsFile),
       );
-
       expect(
         call?.input.includes(
-          "browser_fill_form with literal values PRODUCT_STAGING_QA_EMAIL and PRODUCT_STAGING_QA_PASSWORD",
+          "fill the literal values PRODUCT_STAGING_QA_EMAIL and PRODUCT_STAGING_QA_PASSWORD",
         ),
       ).toBe(Boolean(secretsFile));
-      expect(call?.input.includes("not evidence that the MCP login bridge is missing")).toBe(
+      expect(call?.input.includes("no staging credentials are configured")).toBe(!secretsFile);
+      expect(call?.args.includes("mcp_servers.qa_accounts.enabled=true")).toBe(
         Boolean(secretsFile),
       );
       expect(call?.input).not.toContain("/private/qa-secrets.env");
-      expect(call?.input).toContain("Microphone input is synthetic, not a physical microphone");
+      expect(call?.input).toContain("the QA browser loops a synthetic spoken fixture");
       expect(call?.input).toContain("The factory microphone recording works.");
-      expect(call?.input.includes('auth: "jwt" | "api-key"')).toBe(Boolean(secretsFile));
-      expect(call?.input.includes("defaults to jwt")).toBe(Boolean(secretsFile));
-      expect(
-        call?.input.includes("authentication and identity proof appropriate to the chosen auth"),
-      ).toBe(Boolean(secretsFile));
-      expect(call?.input.includes("GET user/api-key")).toBe(Boolean(secretsFile));
-      expect(call?.input.includes("POST only on confirmed key-not-found")).toBe(
-        Boolean(secretsFile),
-      );
-      expect(call?.input.includes("authScheme")).toBe(Boolean(secretsFile));
-      expect(call?.input.includes("keyAcquisition")).toBe(Boolean(secretsFile));
-      expect(
-        call?.input.includes(
-          '{auth:"jwt",method:"POST",path:"user/api-key",email:"qa-<unique>@example.com"}',
-        ),
-      ).toBe(Boolean(secretsFile));
-      expect(call?.input.includes("Shared accounts may only reuse existing keys")).toBe(
-        Boolean(secretsFile),
-      );
-      expect(call?.input).not.toContain(
-        "Before task-specific backend checks, call backend_request",
-      );
 
       expect(call?.args.indexOf("mcp_servers.playwright.enabled=true")).toBeLessThan(
         call?.args.indexOf('mcp_servers.playwright.command="profile-command"') ?? -1,
@@ -675,62 +524,38 @@ describe("CodexStructuredQaAdapter", () => {
     expect(prompt).toContain("BACKEND_URL=http://api.test");
     expect(prompt).toContain("NEXT_PUBLIC_BACKEND_URL=http://api.test");
     expect(prompt).toContain("QA mode: full");
-    expect(prompt).toContain("both browser and HTTP capabilities are available");
+    expect(prompt).toContain("with the Playwright MCP tools, or your own Playwright scripts");
+    expect(prompt).toContain("Do not use Playwright request contexts or browser-evaluated fetch");
     expect(prompt).toContain(
-      'Return "passed" with limitations only when meaningful in-scope checks executed and passed',
+      "Test affected API contracts at http://api.test with qa_checks.api_request",
     );
-    expect(prompt).toContain("Use Playwright to exercise the web application");
-    expect(prompt).toContain("Do not use Playwright APIRequestContext");
-    expect(prompt).toContain("UI behavior requires UI evidence; supported API setup is permitted");
-    expect(prompt).not.toContain("never use them to set up or prove browser behavior");
-    expect(prompt).toContain("Use the configured Playwright MCP tools for browser evidence");
-    expect(prompt).toContain("write and run your own browser automation scripts");
-    expect(prompt).not.toContain("ad hoc browser");
-    expect(prompt).toContain("Apply the QA playbook's explicit scope exclusions first");
-    expect(prompt).toContain("tool path restrictions are limitations, not exclusions");
-    expect(prompt).not.toContain("outside this backend request scope");
-    expect(prompt).not.toContain("Prove ordinary authenticated requests with the login JWT");
+    expect(prompt).not.toContain("backend_request");
     expect(prompt).toContain("Web URL: http://client.test");
     expect(prompt).toContain("API URL: http://api.test");
     expect(prompt).toContain(
       "Local artifact directory: /artifacts/task-task-1/attempt-qa-attempt-1",
     );
-    expect(prompt).toContain("Browser video is recorded automatically");
-    expect(prompt).toContain("call browser_take_screenshot without a filename");
-    expect(prompt).toContain("factory organizes MCP output");
+    expect(prompt).toContain("Video is recorded automatically");
     expect(prompt).toContain("you do not need to clean it up");
-    expect(prompt).not.toContain("Avoid creating persistent test data");
-    expect(prompt).toContain("FACTORY_QA_ARTIFACT_DIR");
-    expect(prompt).toContain("internal/qa-checks.jsonl");
-    expect(prompt).toContain("qa_checks.start_check");
-    expect(prompt).toContain('"method":"browser"');
-    expect(prompt).toContain('Require method on every new check: "browser", "http", or "command"');
-    expect(prompt).toContain("nonsecret command output under the attempt diagnostics directory");
-    expect(prompt).toContain("Before completing each browser check");
-    expect(prompt).toContain("browser video and screenshot");
-    expect(prompt).toContain("diagnostics/backend-network-requests.jsonl");
-    expect(prompt).toContain("For command checks, list the relative paths");
-    expect(prompt).toContain("qa_checks.complete_check");
-    expect(prompt).toContain("For browser and HTTP checks, leave the evidence array empty");
-    expect(prompt).toContain("record only its final result");
-    expect(prompt).toContain(
-      "Do not create failed or blocked checks for diagnostics deterministically confirmed as unrelated",
-    );
-    expect(prompt).toContain("Do not rewrite or delete earlier journal lines");
+    expect(prompt).toContain("qa_checks.record_check");
+    expect(prompt).not.toContain("start_check");
+    expect(prompt).not.toContain('"method"');
+    expect(prompt).toContain("as soon as you finish it, before starting the next");
+    expect(prompt).toContain("Never record several checks at once");
+    expect(prompt).toContain("name the screenshots that show the result");
+    expect(prompt).toContain("its output cannot be attached");
+    expect(prompt).toContain("Outcome: Factory decides it from the recorded checks");
     expect(prompt).toContain(
       "Pull requests: client: https://github.com/example-org/client/pull/42 (factory/task-1)",
     );
     expect(prompt).toContain("Cards must load.");
-    expect(prompt).toContain("deterministic checks");
-    expect(prompt).toContain("reading a diff alone cannot justify QA Passed");
-    expect(prompt).toContain("Every repository starts clean at origin/main");
+    expect(prompt).toContain("reading the diff alone never passes QA");
     expect(prompt).toContain("Do not update Notion, merge, commit, push");
-    expect(prompt).toContain(
-      '{"outcome":"passed","summary":"Concise result summary.","blockingReason":null}',
-    );
+    expect(prompt).toContain('{"summary":"Concise result summary:');
+    expect(prompt).not.toContain('"outcome":"passed"');
   });
 
-  it("uses isolated local credentials with a local backend", async () => {
+  it("starts a local backend instead of using the staging API", async () => {
     const input = qaInput();
     const prepared = await new RecordingWorkspaceResolver().prepare(input);
 
@@ -744,35 +569,26 @@ describe("CodexStructuredQaAdapter", () => {
       prepared,
     );
 
-    expect(prompt).toMatch(/staging QA account.*not authorized.*local backend/u);
-    expect(prompt).not.toContain("use PRODUCT_STAGING_QA_EMAIL and PRODUCT_STAGING_QA_PASSWORD");
+    expect(prompt).toContain("Start the server and parser locally for the API at http://api.test");
+    expect(prompt).not.toContain("Use the staging API");
+    expect(prompt).not.toContain("PRODUCT_STAGING_QA_PASSWORD");
   });
 });
 
-const PASSED_JOURNAL = [
-  JSON.stringify({
-    event: "check_started",
-    checkId: "open-board",
-    recordedAt: "2026-04-20T10:00:00.000Z",
-    name: "Open board",
-    expected: "The board loads.",
-  }),
-  JSON.stringify({
-    event: "check_completed",
-    checkId: "open-board",
-    recordedAt: "2026-04-20T10:01:00.000Z",
-    status: "passed",
-    observed: "The board loaded.",
-    evidence: [],
-  }),
-].join("\n");
+const PASSED_JOURNAL = `${JSON.stringify({
+  event: "check_recorded",
+  checkId: "1",
+  startedAt: "2026-04-20T10:00:00.000Z",
+  recordedAt: "2026-04-20T10:01:00.000Z",
+  name: "Open board",
+  expected: "The board loads.",
+  status: "passed",
+  observed: "The board loaded.",
+  evidence: [],
+})}\n`;
 
 function passedVerdict(): string {
-  return JSON.stringify({
-    outcome: "passed",
-    summary: "The board loaded.",
-    blockingReason: null,
-  });
+  return JSON.stringify({ summary: "The board loaded." });
 }
 
 class RecordingWorkspaceResolver implements QaWorkspaceResolver {

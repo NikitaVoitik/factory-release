@@ -250,32 +250,6 @@ test("worker HTTPS accepts remote QA only after independent evidence verificatio
     expect(receipt.statuses[1]).not.toBe(200);
     expect(store.getTask(taskId)?.state).toBe("in_qa");
 
-    const emptyManifest = Buffer.from(JSON.stringify({ ...manifestData, artifacts: [] }));
-    const emptySha = sha256(emptyManifest);
-    const emptyPrefix = `qa/${taskId}/${attemptId}/${emptySha}-11111111-1111-4111-8111-111111111111`;
-    objects.set(`/${bucket}/${emptyPrefix}/manifest.json`, emptyManifest);
-    objects.set(`/${bucket}/${emptyPrefix}/report.json`, reportJson);
-    objects.set(`/${bucket}/${emptyPrefix}/report.md`, reportMarkdown);
-
-    const emptyStatus = await sendQaReport(
-      workerPort,
-      certificatePath,
-      path,
-      {
-        ...report,
-        evidencePackage: {
-          status: "complete",
-          warnings: [],
-          manifestRef: { bucket, key: `${emptyPrefix}/manifest.json`, sha256: emptySha },
-        },
-      },
-      token,
-    );
-
-    receipt.statuses.push(emptyStatus);
-    expect(emptyStatus).not.toBe(200);
-    expect(store.getTask(taskId)?.state).toBe("in_qa");
-
     // A checksum-valid object must also carry the verdict and attempt claimed
     // by the callback. Changing both bytes and their hash is not sufficient.
     const malformedReports = [
@@ -285,15 +259,9 @@ test("worker HTTPS accepts remote QA only after independent evidence verificatio
       { ...packagedReport, checks: [] },
     ].map((uploaded) => ({ uploaded, status: "complete" as const, warnings: [] }));
 
-    const incompleteEvidence = { status: "incomplete" as const, warnings: ["Evidence incomplete"] };
-
-    for (const invalid of [
-      ...malformedReports,
-      {
-        uploaded: { ...packagedReport, evidence: incompleteEvidence },
-        ...incompleteEvidence,
-      },
-    ]) {
+    // Evidence warnings alone no longer reject a callback; only a package that
+    // disagrees with the callback does.
+    for (const invalid of malformedReports) {
       const invalidJson = Buffer.from(JSON.stringify(invalid.uploaded));
 
       const invalidManifest = Buffer.from(

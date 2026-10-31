@@ -73,7 +73,7 @@ const ID = v.pipe(v.string(), v.nonEmpty(), v.maxLength(128));
 // Skill-driven test design must not resume pre-policy task instructions.
 // Bump deliberately when structured QA policy requires fresh task context;
 // keep explicit agent/Slack conversations and all prior checkpoints intact.
-const STRUCTURED_QA_POLICY_CONTEXT_REVISION = "test-design-v1";
+const STRUCTURED_QA_POLICY_CONTEXT_REVISION = "simple-checks-v1";
 
 // Covers EC2 boot, the service's 180-second credential sync and its boot callback.
 const BOOT_ACK_TIMEOUT_MS = 300_000;

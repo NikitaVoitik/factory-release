@@ -19,6 +19,7 @@ const rpcSchema = v.object({
     v.object({
       isError: v.optional(v.boolean()),
       tools: v.optional(v.array(v.object({ name: v.string() }))),
+      content: v.optional(v.array(v.object({ text: v.string() }))),
     }),
   ),
 });
@@ -164,18 +165,16 @@ function expectRejected(reply: RpcReply) {
   expect(Boolean(reply.error) || reply.result?.isError === true).toBe(true);
 }
 
-// Owner-boundary regression for the escaped inverted interval. No caller-
-// authored window or fixture receipt can satisfy the per-check evidence gate.
-test("factory-timed MCP checks retain the real local HTTP receipt through finalization", async ({
+// QA calls the API through api_request, which logs the call for verification.
+// A hand-written transcript is refused; the packaged log keeps the response and
+// never the test account's token.
+test("a recorded API check attaches its verified request log and blanks the token", async ({
   request: _request,
 }, testInfo) => {
   test.setTimeout(30_000);
   const root = await mkdtemp(join(tmpdir(), "qa-check-lifecycle-"));
   const artifacts = join(root, "artifacts");
-  const secrets = join(root, "credentials");
-  const password = "synthetic-local-password";
-  const token = "synthetic-local-access-token";
-  const privateBody = "synthetic-response-private-value";
+  const token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJxYS1saWZlY3ljbGUifQ.c3ludGhldGljLXNpZ25hdHVyZQ";
   const requests: { path: string; authenticated: boolean }[] = [];
 
   const server = createServer((incoming, response) => {
@@ -185,29 +184,16 @@ test("factory-timed MCP checks retain the real local HTTP receipt through finali
     });
     incoming.resume();
     response.writeHead(200, { "content-type": "application/json" });
-    response.end(
-      JSON.stringify(
-        incoming.url === "/auth/login/v2"
-          ? { accessToken: token }
-          : { count: 2, secret: privateBody },
-      ),
-    );
+    response.end(JSON.stringify({ count: 2 }));
   });
 
   const journalPath = join(artifacts, QA_CHECK_JOURNAL_FILENAME);
-  const receiptPath = join(artifacts, "diagnostics/backend-network-requests.jsonl");
 
-  const start = {
-    checkId: "local-http",
-    name: "Local synthetic HTTP response",
-    method: "http",
-    expected: "Authenticated local response is HTTP 200 with count 2",
-  };
-
-  const complete = {
-    checkId: start.checkId,
+  const check = {
+    name: "List topics",
+    expected: "Authenticated request returns HTTP 200 with count 2",
     status: "passed",
-    observed: "Local HTTP 200 and count assertion matched",
+    observed: "HTTP 200 with count 2",
   };
 
   const environment: NodeJS.ProcessEnv = {
@@ -222,144 +208,92 @@ test("factory-timed MCP checks retain the real local HTTP receipt through finali
       artifacts,
       fileURLToPath(new URL("../../tools/playwright-mcp.json", import.meta.url)),
     );
-    await writeFile(secrets, `PRODUCT_LOCAL_QA_PASSWORD=${password}\n`, { mode: 0o600 });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const address = v.parse(v.object({ port: v.number() }), server.address());
     await withMcp(workerEntrypoint("qa-checks-mcp.ts"), environment, async (call) => {
       const listing = await call("tools/list");
       expectAccepted(listing);
-      expect(listing.result?.tools?.map((tool) => tool.name)).toEqual(
-        expect.arrayContaining(["start_check", "complete_check"]),
-      );
-      expectRejected(
-        await call("tools/call", {
-          name: "start_check",
-          arguments: { ...start, recordedAt: "2099-01-01T15:55:32Z" },
-        }),
-      );
-      const beforeStart = Date.now();
-      expectAccepted(await call("tools/call", { name: "start_check", arguments: start }));
-      const afterStart = Date.now();
-      const startedJournal = await readFile(journalPath, "utf8");
-      expect(startedJournal.trim().split("\n")).toHaveLength(1);
-      expectRejected(
-        await call("tools/call", {
-          name: "start_check",
-          arguments: { ...start, checkId: "overlapping-check" },
-        }),
-      );
-      expect(await readFile(journalPath, "utf8")).toBe(startedJournal);
-
-      const backendReply = await withMcp(
-        workerEntrypoint("backend-requests-mcp.ts"),
-        {
-          ...environment,
-          FACTORY_QA_BACKEND_RUNTIME: "local",
-          FACTORY_QA_BACKEND_URL: `http://127.0.0.1:${address.port}/`,
-          FACTORY_QA_BACKEND_SECRETS_FILE: secrets,
-          FACTORY_QA_BACKEND_EVIDENCE_DIR: artifacts,
-        },
-        (backendCall) =>
-          backendCall("tools/call", {
-            name: "backend_request",
-            arguments: {
-              email: "qa-lifecycle@example.com",
-              path: "api/v1/topics",
-              assertions: [{ path: ["count"], equals: 2 }],
-            },
-          }),
-      );
-
-      expectAccepted(backendReply);
-      const receiptText = await readFile(receiptPath, "utf8");
-      expect(receiptText.trim().split("\n")).toHaveLength(1);
-
-      const receipt = v.parse(
-        v.object({
-          startedAt: v.string(),
-          finishedAt: v.string(),
-          response: v.object({ status: v.literal(200) }),
-          assertions: v.array(v.object({ matches: v.literal(true) })),
-        }),
-        JSON.parse(receiptText),
-      );
-
-      expect(receipt.assertions).toHaveLength(1);
-      expect(requests).toEqual([
-        { path: "/auth/login/v2", authenticated: false },
-        { path: "/api/v1/topics", authenticated: true },
+      expect(listing.result?.tools?.map((tool) => tool.name)).toEqual([
+        "record_check",
+        "api_request",
       ]);
       expectRejected(
         await call("tools/call", {
-          name: "complete_check",
-          arguments: { ...complete, recordedAt: "2000-01-01T15:55:26Z" },
+          name: "record_check",
+          arguments: { ...check, recordedAt: "2099-01-01T15:55:32Z" },
         }),
       );
-      expect(await readFile(journalPath, "utf8")).toBe(startedJournal);
-      const beforeComplete = Date.now();
-      expectAccepted(await call("tools/call", { name: "complete_check", arguments: complete }));
-      const afterComplete = Date.now();
+      // A hand-written transcript is not evidence.
+      await writeFile(
+        join(artifacts, "diagnostics/curl.log"),
+        `> GET /api/v1/topics\n< HTTP/1.1 200 OK\n{"count":2}\n`,
+      );
+      expectRejected(
+        await call("tools/call", {
+          name: "record_check",
+          arguments: { ...check, files: ["diagnostics/curl.log"] },
+        }),
+      );
+
+      const reply = await call("tools/call", {
+        name: "api_request",
+        arguments: {
+          method: "GET",
+          url: `http://127.0.0.1:${address.port}/api/v1/topics`,
+          headers: { Authorization: `Bearer ${token}` },
+        },
+      });
+
+      expectAccepted(reply);
+
+      const logPath = v.parse(
+        v.object({ file: v.string(), status: v.literal(200), body: v.literal('{"count":2}') }),
+        JSON.parse(v.parse(v.string(), reply.result?.content?.[0]?.text)),
+      ).file;
+
+      expect(requests).toEqual([{ path: "/api/v1/topics", authenticated: true }]);
+
+      expectAccepted(
+        await call("tools/call", {
+          name: "record_check",
+          arguments: { ...check, files: [logPath] },
+        }),
+      );
       const serialized = await readFile(journalPath, "utf8");
       expect(serialized.trim().split("\n")).toHaveLength(2);
 
-      const report = assembleQaReport(
-        {
-          outcome: "passed",
-          summary: "Synthetic local HTTP check passed",
-          blockingReason: null,
-        },
-        serialized,
-      );
-
+      const report = assembleQaReport("Topics listed", serialized);
       expect(report.outcome).toBe("passed");
-      expect(report.checks).toHaveLength(1);
-      const check = report.checks[0];
-      const startedAt = Date.parse(check.startedAt);
-      const completedAt = Date.parse(v.parse(v.string(), check.completedAt));
-      expect(startedAt).toBeGreaterThanOrEqual(beforeStart);
-      expect(startedAt).toBeLessThanOrEqual(afterStart);
-      expect(completedAt).toBeGreaterThanOrEqual(beforeComplete);
-      expect(completedAt).toBeLessThanOrEqual(afterComplete);
-      expect(completedAt).toBeGreaterThan(startedAt);
-      expect(Date.parse(receipt.startedAt)).toBeGreaterThanOrEqual(startedAt);
-      expect(Date.parse(receipt.finishedAt)).toBeGreaterThanOrEqual(Date.parse(receipt.startedAt));
-      expect(Date.parse(receipt.finishedAt)).toBeLessThanOrEqual(completedAt);
 
       const finalized = await finalizeQaArtifacts(packagingInput(artifacts), report);
       expect(finalized.deliveryReport.outcome).toBe("passed");
-      expect(finalized.deliveryReport.evidencePackage.status).toBe("complete");
-      expect(finalized.report.evidence).toEqual({ status: "complete", warnings: [] });
 
-      const associated = finalized.manifest.artifacts.find((artifact) =>
-        artifact.path.startsWith("diagnostics/backend-network-check-"),
-      );
+      const attached = finalized.manifest.artifacts.find((artifact) => artifact.path === logPath);
 
-      expect(associated).toBeDefined();
-
-      if (!associated) {
-        throw new Error("Finalization omitted the per-check backend receipt artifact");
+      if (!attached) {
+        throw new Error("Finalization omitted the attached request log");
       }
 
-      expect(finalized.report.checks[0]?.evidenceIds).toContain(associated?.id);
-      expect(await readFile(join(artifacts, associated.path), "utf8")).toBe(receiptText);
+      expect(finalized.report.checks[0]?.evidenceIds).toContain(attached.id);
+      expect(finalized.deliveryReport.checks[0]?.evidence).toEqual([logPath]);
+      const packagedLog = await readFile(join(artifacts, logPath), "utf8");
+      expect(packagedLog).toContain("Authorization: Bearer [REDACTED]");
+      expect(packagedLog).toContain('{"count":2}');
 
       const attachments: [string, string][] = [
-        ["lifecycle-receipt.json", JSON.stringify({ requests, check, receipt }, null, 2)],
         ["report.json", await readFile(join(artifacts, "report.json"), "utf8")],
         ["manifest.json", await readFile(join(artifacts, "manifest.json"), "utf8")],
         ["report.md", await readFile(join(artifacts, "report.md"), "utf8")],
-        ["backend-check.jsonl", await readFile(join(artifacts, associated.path), "utf8")],
+        ["topics-request.log", packagedLog],
       ];
 
       await Promise.all(
         attachments.map(async ([name, body]) => {
-          for (const secret of [password, token, privateBody]) {
-            expect(body).not.toContain(secret);
-          }
+          expect(body).not.toContain(token);
 
           await testInfo.attach(name, {
             body,
-            contentType: name.endsWith(".html") ? "text/html" : "application/json",
+            contentType: name.endsWith(".log") ? "text/plain" : "application/json",
           });
         }),
       );

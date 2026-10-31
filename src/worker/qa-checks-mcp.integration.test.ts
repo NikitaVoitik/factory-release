@@ -1,35 +1,17 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
-import {
-  mkdtemp,
-  mkdir,
-  readFile,
-  rm,
-  writeFile,
-  stat,
-  symlink,
-  chmod,
-  utimes,
-} from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile, stat, symlink, chmod } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { createServer, type IncomingMessage } from "node:http";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import * as v from "valibot";
 
-/* eslint-disable no-await-in-loop -- Negative lifecycle probes must check the journal after each serialized request. */
-
 /*
- * Failure inventory, tested at the actual subprocess boundary:
- * - Caller controls timestamps/roots; acknowledgement precedes durable capture interval.
- * - Overlapping/reused IDs, unmatched completions, notifications or concurrent calls mutate state.
- * - Restart loses pending state or accepts corrupt/truncated/nonchronological records.
- * - Future persisted clock causes manufactured historical time.
- * - Evidence bypasses runner ownership, escapes root, is missing/nonregular/symlink/internal.
- * - Configuration/journal is symlinked, public, nonregular, or unbounded.
- * - Framing is unbounded or private inputs/filesystem errors leak.
- * These are this server's independent lifecycle/artifact contracts, absent from backend
- * transport coverage. Tests use no private seams; the real journal is the workflow artifact.
+ * Tested at the actual subprocess boundary: Factory owns check IDs and times,
+ * attached files stay inside the artifact directory, the journal refuses unsafe
+ * configuration or corrupt records, and framing never echoes private input.
  */
 const REPLY_SCHEMA = v.object({
   id: v.union([v.number(), v.null()]),
@@ -56,15 +38,41 @@ const REPLY_SCHEMA = v.object({
 
 type Reply = v.InferOutput<typeof REPLY_SCHEMA>;
 
-type Arguments = Record<string, string | string[]>;
+type Arguments = Record<string, string | string[] | Record<string, string>>;
 
 type Params = { protocolVersion?: string; name?: string; arguments?: Arguments };
 
 const RECEIPT_SCHEMA = v.strictObject({
-  event: v.picklist(["check_started", "check_completed"]),
+  check: v.string(),
+  status: v.string(),
+  files: v.array(v.string()),
+  unattachedScreenshots: v.array(v.string()),
+  note: v.optional(v.string()),
+});
+
+const API_RECEIPT_SCHEMA = v.strictObject({
+  file: v.string(),
+  status: v.nullable(v.number()),
+  statusText: v.string(),
+  headers: v.record(v.string(), v.string()),
+  body: v.string(),
+  bodyBytes: v.number(),
+  bodyTruncated: v.boolean(),
+  durationMs: v.number(),
+  error: v.optional(v.string()),
+});
+
+const EVENT_SCHEMA = v.strictObject({
+  event: v.literal("check_recorded"),
   checkId: v.string(),
+  startedAt: v.pipe(v.string(), v.isoTimestamp()),
   recordedAt: v.pipe(v.string(), v.isoTimestamp()),
-  evidence: v.optional(v.array(v.string())),
+  name: v.string(),
+  expected: v.string(),
+  status: v.string(),
+  observed: v.string(),
+  evidence: v.array(v.string()),
+  retryOf: v.optional(v.string()),
 });
 
 let root: string;
@@ -149,18 +157,12 @@ function client(artifactRoot = root) {
   };
 }
 
-const start = (checkId = "check", method = "command") => ({
-  checkId,
+const check = (status = "passed", files: string[] = []) => ({
   name: "Verify capture",
-  method,
   expected: "Captured bytes exist",
-});
-
-const complete = (checkId = "check", evidence: string[] = []) => ({
-  checkId,
-  status: "passed",
+  status,
   observed: "Captured bytes exist",
-  evidence,
+  files,
 });
 
 async function call(c: ReturnType<typeof client>, name: string, args: Arguments) {
@@ -174,302 +176,228 @@ function receipt(reply: Reply) {
   return v.parse(RECEIPT_SCHEMA, JSON.parse(reply.result?.content?.[0]?.text ?? "null"));
 }
 
+function refusal(reply: Reply) {
+  expect(reply.result?.isError).toBe(true);
+
+  return reply.result?.content?.[0]?.text;
+}
+
 async function journal() {
   return readFile(join(root, "internal/qa-checks.jsonl"), "utf8");
+}
+
+function events() {
+  return journal().then((text) =>
+    text
+      .split("\n")
+      .filter((line) => line.includes('"check_recorded"'))
+      .map((line) => v.parse(EVENT_SCHEMA, JSON.parse(line))),
+  );
 }
 
 function lines(records: object[]) {
   return records.map((record) => JSON.stringify(record)).join("\n") + "\n";
 }
 
-test("real MCP lifecycle durably brackets a real capture", async () => {
+async function screenshot(name: string) {
+  const directory = join(root, "internal/playwright-output");
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, name), "png bytes");
+}
+
+test("records numbered checks with factory times and named screenshots", async () => {
+  const before = Date.now();
   const c = client();
   expect(
     (await c.rpc("initialize", { protocolVersion: "2025-03-26" })).result?.serverInfo?.name,
   ).toBe("qa_checks");
   c.child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
   const tools = (await c.rpc("tools/list")).result?.tools;
-  expect(tools?.map((tool) => tool.name)).toEqual(["start_check", "complete_check"]);
+  expect(tools?.map((tool) => tool.name)).toEqual(["record_check", "api_request"]);
+  expect(tools?.[0]?.inputSchema.additionalProperties).toBe(false);
+  expect(Object.keys(tools?.[0]?.inputSchema.properties ?? {}).toSorted()).toEqual([
+    "expected",
+    "files",
+    "name",
+    "observed",
+    "retryOf",
+    "status",
+  ]);
 
-  for (const tool of tools ?? []) {
-    expect(tool.inputSchema.additionalProperties).toBe(false);
-    expect(tool.inputSchema.properties).not.toHaveProperty("recordedAt");
-    expect(tool.inputSchema.properties).not.toHaveProperty("artifactRoot");
+  // Screenshots are named as browser_take_screenshot returns them.
+  await screenshot("page-1.png");
+  await writeFile(join(root, "seed.log"), "seeded\n");
+
+  const first = receipt(
+    await call(
+      c,
+      "record_check",
+      check("passed", ["../../internal/playwright-output/page-1.png", "seed.log"]),
+    ),
+  );
+
+  expect(first).toEqual({
+    check: "1",
+    status: "passed",
+    files: ["internal/playwright-output/page-1.png", "seed.log"],
+    unattachedScreenshots: [],
+  });
+
+  const second = receipt(await call(c, "record_check", check("blocked")));
+  expect(second).toEqual({ check: "2", status: "blocked", files: [], unattachedScreenshots: [] });
+
+  // A later screenshot, clearly after the previous check's record time.
+  await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+  await screenshot("page-2.png");
+  const third = receipt(await call(c, "record_check", check("passed")));
+  expect(third.unattachedScreenshots).toEqual(["page-2.png"]);
+  expect(third.note).toContain("were not attached");
+
+  const fourth = receipt(await call(c, "record_check", check("passed")));
+  expect(fourth.note).toContain("No screenshot is attached");
+
+  const recorded = await events();
+  expect(recorded.map((event) => [event.checkId, event.status, event.evidence])).toEqual([
+    ["1", "passed", ["internal/playwright-output/page-1.png", "seed.log"]],
+    ["2", "blocked", []],
+    ["3", "passed", []],
+    ["4", "passed", []],
+  ]);
+  expect(Date.parse(recorded[0]?.startedAt ?? "")).toBeGreaterThanOrEqual(before - 1000);
+
+  for (const event of recorded) {
+    expect(Date.parse(event.recordedAt)).toBeGreaterThanOrEqual(Date.parse(event.startedAt));
+    expect(Date.parse(event.recordedAt)).toBeLessThanOrEqual(Date.now());
   }
 
-  const before = Date.now();
-  const started = receipt(await call(c, "start_check", start()));
-  expect(JSON.parse((await journal()).trim())).toMatchObject(start());
-  const captureBefore = Date.now();
-  await writeFile(join(root, "capture.txt"), "independent real capture\n");
-  const captureAfter = Date.now();
-  const completed = receipt(await call(c, "complete_check", complete("check", ["capture.txt"])));
-  expect(started).toEqual({
-    event: "check_started",
-    checkId: "check",
-    recordedAt: started.recordedAt,
-  });
-  expect(completed.event).toBe("check_completed");
-  expect(Date.parse(started.recordedAt)).toBeGreaterThanOrEqual(before);
-  expect(Date.parse(started.recordedAt)).toBeLessThanOrEqual(captureBefore);
-  expect(Date.parse(completed.recordedAt)).toBeGreaterThanOrEqual(captureAfter);
-  expect(Date.parse(completed.recordedAt)).toBeLessThanOrEqual(Date.now());
+  // Each check starts where the previous one was recorded.
+  expect(recorded.slice(1).map((event) => event.startedAt)).toEqual(
+    recorded.slice(0, -1).map((event) => event.recordedAt),
+  );
+
   expect((await stat(join(root, "internal/qa-checks.jsonl"))).mode & 0o777).toBe(0o600);
-  expect((await journal()).split("\n").filter(Boolean)).toHaveLength(2);
   await c.stop();
   expect(errors).toBe("");
   expect(output).not.toContain(root);
 });
 
-// Completion must freeze fresh command bytes before acknowledging the check.
-// A live log growing later, stale/empty input or capture-dir substitution must
-// not create an invalid or misleading final evidence package.
-test("command completion freezes a fresh live log within the check interval", async () => {
-  const c = client();
-  const started = receipt(await call(c, "start_check", start("startup")));
-  await mkdir(join(root, "runtime-logs"));
-  const source = join(root, "runtime-logs/client.log");
-  await writeFile(source, "Ready; HTTP health 200\n");
-
-  const completed = receipt(
-    await call(c, "complete_check", complete("startup", ["runtime-logs/client.log"])),
-  );
-
-  const capturedPath = completed.evidence?.[0];
-  expect(capturedPath).toMatch(/^diagnostics\/command-captures\/[^/]+\/capture-1\.log$/);
-
-  if (!capturedPath) {
-    throw new Error("Expected runner-owned command capture");
-  }
-
-  const frozen = join(root, capturedPath);
-  await writeFile(source, "Ready; HTTP health 200\nLater request logged\n");
-  expect(await readFile(frozen, "utf8")).toBe("Ready; HTTP health 200\n");
-  const capturedAt = Date.parse((await stat(frozen)).mtime.toISOString());
-  expect(capturedAt).toBeGreaterThanOrEqual(Date.parse(started.recordedAt));
-  expect(capturedAt).toBeLessThanOrEqual(Date.parse(completed.recordedAt));
-  expect((await stat(frozen)).mode & 0o777).toBe(0o400);
-
-  const completedEvent = v.parse(
-    v.object({ evidence: v.array(v.string()) }),
-    JSON.parse((await journal()).trim().split("\n")[1] ?? "null"),
-  );
-
-  expect(completedEvent.evidence).toEqual([capturedPath]);
-  await c.stop();
-  const resumed = client();
-  expect((await resumed.rpc("ping")).result).toEqual({});
-});
-
-test.each(["stale", "empty", "oversized", "symlink-capture-root"])(
-  "command snapshot refuses %s evidence without completing the journal",
-  async (kind) => {
-    const c = client();
-    receipt(await call(c, "start_check", start()));
-    const previous = await journal();
-    await writeFile(join(root, "capture.log"), kind === "empty" ? "" : "fresh output");
-
-    if (kind === "stale") {
-      await utimes(join(root, "capture.log"), new Date(0), new Date(0));
-    }
-
-    if (kind === "oversized") {
-      await writeFile(join(root, "capture.log"), Buffer.alloc(16 * 1024 * 1024 + 1));
-    }
-
-    if (kind === "symlink-capture-root") {
-      await symlink(root, join(root, "diagnostics"));
-    }
-
-    expect(
-      (await call(c, "complete_check", complete("check", ["capture.log"]))).result?.isError,
-    ).toBe(true);
-    expect(await journal()).toBe(previous);
-  },
-);
-
-test("serialized calls reject invalid transitions and authored fields without journal mutation", async () => {
-  const c = client();
-
-  for (const args of [
-    { ...start(), recordedAt: "2000-01-01T00:00:00.000Z" },
-    { ...start(), path: root },
-    { ...start(), name: " " },
-    { ...start(), method: "other" },
-  ]) {
-    expect((await call(c, "start_check", args)).result?.isError).toBe(true);
-    expect(await journal()).toBe("");
-  }
-
-  expect((await call(c, "complete_check", complete())).result?.isError).toBe(true);
-  expect(await journal()).toBe("");
-  receipt(await call(c, "start_check", start("check", "http")));
-  const unchanged = await journal();
-
-  const invalid = [
-    ["start_check", start("overlap")],
-    ["start_check", start()],
-    ["complete_check", complete("wrong")],
-    ["complete_check", { ...complete(), recordedAt: "2000-01-01T00:00:00.000Z" }],
-    ["complete_check", { ...complete(), artifactRoot: root }],
-    ["complete_check", { ...complete(), status: "unknown" }],
-  ] as const;
-
-  for (const [name, args] of invalid) {
-    expect((await call(c, name, args)).result?.isError).toBe(true);
-    expect(await journal()).toBe(unchanged);
-  }
-
-  c.child.stdin.write(
-    JSON.stringify({
-      jsonrpc: "2.0",
-      method: "tools/call",
-      params: { name: "complete_check", arguments: complete() },
-    }) + "\n",
-  );
-  expect((await c.rpc("ping")).result).toEqual({});
-  expect(await journal()).toBe(unchanged);
-
-  const [completed, reuse] = await Promise.all([
-    call(c, "complete_check", complete()),
-    call(c, "start_check", start("check", "http")),
-  ]);
-
-  receipt(completed);
-  expect(reuse.result?.isError).toBe(true);
-  const finalized = await journal();
-  expect((await call(c, "complete_check", complete())).result?.isError).toBe(true);
-  expect(await journal()).toBe(finalized);
-  receipt(await call(c, "start_check", start("new", "http")));
-  receipt(await call(c, "complete_check", { ...complete("new"), status: "failed" }));
-  receipt(await call(c, "start_check", start("blocked", "http")));
-  receipt(await call(c, "complete_check", { ...complete("blocked"), status: "blocked" }));
-});
-
-test.each(["passed", "failed", "blocked"])(
-  "command %s completion without evidence is refused and the check stays open",
-  async (status) => {
-    const c = client();
-    receipt(await call(c, "start_check", start()));
-    const previous = await journal();
-    const refused = await call(c, "complete_check", { ...complete(), status });
-    expect(refused.result?.isError).toBe(true);
-    expect(refused.result?.content?.[0]?.text).toContain("command_evidence_required");
-    expect(await journal()).toBe(previous);
-    await writeFile(join(root, "capture.log"), "setup output\n");
-    receipt(await call(c, "complete_check", { ...complete("check", ["capture.log"]), status }));
-  },
-);
-
-test("restart recovers exact active state preserving previous timestamps/events", async () => {
+test("a restarted server continues numbering after the recorded checks", async () => {
   const first = client();
-  receipt(await call(first, "start_check", start("pending", "http")));
-  const previous = await journal();
+  receipt(await call(first, "record_check", check()));
   await first.stop();
+
   const second = client();
-  expect((await call(second, "start_check", start("other"))).result?.isError).toBe(true);
-  expect((await call(second, "complete_check", complete("wrong"))).result?.isError).toBe(true);
-  receipt(await call(second, "complete_check", complete("pending")));
-  expect((await journal()).startsWith(previous)).toBe(true);
-  expect((await call(second, "start_check", start("pending"))).result?.isError).toBe(true);
+  expect(receipt(await call(second, "record_check", check("failed"))).check).toBe("2");
+  expect((await events()).map((event) => event.checkId)).toEqual(["1", "2"]);
 });
 
-test.each(["browser", "http", "command"])(
-  "enforces %s evidence ownership and existing safe regular paths",
-  async (method) => {
-    await writeFile(join(root, "capture.txt"), "capture");
-    await symlink(join(root, "capture.txt"), join(root, "linked.txt"));
-    await mkdir(join(root, "directory"));
-    await writeFile(join(root, "directory/capture.txt"), "nested capture");
-    await symlink(root, join(root, "linked-directory"));
-    const c = client();
-    receipt(await call(c, "start_check", start("check", method)));
-    await writeFile(join(root, "capture.txt"), "fresh capture during the active check");
-    const previous = await journal();
+test("a retry names an earlier check once, across restarts", async () => {
+  const first = client();
+  receipt(await call(first, "record_check", check("failed")));
 
-    const paths =
-      method === "command"
-        ? [
-            "../outside",
-            "/absolute",
-            "C:\\absolute",
-            "missing",
-            "linked.txt",
-            "linked-directory/capture.txt",
-            "directory",
-            "directory\\capture.txt",
-            "internal/qa-checks.jsonl",
-          ]
-        : ["capture.txt"];
+  expect(
+    JSON.parse(refusal(await call(first, "record_check", { ...check(), retryOf: "2" })) ?? ""),
+  ).toMatchObject({
+    error: "unknown_check",
+  });
 
-    for (const path of paths) {
-      expect((await call(c, "complete_check", complete("check", [path]))).result?.isError).toBe(
-        true,
-      );
-      expect(await journal()).toBe(previous);
+  expect(receipt(await call(first, "record_check", { ...check(), retryOf: "1" })).check).toBe("2");
+  await first.stop();
+
+  const second = client();
+
+  expect(
+    JSON.parse(refusal(await call(second, "record_check", { ...check(), retryOf: "1" })) ?? ""),
+  ).toMatchObject({
+    error: "already_retried",
+    file: "2",
+  });
+
+  expect(receipt(await call(second, "record_check", { ...check(), retryOf: "2" })).check).toBe("3");
+  expect((await events()).map((event) => [event.checkId, event.retryOf])).toEqual([
+    ["1", undefined],
+    ["2", "1"],
+    ["3", "2"],
+  ]);
+});
+
+test.each(["missing", "directory", "symlink", "internal", "escape", "absolute", "screenshot"])(
+  "refuses a %s attached file without journal mutation",
+  async (kind) => {
+    await mkdir(join(root, "logs"));
+    await writeFile(join(root, "outside.log"), "private");
+    await symlink(join(root, "outside.log"), join(root, "logs/link.log"));
+    await mkdir(join(root, "internal"), { recursive: true });
+    await writeFile(join(root, "internal/private.log"), "private");
+
+    const path = {
+      missing: "logs/missing.log",
+      directory: "logs",
+      symlink: "logs/link.log",
+      internal: "internal/private.log",
+      escape: "../outside.log",
+      absolute: join(tmpdir(), "outside.log"),
+      screenshot: "page-missing.png",
+    }[kind];
+
+    if (!path) {
+      throw new Error("Missing file fixture");
     }
 
-    receipt(
-      await call(
-        c,
-        "complete_check",
-        complete("check", method === "command" ? ["capture.txt"] : []),
-      ),
-    );
+    const c = client();
+    const text = refusal(await call(c, "record_check", check("passed", [path])));
+    expect(text).toMatch(/file_unavailable|invalid_arguments/u);
+    expect(await journal()).toBe("");
   },
 );
 
 test.each([
-  "invalid-json",
-  "truncated",
-  "unknown-field",
-  "completion-first",
-  "overlap",
-  "duplicate",
-  "reverse",
-  "missing-method",
-  "oversized",
-])("startup refuses %s records without journal mutation or diagnostics", async (kind) => {
-  await mkdir(join(root, "internal"));
-  const a = { ...start(), event: "check_started", recordedAt: "2025-01-01T00:00:00.000Z" };
-  const b = { ...complete(), event: "check_completed", recordedAt: "2025-01-01T00:00:01.000Z" };
-
-  const content = {
-    "invalid-json": "private-corrupt-record\n",
-    truncated: JSON.stringify(a),
-    "unknown-field": lines([{ ...a, privateSecret: "private-corrupt-record" }]),
-    "completion-first": lines([b]),
-    overlap: lines([a, { ...a, checkId: "other" }]),
-    duplicate: lines([a, b, a]),
-    reverse: lines([a, { ...b, recordedAt: "2024-01-01T00:00:00.000Z" }]),
-    "missing-method": lines([{ ...a, method: undefined }]),
-    oversized: "x".repeat(16 * 1024 * 1024 + 1),
-  }[kind];
-
-  if (content === undefined) {
-    throw new Error("Missing corruption fixture");
-  }
-
-  await writeFile(join(root, "internal/qa-checks.jsonl"), content, { mode: 0o600 });
+  ["unknown field", { ...check(), checkId: "authored" }],
+  ["authored time", { ...check(), recordedAt: "2025-01-01T00:00:00.000Z" }],
+  ["missing observed", { name: "x", expected: "x", status: "passed" }],
+  ["unknown status", { ...check(), status: "skipped" }],
+])("refuses %s without journal mutation", async (_label, args) => {
   const c = client();
-  expect((await c.closed)[0]).toBe(1);
-  expect(await journal()).toBe(content);
-  expect(output + errors).toBe("");
+  expect(refusal(await call(c, "record_check", args))).toContain("invalid_arguments");
+  expect(await journal()).toBe("");
 });
 
-test("future persisted time refuses real-clock completion rather than inventing history", async () => {
-  await mkdir(join(root, "internal"));
+test.each(["invalid-json", "truncated", "unknown-field", "old-lifecycle", "oversized"])(
+  "startup refuses %s records without journal mutation or diagnostics",
+  async (kind) => {
+    await mkdir(join(root, "internal"));
 
-  const content =
-    JSON.stringify({ ...start(), event: "check_started", recordedAt: "9999-01-01T00:00:00.000Z" }) +
-    "\n";
+    const recorded = {
+      event: "check_recorded",
+      checkId: "1",
+      startedAt: "2025-01-01T00:00:00.000Z",
+      recordedAt: "2025-01-01T00:00:01.000Z",
+      ...check(),
+      files: undefined,
+      evidence: [],
+    };
 
-  await writeFile(join(root, "internal/qa-checks.jsonl"), content, { mode: 0o600 });
-  const c = client();
-  expect((await call(c, "complete_check", complete())).result?.isError).toBe(true);
-  expect(await journal()).toBe(content);
-  expect(output + errors).not.toContain(root);
-});
+    const content = {
+      "invalid-json": "private-corrupt-record\n",
+      truncated: JSON.stringify(recorded),
+      "unknown-field": lines([{ ...recorded, privateSecret: "private-corrupt-record" }]),
+      "old-lifecycle": lines([
+        { ...recorded, event: "check_started", method: "browser", status: undefined },
+      ]),
+      oversized: "x".repeat(16 * 1024 * 1024 + 1),
+    }[kind];
+
+    if (content === undefined) {
+      throw new Error("Missing corruption fixture");
+    }
+
+    await writeFile(join(root, "internal/qa-checks.jsonl"), content, { mode: 0o600 });
+    const c = client();
+    expect((await c.closed)[0]).toBe(1);
+    expect(await journal()).toBe(content);
+    expect(output + errors).toBe("");
+  },
+);
 
 test.each([
   "relative-root",
@@ -520,9 +448,148 @@ test("bounded framing recovers without echoing private input", async () => {
     -32602,
   );
   expect(
-    (await call(c, "start_check", { ...start(), expected: "x".repeat(17000) })).result?.isError,
+    (await call(c, "record_check", { ...check(), expected: "x".repeat(17000) })).result?.isError,
   ).toBe(true);
-  receipt(await call(c, "start_check", start()));
+  receipt(await call(c, "record_check", check()));
   expect(output + errors).not.toContain("private-malformed-input");
   expect(errors).toBe("");
 });
+
+async function withServer(
+  run: (base: string, seen: { auth?: string; body: string }[]) => Promise<void>,
+) {
+  const seen: { auth?: string; body: string }[] = [];
+
+  const server = createServer((request: IncomingMessage, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    request.on("end", () => {
+      seen.push({ auth: request.headers.authorization, body: Buffer.concat(chunks).toString() });
+
+      if (request.url === "/upload-url") {
+        const signed =
+          "https://bucket.s3.amazonaws.com/f.json?X-Amz-Credential=private-credential&X-Amz-Expires=900&X-Amz-Signature=private-signature";
+
+        response.writeHead(201, { "content-type": "application/json", location: signed });
+        response.end(JSON.stringify({ url: signed, html: signed.replaceAll("&", "&amp;") }));
+
+        return;
+      }
+
+      response.writeHead(request.url === "/missing" ? 404 : 201, {
+        "content-type": "application/json",
+      });
+      response.end(JSON.stringify({ count: 2, path: request.url?.split("?")[0] }));
+    });
+  });
+
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+
+  try {
+    await run(`http://127.0.0.1:${v.parse(v.object({ port: v.number() }), address).port}`, seen);
+  } finally {
+    await new Promise<void>((done) => server.close(() => done()));
+  }
+}
+
+test("api_request returns the response and writes a verifiable log with credentials blanked", async () => {
+  await withServer(async (base, seen) => {
+    const c = client();
+    await writeFile(join(root, "upload.json"), '{"conversations":[]}');
+
+    const reply = await call(c, "api_request", {
+      method: "POST",
+      url: `${base}/boards?limit=2&X-Amz-Signature=private-signature`,
+      headers: { Authorization: "Bearer private-token", "Content-Type": "application/json" },
+      bodyFile: "upload.json",
+    });
+
+    expect(reply.result?.isError).toBe(false);
+    const api = v.parse(API_RECEIPT_SCHEMA, JSON.parse(reply.result?.content?.[0]?.text ?? ""));
+    expect(api).toMatchObject({
+      status: 201,
+      body: '{"count":2,"path":"/boards"}',
+    });
+    expect(api.file).toBe("diagnostics/api/001-POST-127-0-0-1-boards.http");
+    expect(seen).toEqual([{ auth: "Bearer private-token", body: '{"conversations":[]}' }]);
+
+    const log = await readFile(join(root, api.file), "utf8");
+    expect(log).toContain("Authorization: Bearer [REDACTED]");
+    expect(log).toContain("X-Amz-Signature=[REDACTED]");
+    expect(log).toContain("limit=2");
+    expect(log).toContain("HTTP 201 Created");
+    expect(log).not.toContain("private-token");
+    expect(log).not.toContain("private-signature");
+
+    const recorded = receipt(await call(c, "record_check", check("passed", [api.file])));
+    expect(recorded.files).toEqual([api.file]);
+
+    // A restarted server still recognises the log it wrote.
+    await c.stop();
+    const restarted = client();
+    expect(receipt(await call(restarted, "record_check", check("passed", [api.file]))).check).toBe(
+      "2",
+    );
+  });
+});
+
+test("api_request blanks signed URL parameters in the logged response but returns them", async () => {
+  await withServer(async (base) => {
+    const c = client();
+    const reply = await call(c, "api_request", { method: "POST", url: `${base}/upload-url` });
+    const api = v.parse(API_RECEIPT_SCHEMA, JSON.parse(reply.result?.content?.[0]?.text ?? ""));
+
+    // The agent still needs the signed URL to use it.
+    expect(api.body).toContain("X-Amz-Signature=private-signature");
+
+    const log = await readFile(join(root, api.file), "utf8");
+    expect(log).not.toContain("private-");
+    expect(log).toContain("X-Amz-Expires=900");
+    expect(log).toContain("&amp;X-Amz-Signature=[REDACTED]");
+    expect(log).toMatch(/^location: .*X-Amz-Credential=\[REDACTED\]/mu);
+    expect(receipt(await call(c, "record_check", check("passed", [api.file]))).files).toEqual([
+      api.file,
+    ]);
+  });
+});
+
+test.each(["edited", "invented", "transcript"])(
+  "record_check refuses an %s request log and records nothing",
+  async (kind) => {
+    await withServer(async (base) => {
+      const c = client();
+
+      const api = v.parse(
+        API_RECEIPT_SCHEMA,
+        JSON.parse(
+          (await call(c, "api_request", { method: "GET", url: `${base}/missing` })).result
+            ?.content?.[0]?.text ?? "",
+        ),
+      );
+
+      expect(api.status).toBe(404);
+      let path = api.file;
+
+      if (kind === "edited") {
+        await writeFile(
+          join(root, path),
+          (await readFile(join(root, path), "utf8")).replace("404", "200"),
+        );
+      } else if (kind === "invented") {
+        path = "diagnostics/api/999-GET-invented.http";
+        await writeFile(join(root, path), "GET /boards\n\nHTTP 200 OK\n");
+      } else {
+        path = "diagnostics/curl.log";
+        await writeFile(join(root, path), "> GET /boards\n< HTTP/1.1 200 OK\n{}\n");
+      }
+
+      const before = await journal();
+      const text = refusal(await call(c, "record_check", check("passed", [path]))) ?? "";
+      expect(JSON.parse(text)).toMatchObject({ error: "unverified_api_log", file: path });
+      expect(text).toContain("Repeat the request with qa_checks.api_request");
+      expect(await journal()).toBe(before);
+    });
+  },
+);

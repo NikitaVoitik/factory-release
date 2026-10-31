@@ -174,7 +174,7 @@ describe("local software and QA flow", () => {
                     status: "passed",
                     expected: "The QA subprocess reports its result.",
                     observed: "The result reached the coordinator.",
-                    evidence: [],
+                    evidence: ["screenshots/process.png"],
                     startedAt: "2026-04-20T10:00:00.000Z",
                     completedAt: "2026-04-20T10:01:00.000Z",
                   },

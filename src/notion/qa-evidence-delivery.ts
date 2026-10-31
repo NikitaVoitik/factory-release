@@ -118,13 +118,10 @@ export function createQaEvidenceComment(
 ): NotionQaEvidenceComment {
   const outcomes = { passed: "Passed", failed: "Failed", blocked: "Blocked" };
 
-  const outcome =
-    report.outcome === "passed" && report.evidencePackage.status === "incomplete"
-      ? "blocked"
-      : report.outcome;
+  const outcome = report.outcome;
 
   const limitations =
-    outcome === "passed" && report.evidencePackage.status === "complete"
+    outcome === "passed"
       ? report.checks.filter((check) => check.status === "blocked" && check.completedAt !== null)
       : [];
 

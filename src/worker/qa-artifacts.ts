@@ -1,16 +1,6 @@
 import { createHash } from "node:crypto";
-import { constants, createReadStream, createWriteStream } from "node:fs";
-import {
-  mkdir,
-  open,
-  readFile,
-  readdir,
-  rename,
-  rm,
-  stat,
-  utimes,
-  writeFile,
-} from "node:fs/promises";
+import { createReadStream, createWriteStream } from "node:fs";
+import { mkdir, readFile, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -21,7 +11,6 @@ import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launch
 import type { Task } from "../task.ts";
 import { qaModeForTask } from "./qa-mode.ts";
 import {
-  createBlockedQaReport,
   type QaAgentReport,
   type QaCheck,
   type QaEvidencePackage,
@@ -43,12 +32,6 @@ const PLAYWRIGHT_CONFIG_FILENAME = "internal/playwright-mcp.json";
 const PLAYWRIGHT_NETWORK_HAR_FILENAME = "internal/network.har";
 
 const NETWORK_DIAGNOSTICS_FILENAME = "diagnostics/network.jsonl";
-
-const BACKEND_RECEIPTS_FILENAME = "diagnostics/backend-network-requests.jsonl";
-
-const CHECK_RECEIPTS_PREFIX = "diagnostics/backend-network-check-";
-
-const RECEIPT_TIMING_SCHEMA = v.object({ startedAt: v.string(), finishedAt: v.string() });
 
 const REPORT_FILES = new Set([
   QA_MANIFEST_FILENAME,
@@ -376,31 +359,47 @@ export async function finalizeQaArtifacts(
   environment: NodeJS.ProcessEnv = process.env,
 ): Promise<FinalizedQaArtifacts> {
   await ensureArtifactDirectories(input.artifactDirectory);
-  await normalizePlaywrightOutput(input.artifactDirectory);
+  const moved = await normalizePlaywrightOutput(input.artifactDirectory);
+
+  // Checks may name screenshots where Playwright saved them.
+  const namedVerdict: QaAgentReport = {
+    ...verdict,
+    checks: verdict.checks.map((check) => ({
+      ...check,
+      evidence: check.evidence.map((path) => moved.get(path) ?? path),
+    })),
+  };
+
   const networkWarnings = await collectNetworkDiagnostics(input.artifactDirectory);
-  const generatedSecrets = await discoverSensitiveQueryValues(input, verdict);
+  const generatedSecrets = await discoverSensitiveQueryValues(input, namedVerdict);
 
   const secrets = [
     ...new Set([...knownSensitiveValues(environment), ...generatedSecrets]),
   ].toSorted((left, right) => right.length - left.length);
 
-  const sanitizedVerdict = redactReport(verdict, secrets);
+  const redactedVerdict = redactReport(namedVerdict, secrets);
   const credentialWarnings = await sanitizeArtifactFiles(input.artifactDirectory, secrets);
-  await collectCheckBackendReceipts(input.artifactDirectory, sanitizedVerdict.checks);
 
   const baseManifest = await createManifest(
     input.artifactDirectory,
     generatedAt,
     input.request.task.id,
     input.request.attemptId,
-    new Set(
-      sanitizedVerdict.checks
-        .filter((check) => check.method === "command")
-        .flatMap((check) => check.evidence),
-    ),
+    new Set(redactedVerdict.checks.flatMap((check) => check.evidence)),
   );
 
-  const assessedEvidence = assessQaEvidence(sanitizedVerdict, baseManifest);
+  // Warn about attached files that are gone (removed for holding a credential),
+  // then keep only the ones the package actually contains.
+  const assessedEvidence = assessQaEvidence(redactedVerdict, baseManifest);
+  const packagedPaths = new Set(baseManifest.artifacts.map((artifact) => artifact.path));
+
+  const sanitizedVerdict: QaAgentReport = {
+    ...redactedVerdict,
+    checks: redactedVerdict.checks.map((check) => ({
+      ...check,
+      evidence: check.evidence.filter((path) => packagedPaths.has(path)),
+    })),
+  };
 
   const evidence = {
     status:
@@ -433,16 +432,6 @@ export async function finalizeQaArtifacts(
     },
   };
 
-  const publishableReport =
-    sanitizedVerdict.outcome === "passed" && evidence.status === "incomplete"
-      ? createBlockedQaReport(
-          `QA produced a passing verdict, but its required evidence package is incomplete: ${evidence.warnings.join(
-            " ",
-          )}`,
-          sanitizedVerdict.repositories,
-        )
-      : sanitizedVerdict;
-
   const evidencePackage: QaEvidencePackage = {
     status: evidence.status,
     warnings: [...evidence.warnings],
@@ -451,8 +440,9 @@ export async function finalizeQaArtifacts(
     manifest: QA_MANIFEST_FILENAME,
   };
 
+  // Evidence warnings are shown with the report; they never change its outcome.
   const deliveryReport: QaReport = {
-    ...publishableReport,
+    ...sanitizedVerdict,
     evidencePackage,
   };
 
@@ -550,8 +540,10 @@ async function discoverSensitiveQueryValues(
   };
 
   // Already-parsed report/task objects are small; JSON also preserves text boundaries.
-  createSensitiveQueryScanner(discover)(JSON.stringify(verdict), true);
-  createSensitiveQueryScanner(discover)(JSON.stringify(input.request.task), true);
+  for (const text of [JSON.stringify(verdict), JSON.stringify(input.request.task)]) {
+    createSensitiveQueryScanner(discover)(text, true);
+    createCredentialShapeScanner(remember)(text, true);
+  }
 
   // Discover across ALL captures before rewriting any: a secret may be echoed in an
   // earlier file. Keep only an unfinished query value, never a whole artifact.
@@ -560,7 +552,14 @@ async function discoverSensitiveQueryValues(
       return;
     }
 
-    const scan = createSensitiveQueryScanner(discover);
+    const scanQuery = createSensitiveQueryScanner(discover);
+    const scanShapes = createCredentialShapeScanner(remember);
+
+    const scan = (text: string, finished: boolean): void => {
+      scanQuery(text, finished);
+      scanShapes(text, finished);
+    };
+
     const decoder = new StringDecoder("utf8");
 
     const scanner = new Transform({
@@ -586,6 +585,33 @@ async function discoverSensitiveQueryValues(
   });
 
   return [...values].toSorted((left, right) => right.length - left.length);
+}
+
+// QA receives tokens for its own test accounts and calls the API with them;
+// they are not in the environment. Blank anything shaped like a JWT or API key.
+const CREDENTIAL_SHAPE = /eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}|\bak_[\da-f]{64}\b/gu;
+
+function createCredentialShapeScanner(
+  onValue: (value: string) => void,
+): (chunk: string, finished: boolean) => void {
+  let pending = "";
+
+  return (chunk, finished) => {
+    pending += chunk;
+
+    // Tokens contain only [\w.-]; a match cannot span the last other character.
+    const boundary = finished ? pending.length : pending.search(/[^\w.-][\w.-]*$/u) + 1;
+
+    for (const match of pending.slice(0, boundary).matchAll(CREDENTIAL_SHAPE)) {
+      onValue(match[0]);
+    }
+
+    pending = pending.slice(boundary);
+
+    if (pending.length > MAX_QUERY_VALUE_CHARACTERS) {
+      pending = pending.slice(-16_384);
+    }
+  };
 }
 
 function createSensitiveQueryScanner(
@@ -890,95 +916,6 @@ async function collectNetworkDiagnostics(artifactDirectory: string): Promise<rea
   return [];
 }
 
-export function backendReceiptsPath(check: QaCheck): string {
-  const checkKey = createHash("sha256").update(check.checkId).digest("hex");
-
-  return `${CHECK_RECEIPTS_PREFIX}${checkKey}.jsonl`;
-}
-
-/** Receipt timing is evidence only when complete, ordered and inside this check. */
-export function isBackendReceiptForCheck(line: string, check: QaCheck): boolean {
-  const parsed = v.safeParse(v.pipe(v.string(), v.parseJson(), RECEIPT_TIMING_SCHEMA), line);
-
-  if (!parsed.success) {
-    return false;
-  }
-
-  const startedAt = Date.parse(parsed.output.startedAt);
-  const finishedAt = Date.parse(parsed.output.finishedAt);
-  const checkStartedAt = Date.parse(check.startedAt);
-  const checkCompletedAt = Date.parse(check.completedAt ?? "");
-
-  return (
-    Number.isFinite(startedAt) &&
-    Number.isFinite(finishedAt) &&
-    Number.isFinite(checkStartedAt) &&
-    Number.isFinite(checkCompletedAt) &&
-    startedAt <= finishedAt &&
-    startedAt >= checkStartedAt &&
-    finishedAt <= checkCompletedAt
-  );
-}
-
-async function collectCheckBackendReceipts(
-  artifactDirectory: string,
-  checks: readonly QaCheck[],
-): Promise<void> {
-  // Rebuild derived captures on every finalization. Stale or agent-supplied
-  // per-check files must not substitute for the canonical MCP receipt journal.
-  const diagnosticFiles = await readdir(join(artifactDirectory, "diagnostics"));
-
-  await Promise.all(
-    diagnosticFiles
-      .filter((file) => `diagnostics/${file}`.startsWith(CHECK_RECEIPTS_PREFIX))
-      .map((file) => rm(join(artifactDirectory, "diagnostics", file), { force: true })),
-  );
-
-  if (!checks.some((check) => check.method === "http")) {
-    return;
-  }
-
-  const handle = await open(
-    join(artifactDirectory, BACKEND_RECEIPTS_FILENAME),
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-  ).catch(() => null);
-
-  if (!handle) {
-    return;
-  }
-
-  let serialized: string;
-
-  try {
-    const metadata = await handle.stat();
-
-    if (!metadata.isFile() || metadata.size > QA_EVIDENCE_MAX_METADATA_BYTES) {
-      return;
-    }
-
-    serialized = await handle.readFile("utf8");
-  } finally {
-    await handle.close();
-  }
-
-  const receipts = serialized.split("\n");
-
-  await mapSequential(
-    checks.filter((check) => check.method === "http"),
-    async (check) => {
-      const matching = receipts.filter((line) => isBackendReceiptForCheck(line, check));
-
-      if (matching.length > 0) {
-        await writeFile(
-          join(artifactDirectory, backendReceiptsPath(check)),
-          matching.join("\n") + "\n",
-          { flag: "wx" },
-        );
-      }
-    },
-  );
-}
-
 function sanitizeNetworkUrl(value: string): string {
   try {
     const url = new URL(value);
@@ -997,8 +934,12 @@ async function ensureArtifactDirectories(artifactDirectory: string): Promise<voi
   );
 }
 
-async function normalizePlaywrightOutput(artifactDirectory: string): Promise<void> {
+/** Moves Playwright output into place; returns each moved file's old → new path. */
+async function normalizePlaywrightOutput(
+  artifactDirectory: string,
+): Promise<ReadonlyMap<string, string>> {
   const outputDirectory = join(artifactDirectory, PLAYWRIGHT_OUTPUT_DIRECTORY);
+  const moved = new Map<string, string>();
 
   try {
     const files = await listFiles(outputDirectory);
@@ -1016,6 +957,10 @@ async function normalizePlaywrightOutput(artifactDirectory: string): Promise<voi
 
         await mkdir(dirname(destination), { recursive: true });
         await rename(file, destination);
+        moved.set(
+          toRelativePath(artifactDirectory, file),
+          toRelativePath(artifactDirectory, destination),
+        );
       }),
     );
   } catch (error) {
@@ -1023,6 +968,8 @@ async function normalizePlaywrightOutput(artifactDirectory: string): Promise<voi
       throw error;
     }
   }
+
+  return moved;
 }
 
 function normalizedDirectory(path: string): string | null {
@@ -1061,7 +1008,7 @@ async function createManifest(
   generatedAt: Date,
   taskId: string,
   attemptId: string,
-  claimedCommandPaths: ReadonlySet<string>,
+  claimedPaths: ReadonlySet<string>,
 ): Promise<Omit<QaArtifactManifest, "reportFiles">> {
   const files = (await listFiles(artifactDirectory)).filter((path) => {
     const relativePath = toRelativePath(artifactDirectory, path);
@@ -1082,7 +1029,7 @@ async function createManifest(
     };
   });
 
-  const deduplicatedRows = await deduplicateArtifactRows(artifactRows, claimedCommandPaths);
+  const deduplicatedRows = await deduplicateArtifactRows(artifactRows, claimedPaths);
 
   const counters = new Map<QaArtifactKind, number>();
 
@@ -1150,7 +1097,7 @@ type DeduplicatedArtifactRow = Omit<ArtifactRow, "absolutePath"> & {
 
 async function deduplicateArtifactRows(
   artifactRows: readonly ArtifactRow[],
-  claimedCommandPaths: ReadonlySet<string>,
+  claimedPaths: ReadonlySet<string>,
 ): Promise<readonly DeduplicatedArtifactRow[]> {
   const groups = new Map<string, ArtifactRow[]>();
 
@@ -1158,10 +1105,7 @@ async function deduplicateArtifactRows(
     left.path.localeCompare(right.path),
   )) {
     const key =
-      DEDUPLICATED_ARTIFACT_KINDS.has(artifact.kind) &&
-      !claimedCommandPaths.has(artifact.path) &&
-      !artifact.path.startsWith(CHECK_RECEIPTS_PREFIX) &&
-      artifact.path !== BACKEND_RECEIPTS_FILENAME
+      DEDUPLICATED_ARTIFACT_KINDS.has(artifact.kind) && !claimedPaths.has(artifact.path)
         ? `${artifact.kind}:${artifact.sha256}`
         : `${artifact.kind}:${artifact.sha256}:${artifact.path}`;
 
@@ -1228,6 +1172,7 @@ function artifactKind(artifactDirectory: string, path: string): QaArtifactKind {
   return "other";
 }
 
+/** Evidence gaps become report warnings; they never decide the QA outcome. */
 export function assessQaEvidence(
   verdict: QaAgentReport,
   manifest: Pick<QaArtifactManifest, "artifacts">,
@@ -1238,54 +1183,27 @@ export function assessQaEvidence(
   const missingPaths = [...claimedPaths].filter((path) => !paths.has(path));
 
   if (missingPaths.length > 0) {
-    warnings.push(`The QA agent referenced files that do not exist: ${missingPaths.join(", ")}.`);
+    warnings.push(`Attached files are missing from the package: ${missingPaths.join(", ")}.`);
   }
 
   for (const check of verdict.checks) {
-    const associatedIds = new Set(evidenceIdsForCheck(check, manifest));
+    if (check.status !== "passed") {
+      continue;
+    }
 
-    const artifacts = manifest.artifacts.filter(
+    const ids = new Set(evidenceIdsForCheck(check, manifest, claimedPaths));
+
+    const shown = manifest.artifacts.some(
       (artifact) =>
-        artifact.bytes > 0 && (check.method === undefined || associatedIds.has(artifact.id)),
+        ids.has(artifact.id) &&
+        artifact.bytes > 0 &&
+        (artifact.kind === "screenshot" || check.evidence.includes(artifact.path)),
     );
 
-    // Historical reports used an attempt-wide video/screenshot gate, without
-    // requiring per-check capture timing or explicit screenshot claims.
-    // Preserve that gate rather than inferring HTTP or accepting empty evidence.
-    const method = check.method ?? "browser";
-    const context = `Check ${check.checkId} (${check.method ?? "historical method absent; browser evidence required"})`;
-
-    if (method === "browser") {
-      if (!artifacts.some((artifact) => artifact.kind === "video")) {
-        warnings.push(`${context}: No browser video was finalized.`);
-      }
-
-      if (!artifacts.some((artifact) => artifact.kind === "screenshot")) {
-        warnings.push(`${context}: No browser screenshot was captured.`);
-      }
-    } else if (method === "http") {
-      if (
-        !artifacts.some(
-          (artifact) => artifact.kind === "network" && artifact.path === backendReceiptsPath(check),
-        )
-      ) {
-        warnings.push(`${context}: No saved backend request receipts were captured.`);
-      }
-    } else if (
-      !artifacts.some(
-        (artifact) =>
-          check.evidence.includes(artifact.path) &&
-          (artifact.kind === "console" || artifact.kind === "other") &&
-          artifact.capturedAt.some(
-            (capturedAt) =>
-              Date.parse(capturedAt) >= Date.parse(check.startedAt) &&
-              Date.parse(capturedAt) <= Date.parse(check.completedAt ?? ""),
-          ),
-      )
-    ) {
-      // Ambient browser console output is associated for review, but it is not
-      // a command capture unless the check explicitly identifies it as evidence.
-      warnings.push(`${context}: No captured command or log evidence was referenced.`);
+    if (!shown) {
+      warnings.push(
+        `Check ${check.checkId} (${check.name}) passed without a screenshot or attached file.`,
+      );
     }
   }
 
@@ -1302,6 +1220,8 @@ function createPackagedReport(
   evidence: QaEvidenceAssessment,
   generatedAt: Date,
 ): QaPackagedReport {
+  const claimed = new Set(verdict.checks.flatMap((check) => check.evidence));
+
   return {
     schemaVersion: 1,
     generatedAt: generatedAt.toISOString(),
@@ -1330,7 +1250,7 @@ function createPackagedReport(
       observed: check.observed,
       startedAt: check.startedAt,
       completedAt: check.completedAt,
-      evidenceIds: evidenceIdsForCheck(check, manifest),
+      evidenceIds: evidenceIdsForCheck(check, manifest, claimed),
     })),
     evidence,
   };
@@ -1339,44 +1259,27 @@ function createPackagedReport(
 function evidenceIdsForCheck(
   check: QaCheck,
   manifest: Pick<QaArtifactManifest, "artifacts">,
+  claimedByAnyCheck: ReadonlySet<string>,
 ): readonly string[] {
   const claimedPaths = new Set(check.evidence);
   const startedAt = Date.parse(check.startedAt);
   const completedAt = check.completedAt ? Date.parse(check.completedAt) : Number.POSITIVE_INFINITY;
 
   return manifest.artifacts
-    .filter((artifact) => {
-      if (artifact.path.startsWith(CHECK_RECEIPTS_PREFIX)) {
-        return artifact.path === backendReceiptsPath(check);
-      }
+    .filter(
+      (artifact) =>
+        claimedPaths.has(artifact.path) ||
+        ["console", "network", "video"].includes(artifact.kind) ||
+        // A screenshot or snapshot no check named belongs to the check during
+        // which it was taken.
+        (["screenshot", "snapshot"].includes(artifact.kind) &&
+          !claimedByAnyCheck.has(artifact.path) &&
+          artifact.capturedAt.some((capturedAt) => {
+            const timestamp = Date.parse(capturedAt);
 
-      // Explicit claims cannot bypass same-check screenshot timing for new
-      // browser checks. Historical absent-method claims retain compatibility.
-      if (check.method === "browser" && artifact.kind === "screenshot") {
-        return artifact.capturedAt.some((capturedAt) => {
-          const timestamp = Date.parse(capturedAt);
-
-          return timestamp >= startedAt && timestamp <= completedAt;
-        });
-      }
-
-      if (claimedPaths.has(artifact.path)) {
-        return true;
-      }
-
-      if (["console", "network", "video"].includes(artifact.kind)) {
-        return true;
-      }
-
-      return (
-        ["screenshot", "snapshot"].includes(artifact.kind) &&
-        artifact.capturedAt.some((capturedAt) => {
-          const timestamp = Date.parse(capturedAt);
-
-          return timestamp >= startedAt && timestamp <= completedAt;
-        })
-      );
-    })
+            return timestamp >= startedAt && timestamp <= completedAt;
+          })),
+    )
     .map((artifact) => artifact.id);
 }
 
@@ -1386,13 +1289,10 @@ function renderQaReportMarkdown(
 ): string {
   const artifactById = new Map(manifest.artifacts.map((artifact) => [artifact.id, artifact]));
 
-  const outcome =
-    report.verdict.outcome === "passed" && report.evidence.status === "incomplete"
-      ? "blocked"
-      : report.verdict.outcome;
+  const outcome = report.verdict.outcome;
 
   const limitations =
-    outcome === "passed" && report.evidence.status === "complete"
+    outcome === "passed"
       ? report.checks.filter((check) => check.status === "blocked" && check.completedAt !== null)
       : [];
 
@@ -1472,7 +1372,7 @@ function renderQaReportMarkdown(
   lines.push("", "## Evidence package", "");
 
   if (report.evidence.warnings.length === 0) {
-    lines.push("The required evidence package is complete.");
+    lines.push("No evidence warnings.");
   } else {
     for (const warning of report.evidence.warnings) {
       lines.push(`- ${warning}`);

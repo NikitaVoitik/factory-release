@@ -40,7 +40,7 @@ test("Notion QA admission isolates legacy policy context and reuses the current 
 
   const legacyConfig = JSON.stringify({
     ...JSON.parse(configured),
-    instructions: "Legacy context: QA checks without the test-design skill.",
+    instructions: "Legacy context: QA checks with start_check, complete_check and backend_request.",
   });
 
   const legacyId = randomUUID();
@@ -88,7 +88,7 @@ test("Notion QA admission isolates legacy policy context and reuses the current 
     }
 
     const taskId = triggered.task.id;
-    const legacySource = `task:${taskId}:structured-qa-policy:task-api-key-v1`;
+    const legacySource = `task:${taskId}:structured-qa-policy:test-design-v1`;
     database
       .insert(qaSessionBindings)
       .values({
@@ -121,7 +121,7 @@ test("Notion QA admission isolates legacy policy context and reuses the current 
 
     expect(lease.conversationId).not.toBe(legacyId);
     expect(lease).toMatchObject({
-      sourceRef: `task:${taskId}:structured-qa-policy:test-design-v1`,
+      sourceRef: `task:${taskId}:structured-qa-policy:simple-checks-v1`,
       configSnapshot: configured,
       expectedVersion: 0,
       expectedThreadId: null,
@@ -132,7 +132,7 @@ test("Notion QA admission isolates legacy policy context and reuses the current 
     expect(sessions.conversations.get(legacyId)).toEqual(legacySession);
     const currentBinding = sessions.binding(lease.conversationId);
     expect(currentBinding).toMatchObject({
-      sourceRef: `task:${taskId}:structured-qa-policy:test-design-v1`,
+      sourceRef: `task:${taskId}:structured-qa-policy:simple-checks-v1`,
       configSnapshot: configured,
     });
     expect(await coordinator.dispatchNext()).toEqual({ type: "paused" });

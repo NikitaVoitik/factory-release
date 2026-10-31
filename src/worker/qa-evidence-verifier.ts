@@ -5,9 +5,6 @@ import * as v from "valibot";
 import { digestStream } from "../stream-integrity.ts";
 import {
   QA_EVIDENCE_MAX_METADATA_BYTES,
-  assessQaEvidence,
-  backendReceiptsPath,
-  isBackendReceiptForCheck,
   parseQaArtifactManifest,
   type QaArtifactManifest,
 } from "./qa-artifacts.ts";
@@ -50,7 +47,10 @@ const PACKAGED_DECISION_SCHEMA = v.object({
   }),
 });
 
-/** Verify remote evidence independently before committing a QA callback. */
+/**
+ * Verify that the uploaded package is intact and matches the callback before
+ * committing it. Evidence gaps are the report's warnings, not a rejection.
+ */
 export class S3QaEvidenceVerifier implements QaEvidenceVerifier {
   private readonly bucket: string;
   private readonly client: S3Client;
@@ -70,10 +70,6 @@ export class S3QaEvidenceVerifier implements QaEvidenceVerifier {
     }
 
     if (!("manifestRef" in evidence)) {
-      return false;
-    }
-
-    if (report.outcome === "passed" && evidence.status !== "complete") {
       return false;
     }
 
@@ -111,49 +107,11 @@ export class S3QaEvidenceVerifier implements QaEvidenceVerifier {
       return false;
     }
 
-    // The consumer independently applies the same required-evidence rule as
-    // finalization; a caller's "complete" label cannot bypass missing media.
-    if (report.outcome === "passed" && assessQaEvidence(report, manifest).status !== "complete") {
-      return false;
-    }
-
     const artifactPrefix = ref.key.slice(0, -"manifest.json".length);
 
     for (const file of manifest.artifacts) {
       // Manifest parsing has already rejected traversal, duplicate paths and
       // unbounded files. Verify the bytes, not just S3 metadata.
-      const httpChecks = report.checks.filter(
-        (check) => check.method === "http" && backendReceiptsPath(check) === file.path,
-      );
-
-      if (httpChecks.length > 0) {
-        // Derived receipt files are small (the producer bounds its journal).
-        // Hash agreement alone cannot establish same-check receipt timing.
-        // eslint-disable-next-line no-await-in-loop -- bounded independent receipt read
-        const contents = await this.getBounded(
-          artifactPrefix + file.path,
-          Math.min(file.bytes, QA_EVIDENCE_MAX_METADATA_BYTES),
-        );
-
-        if (!contents || contents.length !== file.bytes || digest(contents) !== file.sha256) {
-          return false;
-        }
-
-        const lines = contents
-          .toString("utf8")
-          .split("\n")
-          .filter((line) => line.trim() !== "");
-
-        if (
-          lines.length === 0 ||
-          !httpChecks.every((check) => lines.every((line) => isBackendReceiptForCheck(line, check)))
-        ) {
-          return false;
-        }
-
-        continue;
-      }
-
       // eslint-disable-next-line no-await-in-loop -- each file has an independent bounded read
       if (!(await this.matches(artifactPrefix + file.path, file))) {
         return false;
@@ -204,9 +162,13 @@ export class S3QaEvidenceVerifier implements QaEvidenceVerifier {
         return false;
       }
 
-      // Finalization deliberately blocks an otherwise passing agent verdict
-      // when evidence is incomplete. Verify that exact producer transition.
-      if (packaged.verdict.outcome === "passed" && packaged.evidence.status === "incomplete") {
+      // Workers released before evidence stopped deciding outcomes blocked a
+      // passing verdict with incomplete evidence. Accept that exact transition.
+      if (
+        report.outcome === "blocked" &&
+        packaged.verdict.outcome === "passed" &&
+        packaged.evidence.status === "incomplete"
+      ) {
         const blocked = createBlockedQaReport(
           `QA produced a passing verdict, but its required evidence package is incomplete: ${packaged.evidence.warnings.join(" ")}`,
           packaged.repositories,

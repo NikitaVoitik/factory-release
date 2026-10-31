@@ -553,7 +553,7 @@ test.each([
 // not a direct call to the rich-text formatter.
 test.each([
   ["passed", "complete", "QA: Passed with limitations"],
-  ["passed", "incomplete", "QA: Blocked"],
+  ["passed", "incomplete", "QA: Passed with limitations"],
   ["blocked", "complete", "QA: Blocked"],
   ["failed", "complete", "QA: Failed"],
   [

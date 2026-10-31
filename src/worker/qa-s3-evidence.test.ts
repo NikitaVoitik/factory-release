@@ -258,8 +258,9 @@ it.each([
     // package without raw HAR content, preserving the product observations.
     await run;
     const report = parseQaReport(JSON.stringify(callback));
-    expect(report.outcome).toBe(scenario === "empty-har" ? "blocked" : "failed");
-    expect(report.checks).toEqual(scenario === "empty-har" ? [] : checks);
+    // Evidence warnings never change the product outcome.
+    expect(report.outcome).toBe(productOutcome);
+    expect(report.checks).toEqual(checks);
     expect(report.evidencePackage.status).toBe("incomplete");
     expect(report.evidencePackage.warnings).toEqual([
       "Browser network capture was empty or invalid; network request metadata is unavailable.",
@@ -338,54 +339,49 @@ it.each([
 
 const hash = (bytes: Buffer): string => createHash("sha256").update(bytes).digest("hex");
 
-const validReceipt = JSON.stringify({
+const requestLog = JSON.stringify({
   startedAt: "2026-04-20T10:00:10Z",
   finishedAt: "2026-04-20T10:00:20Z",
 });
 
 it.each([
-  { name: "valid ordered timestamps", body: validReceipt + "\n", valid: true },
-  { name: "malformed JSON", body: "not JSON, not a request receipt\n", valid: false },
-  { name: "missing finish", body: '{"startedAt":"2026-04-20T10:00:10Z"}\n', valid: false },
   {
-    name: "invalid timestamps",
-    body: '{"startedAt":"invalid","finishedAt":"invalid"}\n',
-    valid: false,
+    name: "an intact request log",
+    body: requestLog + "\n",
+    valid: true,
+    tampered: false,
+    warnings: [],
   },
   {
-    name: "reversed timestamps",
-    body: '{"startedAt":"2026-04-20T10:00:20Z","finishedAt":"2026-04-20T10:00:10Z"}\n',
-    valid: false,
+    name: "intact bytes in any format",
+    body: "not JSON, not a request receipt\n",
+    valid: true,
+    tampered: false,
+    warnings: [],
   },
   {
-    name: "stale receipt",
-    body: '{"startedAt":"2026-04-20T09:59:59Z","finishedAt":"2026-04-20T10:00:10Z"}\n',
+    name: "bytes changed after hashing",
+    body: requestLog + "\n",
     valid: false,
+    tampered: true,
+    warnings: [],
   },
   {
-    name: "future receipt",
-    body: '{"startedAt":"2026-04-20T10:00:10Z","finishedAt":"2026-04-20T10:01:01Z"}\n',
-    valid: false,
+    name: "a pass with evidence warnings",
+    body: requestLog + "\n",
+    valid: true,
+    tampered: false,
+    warnings: ["Check http (Backend check) passed without a screenshot or attached file."],
   },
-  {
-    name: "valid receipt followed by malformed line",
-    body: validReceipt + "\nnot JSON\n",
-    valid: false,
-  },
-  { name: "unrelated derived file", body: validReceipt + "\n", valid: false, unrelated: true },
 ] as const)(
-  "independently verifies hash-valid HTTP receipt content over S3: $name",
+  "verifies uploaded files by their bytes, not by evidence rules: $name",
   async (scenario) => {
     const body = Buffer.from(scenario.body);
-
-    const path = `diagnostics/backend-network-check-${createHash("sha256")
-      .update("unrelated" in scenario ? "other" : "http")
-      .digest("hex")}.jsonl`;
+    const path = "diagnostics/api-requests.jsonl";
 
     const check = {
       checkId: "http",
       name: "Backend check",
-      method: "http",
       status: "passed",
       expected: "Request succeeds",
       observed: "Request succeeded",
@@ -394,7 +390,11 @@ it.each([
       completedAt: "2026-04-20T10:01:00Z",
     };
 
-    const evidence = { status: "complete", warnings: [] };
+    const evidence = {
+      status: scenario.warnings.length > 0 ? "incomplete" : "complete",
+      warnings: [...scenario.warnings],
+    };
+
     const verdict = { outcome: "passed", summary: "QA passed.", blockingReason: null };
     const { evidence: _paths, ...packagedCheck } = check;
 
@@ -442,7 +442,10 @@ it.each([
       [`/private-evidence/${prefix}manifest.json`, manifest],
       [`/private-evidence/${prefix}report.json`, json],
       [`/private-evidence/${prefix}report.md`, markdown],
-      [`/private-evidence/${prefix}${path}`, body],
+      [
+        `/private-evidence/${prefix}${path}`,
+        scenario.tampered ? Buffer.from(scenario.body.toUpperCase()) : body,
+      ],
     ]);
 
     const server = createServer((request, response) => {
