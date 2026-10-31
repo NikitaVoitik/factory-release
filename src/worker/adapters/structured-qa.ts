@@ -38,8 +38,9 @@ const PLAYWRIGHT_MCP_CONFIG_PATH = fileURLToPath(
   new URL("../../../tools/playwright-mcp.json", import.meta.url),
 );
 
-const PLAYWRIGHT_MCP_CLI_PATH = fileURLToPath(
-  new URL("../../../node_modules/@playwright/mcp/cli.js", import.meta.url),
+// Starts @playwright/mcp so a throw from QA's own browser code cannot exit the server.
+const PLAYWRIGHT_MCP_LAUNCHER_PATH = fileURLToPath(
+  new URL("../playwright-mcp-launcher.ts", import.meta.url),
 );
 
 const QA_ACCOUNTS_MCP_PATH = fileURLToPath(new URL("../qa-accounts-mcp.ts", import.meta.url));
@@ -318,7 +319,7 @@ function factoryPlaywrightMcpOverrides(
       ? [`mcp_servers.playwright.env.PLAYWRIGHT_MCP_SECRETS_FILE=${JSON.stringify(secretsFile)}`]
       : []),
     `mcp_servers.playwright.args=${JSON.stringify([
-      PLAYWRIGHT_MCP_CLI_PATH,
+      PLAYWRIGHT_MCP_LAUNCHER_PATH,
       "--config",
       playwrightConfigPath,
     ])}`,

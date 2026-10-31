@@ -498,7 +498,7 @@ describe("CodexStructuredQaAdapter", () => {
       );
 
       expect(args).toEqual([
-        expect.stringMatching(/[/\\]node_modules[/\\]@playwright[/\\]mcp[/\\]cli\.js$/u),
+        expect.stringMatching(/[/\\]src[/\\]worker[/\\]playwright-mcp-launcher\.ts$/u),
         "--config",
         "/artifacts/task-task-1/attempt-qa-attempt-1/internal/playwright-mcp.json",
       ]);
