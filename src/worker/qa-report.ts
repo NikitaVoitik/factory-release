@@ -180,13 +180,26 @@ export type QaAgentReport = v.InferOutput<typeof QA_AGENT_REPORT_SCHEMA>;
 
 export type QaReport = v.InferOutput<typeof QA_REPORT_SCHEMA>;
 
-// The agent's final reply carries only its summary; Factory decides the outcome.
-// Replies in the earlier verdict format are accepted and their outcome ignored.
-const QA_REPLY_SCHEMA = v.object({ summary: REQUIRED_TEXT });
+// The agent's final reply. Factory enforces the floors (any failed check fails
+// the run; a run with no passed check is blocked); between them the agent
+// decides whether what it verified is enough to pass. Replies without an
+// outcome pass when the floors allow it, as before.
+const QA_REPLY_SCHEMA = v.object({
+  summary: REQUIRED_TEXT,
+  outcome: v.optional(v.picklist(["passed", "blocked", "failed"])),
+  blockingReason: v.optional(v.nullable(REQUIRED_TEXT)),
+});
 
 const REPLY_TEXT_LIMIT = 4000;
 
-export function parseQaReplySummary(output: string | null): string | null {
+export type QaReply = {
+  readonly summary: string;
+  /** Null when the reply leaves the outcome to the floors. */
+  readonly outcome: "passed" | "blocked" | null;
+  readonly blockingReason: string | null;
+};
+
+export function parseQaReply(output: string | null): QaReply | null {
   const text = output?.trim();
 
   if (!text) {
@@ -197,21 +210,33 @@ export function parseQaReplySummary(output: string | null): string | null {
     const decoded = v.safeParse(QA_REPLY_SCHEMA, JSON.parse(text));
 
     if (decoded.success) {
-      return decoded.output.summary;
+      const { summary, outcome, blockingReason } = decoded.output;
+
+      // "failed" needs a failed check; the checks decide that, not the reply.
+      return {
+        summary,
+        outcome: outcome === "failed" ? null : (outcome ?? null),
+        blockingReason: outcome === "blocked" ? (blockingReason ?? null) : null,
+      };
     }
   } catch {
     // Plain prose still summarizes the run.
   }
 
-  return text.length > REPLY_TEXT_LIMIT ? `${text.slice(0, REPLY_TEXT_LIMIT)}…` : text;
+  return {
+    summary: text.length > REPLY_TEXT_LIMIT ? `${text.slice(0, REPLY_TEXT_LIMIT)}…` : text,
+    outcome: null,
+    blockingReason: null,
+  };
 }
 
 export function assembleQaReport(
-  summary: string | null,
+  reply: QaReply | null,
   serializedJournal: string | null,
   repositories: readonly QaRepositoryRevision[] = [],
 ): QaAgentReport {
   const { checks, diagnostics } = parseQaCheckJournal(serializedJournal);
+  const summary = reply?.summary ?? null;
 
   if (diagnostics.length > 0) {
     return blockedReport(
@@ -245,10 +270,23 @@ export function assembleQaReport(
     });
   }
 
+  const blocked = checks.filter((check) => check.status === "blocked");
+
   if (!checks.some((check) => check.status === "passed")) {
     return blockedReport(
       summary,
-      `No check passed. Blocked: ${checks.map((check) => `${check.name} — ${check.observed}`).join("; ")}`,
+      `No check passed. Blocked: ${blocked.map((check) => `${check.name} — ${check.observed}`).join("; ")}`,
+      checks,
+      repositories,
+    );
+  }
+
+  // The agent judged that what remains unverified matters too much to pass.
+  if (reply?.outcome === "blocked") {
+    return blockedReport(
+      summary,
+      reply.blockingReason ??
+        `QA did not pass the run. Not verified: ${blocked.map((check) => check.name).join("; ") || "see summary"}`,
       checks,
       repositories,
     );
@@ -279,7 +317,8 @@ export function createBlockedQaReport(
   return blockedReport(reason, reason, [], repositories);
 }
 
-function parseQaCheckJournal(serializedJournal: string | null) {
+/** The checks that decide the outcome (retries folded in), and any journal problems. */
+export function parseQaCheckJournal(serializedJournal: string | null) {
   const checks = new Map<string, QaCheck>();
   const diagnostics: string[] = [];
   const seen = new Set<string>();

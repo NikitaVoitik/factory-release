@@ -1,6 +1,6 @@
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { QaAgentInput } from "../../dispatcher/local-qa-process-launcher.ts";
 import {
   NO_MCP_OVERRIDES,
@@ -21,11 +21,23 @@ import { qaModeForTask } from "../qa-mode.ts";
 import {
   assembleQaReport,
   createBlockedQaReport,
-  parseQaReplySummary,
+  parseQaCheckJournal,
+  parseQaReply,
   QA_CHECK_JOURNAL_FILENAME,
   type QaAgentReport,
+  type QaCheck,
+  type QaReply,
   type QaRepositoryRevision,
 } from "../qa-report.ts";
+import {
+  createQaFollowUpPrompt,
+  createQaReviewPrompt,
+  parseQaReview,
+  qaReviewChallenges,
+  QA_REVIEW_FILENAME,
+  QA_REVIEW_OUTPUT_SCHEMA,
+  QA_REVIEW_SCHEMA_FILENAME,
+} from "../qa-review.ts";
 import type { ResolvedRuntime, RuntimePolicy } from "../runtime-policy.ts";
 import { prepareAgentGuidance } from "../agent-guidance.ts";
 import { QaAppRuntime } from "../qa-app-runtime.ts";
@@ -33,6 +45,15 @@ import { QaAppRuntime } from "../qa-app-runtime.ts";
 type ReadTextFile = (path: string) => Promise<string>;
 
 type PrepareArtifacts = (artifactDirectory: string, baseConfigPath: string) => Promise<string>;
+
+/**
+ * One Codex turn of a structured QA run: QA's own turn, an independent review
+ * of its blocked checks in a fresh read-only session, or QA's follow-up turn in
+ * the same session after the review.
+ */
+export type QaTurn = "qa" | "review" | "follow-up";
+
+type InvokeQaTurn = (request: CodexExecutionRequest, turn: QaTurn) => Promise<string | null>;
 
 const PLAYWRIGHT_MCP_CONFIG_PATH = fileURLToPath(
   new URL("../../../tools/playwright-mcp.json", import.meta.url),
@@ -64,7 +85,7 @@ export class CodexStructuredQaAdapter implements QaAgent {
   private readonly readTextFile: ReadTextFile;
   private readonly prepareArtifacts: PrepareArtifacts;
   private readonly overrides: readonly string[];
-  private readonly invoke: ((request: CodexExecutionRequest) => Promise<string | null>) | undefined;
+  private readonly invoke: InvokeQaTurn | undefined;
   private readonly environment: NodeJS.ProcessEnv;
 
   constructor(
@@ -79,7 +100,7 @@ export class CodexStructuredQaAdapter implements QaAgent {
     readTextFile: ReadTextFile = (path) => readFile(path, "utf8"),
     prepareArtifacts: PrepareArtifacts = prepareQaArtifactDirectory,
     overrides: readonly string[] = [],
-    invoke?: (request: CodexExecutionRequest) => Promise<string | null>,
+    invoke?: InvokeQaTurn,
     environment: NodeJS.ProcessEnv = process.env,
   ) {
     this.workspaceResolver = workspaceResolver;
@@ -165,7 +186,7 @@ export class CodexStructuredQaAdapter implements QaAgent {
 
       // A resident session supplies execution; workspace, evidence and report
       // preparation remain owned by this adapter.
-      const output = await (this.invoke ?? ((request) => this.codex.read(request)))({
+      const qaRequest: CodexExecutionRequest = {
         workspace: prepared.agentPath,
         additionalDirectories: [input.artifactDirectory],
         prompt: createQaPrompt(
@@ -205,11 +226,33 @@ export class CodexStructuredQaAdapter implements QaAgent {
               ]
             : []),
         ],
-      });
+      };
+
+      const output = this.invoke
+        ? await this.invoke(qaRequest, "qa")
+        : await this.codex.read(qaRequest);
 
       stage = "report";
-      const journal = await this.readJournal(input.artifactDirectory);
-      report = assembleQaReport(parseQaReplySummary(output), journal, []);
+      let reply = parseQaReply(output);
+      let journal = await this.readJournal(input.artifactDirectory);
+
+      // Only a resident session can resume QA's thread for a follow-up turn.
+      if (this.invoke && reply) {
+        const reviewed = await this.reviewBlockedChecks(
+          this.invoke,
+          input,
+          prepared,
+          qaRequest,
+          journal,
+        );
+
+        if (reviewed) {
+          reply = reviewed.reply ?? reply;
+          journal = await this.readJournal(input.artifactDirectory);
+        }
+      }
+
+      report = assembleQaReport(reply, journal, []);
     } catch {
       const failure = new QaAgentFailure(stage);
 
@@ -237,6 +280,82 @@ export class CodexStructuredQaAdapter implements QaAgent {
     }
 
     return report;
+  }
+
+  /**
+   * Has an independent reviewer judge QA's blocked checks when nothing failed,
+   * and gives QA one follow-up turn when the reviewer challenges any of them.
+   * A review that cannot run or cannot be read leaves QA's result as it was.
+   */
+  private async reviewBlockedChecks(
+    invoke: InvokeQaTurn,
+    input: QaAgentInput,
+    prepared: PreparedQaWorkspaces,
+    qaRequest: CodexExecutionRequest,
+    journal: string | null,
+  ): Promise<{ readonly reply: QaReply | null } | null> {
+    const { checks, diagnostics } = parseQaCheckJournal(journal);
+    const blocked: QaCheck[] = checks.filter((check) => check.status === "blocked");
+
+    if (
+      diagnostics.length > 0 ||
+      blocked.length === 0 ||
+      checks.some((check) => check.status === "failed")
+    ) {
+      return null;
+    }
+
+    const schemaPath = join(input.artifactDirectory, QA_REVIEW_SCHEMA_FILENAME);
+    const reviewPath = join(input.artifactDirectory, QA_REVIEW_FILENAME);
+    await mkdir(dirname(schemaPath), { recursive: true });
+    await writeFile(schemaPath, `${JSON.stringify(QA_REVIEW_OUTPUT_SCHEMA, null, 2)}\n`);
+
+    let output: string | null = null;
+
+    try {
+      output = await invoke(
+        {
+          workspace: prepared.agentPath,
+          prompt: createQaReviewPrompt(
+            input,
+            blocked,
+            PRODUCT_REPOSITORIES.map(
+              (repository) =>
+                `${repository}: ${prepared.repositories[repository]?.path ?? "missing"}`,
+            ).join(", "),
+          ),
+          outputSchema: schemaPath,
+          ephemeral: true,
+          sandbox: "read-only",
+        },
+        "review",
+      );
+    } catch {
+      output = null;
+    }
+
+    const review = parseQaReview(output, blocked);
+    await mkdir(dirname(reviewPath), { recursive: true });
+    await writeFile(
+      reviewPath,
+      `${JSON.stringify(review ?? { error: "The review did not produce a valid reply." }, null, 2)}\n`,
+    );
+
+    if (!review || qaReviewChallenges(review).length === 0) {
+      return null;
+    }
+
+    try {
+      const followUp = await invoke(
+        { ...qaRequest, prompt: createQaFollowUpPrompt(review, blocked) },
+        "follow-up",
+      );
+
+      return { reply: parseQaReply(followUp) };
+    } catch {
+      // Checks recorded during the follow-up still count; the first reply stands.
+      return { reply: null };
+    }
   }
 
   private async readRepositoryRevisions(prepared: PreparedQaWorkspaces): Promise<{
@@ -433,7 +552,7 @@ export function createQaPrompt(
     "</task-description>",
     ...qaEvidencePrompt(input.request.qaEvidence),
     "",
-    "Outcome: Factory decides it from the recorded checks. Any failed check fails the run; otherwise at least one passed check passes it, with blocked checks listed as not verified; with no passed check it is blocked.",
+    "Outcome: any failed check fails the run, and a run with no passed check is blocked, whatever you reply. Otherwise you decide: reply passed when what you verified covers the task's main change, with any blocked checks listed as not verified; reply blocked when a check that covers the main change is still blocked, and say what remains unverified in blockingReason. An independent reviewer may read your blocked checks and ask you to try more routes before you decide.",
     "",
     "Boundaries:",
     "- Do not update Notion, merge, commit, push, or open pull requests.",
@@ -441,6 +560,6 @@ export function createQaPrompt(
     "- Do not rename, move or delete browser captures; Factory packages them after the run. Keep credentials out of anything you save.",
     "",
     "Your final response must be exactly one JSON object with no Markdown or extra text:",
-    '{"summary":"Concise result summary: what was verified, what failed and what could not be tested."}',
+    '{"outcome":"passed|blocked","summary":"Concise result summary: what was verified, what failed and what could not be tested.","blockingReason":"What remains unverified, or null"}',
   ].join("\n");
 }

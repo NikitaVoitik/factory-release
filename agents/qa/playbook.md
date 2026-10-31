@@ -45,7 +45,7 @@ When browser work is done, call `browser_close` and wait for it to succeed: this
 
 ## 4. Outcome
 
-Factory decides the outcome from the recorded checks: any failed check fails the run; otherwise at least one passed check passes it, with blocked checks listed as not verified; with no passed check it is blocked. Your final reply is a short summary of what was verified, what failed and what you could not test.
+Any failed check fails the run, and a run with no passed check is blocked; your reply cannot change that. Otherwise you decide. Pass when what you verified covers the task's main change; blocked checks are then listed as not verified. Reply blocked when a check that covers the main change is still blocked, and name what remains unverified. When checks are blocked, an independent reviewer reads them, the plan and the code, and may challenge some with routes to try; you get one more turn to try them, record the results with `retryOf`, and then decide. Your final reply also summarizes what was verified, what failed and what you could not test.
 
 ## Setup repair
 

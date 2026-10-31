@@ -10,6 +10,7 @@ import type { QaWorkerProcessInput } from "../../dispatcher/local-qa-process-lau
 import type { QaWorkspaceResolver } from "../product-workspace-resolver.ts";
 import { CodexStructuredQaAdapter, createQaPrompt } from "./structured-qa.ts";
 import type { OutputCommandRunner } from "../command-runner.ts";
+import type { CodexExecutionRequest } from "../codex-runtime.ts";
 import type { ResolvedRuntime, RuntimePolicy } from "../runtime-policy.ts";
 
 describe("CodexStructuredQaAdapter", () => {
@@ -257,15 +258,16 @@ describe("CodexStructuredQaAdapter", () => {
       expect(prompt).toContain("Never use interception to fake the result being tested");
       expect(prompt).toContain("go over the blocked checks once more");
       expect(prompt).toContain(
-        "otherwise at least one passed check passes it, with blocked checks listed as not verified",
+        "Reply blocked when a check that covers the main change is still blocked",
       );
+      expect(prompt).toContain("an independent reviewer reads them");
       expect(prompt).not.toContain("passed with limitations");
       expect(prompt).not.toContain("backend_request");
       const skillPath = prompt.match(/^Skill qa-test-design: (.+)$/mu)?.[1] ?? "";
       const skill = await readFile(skillPath, "utf8");
       expect(skill).toContain("one success does not prove the allow rule");
       expect(skill).toContain("a new ineligible account says nothing about a key issued earlier");
-      expect(skill).toContain("The factory decides the outcome from the recorded checks");
+      expect(skill).toContain("keeps the run from passing");
       const appSkillPath = prompt.match(/^Skill product-app: (.+)$/mu)?.[1] ?? "";
       await expect(readFile(appSkillPath, "utf8")).resolves.toContain(
         "Edge from source-4 to chat-4",
@@ -296,6 +298,172 @@ describe("CodexStructuredQaAdapter", () => {
       expect(prompt).not.toContain("/private/staging-secret.env");
     },
   );
+
+  describe("review of blocked checks", () => {
+    const blockedJournal = `${PASSED_JOURNAL}${JSON.stringify({
+      event: "check_recorded",
+      checkId: "2",
+      startedAt: "2026-04-20T10:02:00.000Z",
+      recordedAt: "2026-04-20T10:03:00.000Z",
+      name: "Viewer cannot write",
+      expected: "A viewer's update is dropped.",
+      status: "blocked",
+      observed: "No Yjs library to build an update.",
+      evidence: [],
+    })}\n`;
+
+    const retriedJournal = `${blockedJournal}${JSON.stringify({
+      event: "check_recorded",
+      checkId: "3",
+      startedAt: "2026-04-20T10:04:00.000Z",
+      recordedAt: "2026-04-20T10:05:00.000Z",
+      name: "Viewer cannot write",
+      expected: "A viewer's update is dropped.",
+      status: "passed",
+      observed: "A replayed editor frame from the viewer never reached the editor.",
+      evidence: [],
+      retryOf: "2",
+    })}\n`;
+
+    async function runWithTurns(
+      journals: { current: string },
+      turns: Partial<
+        Record<
+          "qa" | "review" | "follow-up",
+          (request: CodexExecutionRequest) => Promise<string | null>
+        >
+      >,
+    ) {
+      const root = await mkdtemp(join(tmpdir(), "qa-review-"));
+      const calls: { turn: string; request: CodexExecutionRequest }[] = [];
+
+      const agent = new CodexStructuredQaAdapter(
+        new RecordingWorkspaceResolver(),
+        new StaticRuntimePolicy(),
+        "QA",
+        "codex",
+        undefined,
+        undefined,
+        { enabled: [], disabled: [] },
+        new RecordingOutputCommandRunner(passedVerdict()),
+        async () => journals.current,
+        undefined,
+        [],
+        async (request, turn) => {
+          calls.push({ turn, request });
+          const handler = turns[turn];
+
+          if (!handler) {
+            throw new Error(`Unexpected ${turn} turn`);
+          }
+
+          return handler(request);
+        },
+      );
+
+      try {
+        const report = await agent.run({ ...qaInput(), artifactDirectory: root });
+
+        const saved = await readFile(join(root, "diagnostics/qa-review.json"), "utf8").catch(
+          () => null,
+        );
+
+        return { report, calls, saved };
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    }
+
+    it("has a read-only reviewer challenge a blocked check and lets QA retry it in the same session", async () => {
+      const journals = { current: blockedJournal };
+
+      const { report, calls, saved } = await runWithTurns(journals, {
+        qa: async () =>
+          JSON.stringify({ outcome: "passed", summary: "Board loads; viewer write untested." }),
+        review: async (request) => {
+          expect(request).toMatchObject({ ephemeral: true, sandbox: "read-only" });
+          expect(request.overrides).toBeUndefined();
+          expect(request.prompt).toContain("Viewer cannot write");
+          expect(request.prompt).toContain("Reuse the app's own traffic");
+          expect(request.prompt).not.toContain("Open board");
+          await expect(readFile(request.outputSchema ?? "", "utf8")).resolves.toContain(
+            "coversMainChange",
+          );
+
+          return reviewReply("challenge");
+        },
+        "follow-up": async (request) => {
+          expect(request.prompt).toContain("Route to try: Capture an editor update frame");
+          expect(request.prompt).toContain("retryOf set to the check's number");
+          expect(request.overrides).toContain("mcp_servers.qa_checks.enabled=true");
+          journals.current = retriedJournal;
+
+          return JSON.stringify({ outcome: "passed", summary: "Viewer writes are dropped." });
+        },
+      });
+
+      expect(calls.map((call) => call.turn)).toEqual(["qa", "review", "follow-up"]);
+      expect(report).toMatchObject({ outcome: "passed", summary: "Viewer writes are dropped." });
+      expect(report.checks.map((check) => [check.checkId, check.status])).toEqual([
+        ["1", "passed"],
+        ["3", "passed"],
+      ]);
+      expect(JSON.parse(saved ?? "null")).toMatchObject({
+        reviews: [{ checkId: "2", decision: "challenge" }],
+      });
+    });
+
+    it("lets QA block the run when the reviewer accepts a blocked check of the main change", async () => {
+      const { report, calls } = await runWithTurns(
+        { current: blockedJournal },
+        {
+          qa: async () =>
+            JSON.stringify({
+              outcome: "blocked",
+              summary: "Viewer write untested.",
+              blockingReason: "Viewer write rejection, the main change, is unverified.",
+            }),
+          review: async () => reviewReply("accept"),
+        },
+      );
+
+      expect(calls.map((call) => call.turn)).toEqual(["qa", "review"]);
+      expect(report).toMatchObject({
+        outcome: "blocked",
+        blockingReason: "Viewer write rejection, the main change, is unverified.",
+      });
+    });
+
+    it("keeps QA's result when the review fails", async () => {
+      const { report, calls, saved } = await runWithTurns(
+        { current: blockedJournal },
+        {
+          qa: async () => JSON.stringify({ outcome: "passed", summary: "Board loads." }),
+          review: async () => {
+            throw new Error("review timed out");
+          },
+        },
+      );
+
+      expect(calls.map((call) => call.turn)).toEqual(["qa", "review"]);
+      expect(report.outcome).toBe("passed");
+      expect(saved).toContain("did not produce a valid reply");
+    });
+
+    it("skips the review when a check failed", async () => {
+      const failed = blockedJournal.replace('"status":"passed"', '"status":"failed"');
+
+      const { report, calls } = await runWithTurns(
+        { current: failed },
+        {
+          qa: async () => JSON.stringify({ summary: "Board failed." }),
+        },
+      );
+
+      expect(calls.map((call) => call.turn)).toEqual(["qa"]);
+      expect(report.outcome).toBe("failed");
+    });
+  });
 
   it("prepares repositories and invokes Codex with QA MCP overrides", async () => {
     vi.stubEnv("PLAYWRIGHT_MCP_SECRETS_FILE", undefined);
@@ -544,15 +712,15 @@ describe("CodexStructuredQaAdapter", () => {
     expect(prompt).toContain("Never record several checks at once");
     expect(prompt).toContain("name the screenshots that show the result");
     expect(prompt).toContain("its output cannot be attached");
-    expect(prompt).toContain("Outcome: Factory decides it from the recorded checks");
+    expect(prompt).toContain("Outcome: any failed check fails the run");
+    expect(prompt).toContain("Otherwise you decide");
     expect(prompt).toContain(
       "Pull requests: client: https://github.com/example-org/client/pull/42 (factory/task-1)",
     );
     expect(prompt).toContain("Cards must load.");
     expect(prompt).toContain("reading the diff alone never passes QA");
     expect(prompt).toContain("Do not update Notion, merge, commit, push");
-    expect(prompt).toContain('{"summary":"Concise result summary:');
-    expect(prompt).not.toContain('"outcome":"passed"');
+    expect(prompt).toContain('{"outcome":"passed|blocked","summary":"Concise result summary:');
   });
 
   it("starts a local backend instead of using the staging API", async () => {
@@ -574,6 +742,23 @@ describe("CodexStructuredQaAdapter", () => {
     expect(prompt).not.toContain("PRODUCT_STAGING_QA_PASSWORD");
   });
 });
+
+function reviewReply(decision: "accept" | "challenge") {
+  return JSON.stringify({
+    reviews: [
+      {
+        checkId: "2",
+        decision,
+        coversMainChange: true,
+        reason: "The app's own frames can be replayed.",
+        route:
+          decision === "challenge"
+            ? "Capture an editor update frame and send it from the viewer."
+            : null,
+      },
+    ],
+  });
+}
 
 const PASSED_JOURNAL = `${JSON.stringify({
   event: "check_recorded",

@@ -262,7 +262,11 @@ test("a recorded API check attaches its verified request log and blanks the toke
       const serialized = await readFile(journalPath, "utf8");
       expect(serialized.trim().split("\n")).toHaveLength(2);
 
-      const report = assembleQaReport("Topics listed", serialized);
+      const report = assembleQaReport(
+        { summary: "Topics listed", outcome: null, blockingReason: null },
+        serialized,
+      );
+
       expect(report.outcome).toBe("passed");
 
       const finalized = await finalizeQaArtifacts(packagingInput(artifacts), report);

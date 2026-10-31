@@ -36,7 +36,7 @@ Name wrong implementations that could still pass: an allow rule that is too broa
 
 ## 5. Reconcile
 
-After testing, sort each obligation into verified, failed, blocked, or excluded with a reason. An attempt, a setup step or a missing result is not verification. The factory decides the outcome from the recorded checks (see the playbook's **Outcome**).
+After testing, sort each obligation into verified, failed, blocked, or excluded with a reason. An attempt, a setup step or a missing result is not verification. Decide the outcome from that sort as the playbook's **Outcome** describes: an unverified obligation that is the task's main change keeps the run from passing.
 
 ## Plan format
 

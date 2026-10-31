@@ -124,6 +124,47 @@ it("leaves execution errors to the workflow caller", async () => {
   await expect(runtime.run(request)).rejects.toBe(error);
 });
 
+it("runs a fresh read-only session and refuses to change a resumed session's sandbox", async () => {
+  const runner = { run: vi.fn<OutputCommandRunner["run"]>().mockResolvedValue(true) };
+
+  const runtime = new CodexRuntime(
+    { executable: "codex", mcps: { enabled: [], disabled: [] } },
+    runner,
+  );
+
+  await expect(
+    runtime.run({
+      workspace: "/workspace",
+      prompt: "review",
+      sandbox: "read-only",
+      ephemeral: true,
+    }),
+  ).resolves.toBe(true);
+  expect(runner.run).toHaveBeenCalledExactlyOnceWith(
+    "codex",
+    [
+      "exec",
+      "--cd",
+      "/workspace",
+      "--skip-git-repo-check",
+      "--sandbox",
+      "read-only",
+      "--color",
+      "never",
+      "--ephemeral",
+      "-",
+    ],
+    "review",
+  );
+  expect(() =>
+    runtime.runResume("11111111-1111-4111-8111-111111111111", {
+      workspace: "/workspace",
+      prompt: "continue",
+      sandbox: "read-only",
+    }),
+  ).toThrow("Invalid Codex resume request");
+});
+
 it("resumes an explicit persisted thread instead of starting a new Codex session", async () => {
   const runner = { run: vi.fn<OutputCommandRunner["run"]>().mockResolvedValue(true) };
 

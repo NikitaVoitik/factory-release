@@ -45,13 +45,13 @@ const INVOCATION_TRACE = v.object({
   nodeGypCache: v.optional(v.string()),
 });
 
-async function fixture(registry: RegistryFixture, failure = false) {
+async function fixture(registry: RegistryFixture, failure = false, review = false) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "qa-session-startup-")));
   const sourceHome = join(root, "installed-codex");
   const bin = join(root, "bin");
   await mkdir(sourceHome);
   await mkdir(bin);
-  await writeFile(join(sourceHome, "config.toml"), JSON.stringify({ registry, failure }));
+  await writeFile(join(sourceHome, "config.toml"), JSON.stringify({ registry, failure, review }));
   await writeFile(
     join(sourceHome, "auth.json"),
     JSON.stringify({ tokens: { access_token: INVOCATION_TOKEN } }),
@@ -82,6 +82,33 @@ if (args[0] !== "exec") process.exit(5);
 fs.writeFileSync(path.join(directory, "last-prompt.txt"), fs.readFileSync(0, "utf8"));
 const images = args.filter(arg => arg.startsWith("--image=")).map(arg => arg.slice("--image=".length));
 if (images.length) fs.writeFileSync(path.join(directory, "images-seen.json"), JSON.stringify(images.map(image => ({path: image, mode: (fs.statSync(image).mode & 0o777).toString(8), data: fs.readFileSync(image).toString("base64")}))));
+// Review mode: QA records a passed and a blocked check, an ephemeral reviewer
+// challenges the blocked one, and the resumed QA thread retries it.
+if (config.review) {
+  const out = args[args.indexOf("--output-last-message") + 1];
+  if (args.includes("--ephemeral")) {
+    fs.writeFileSync(path.join(directory, "review-args.json"), JSON.stringify(args));
+    fs.writeFileSync(out, JSON.stringify({reviews: [{checkId: "2", decision: "challenge", coversMainChange: true, reason: "The app's frames can be replayed.", route: "Replay an editor frame from the viewer."}]}));
+    process.exit(0);
+  }
+  const artifactArg = args.find(arg => arg.startsWith("mcp_servers.qa_checks.env.FACTORY_QA_ARTIFACT_DIR="));
+  const journal = path.join(JSON.parse(artifactArg.slice(artifactArg.indexOf("=") + 1)), "internal", "qa-checks.jsonl");
+  const session = path.join(home, "sessions", "2026", "09", "27", "rollout-2026-09-27T12-00-00-${THREAD}.jsonl");
+  fs.mkdirSync(path.dirname(session), {recursive: true});
+  fs.mkdirSync(path.dirname(journal), {recursive: true});
+  if (!fs.existsSync(session)) fs.writeFileSync(session, JSON.stringify({type: "session_meta", payload: {id: "${THREAD}"}}) + "\\n");
+  fs.appendFileSync(session, JSON.stringify({type: "event_msg", payload: {type: "synthetic_turn"}}) + "\\n");
+  const check = (checkId, status, extra) => JSON.stringify({event: "check_recorded", checkId, startedAt: "2026-09-27T12:00:00.000Z", recordedAt: "2026-09-27T12:01:00.000Z", name: checkId === "1" ? "Board loads" : "Viewer cannot write", expected: "It works.", status, observed: "Observed " + status + ".", evidence: [], ...extra}) + "\\n";
+  if (args[1] === "resume") {
+    fs.appendFileSync(journal, check("3", "passed", {retryOf: "2"}));
+    fs.writeFileSync(out, JSON.stringify({outcome: "passed", summary: "Viewer writes are dropped."}));
+  } else {
+    fs.writeFileSync(journal, check("1", "passed") + check("2", "blocked"));
+    fs.writeFileSync(out, JSON.stringify({outcome: "passed", summary: "Viewer writes untested."}));
+  }
+  process.stdin.resume();
+  process.exit(0);
+}
 // Structured QA reaches the real CLI transport, then fails without a model turn.
 if (args.includes("mcp_servers.playwright.enabled=true")) {
   const gitProof = cp.spawnSync("/usr/bin/git", ["credential", "fill"], {input: "protocol=https\\nhost=github.com\\n\\n", encoding: "utf8", env: process.env});
@@ -783,6 +810,123 @@ test.each(["explicit", "home-fallback"])(
   // like the native guidance workflow above, rather than one isolated turn.
   30_000,
 );
+
+test("structured QA runs an ephemeral read-only review and resumes its own thread for the follow-up", async () => {
+  const f = await fixture([], false, true);
+  const database = openFactoryDatabase(":memory:");
+  const store = new TaskStore(database);
+
+  try {
+    const source = new NotionApiTaskSource("synthetic-token", async (input) => {
+      const url = new URL(new Request(input).url);
+
+      return url.pathname.startsWith("/v1/pages/")
+        ? Response.json({
+            id: CONVERSATION,
+            properties: {
+              "Task ID": { type: "unique_id", unique_id: { prefix: "ECM", number: 43 } },
+              Task: { type: "title", title: [{ plain_text: "Synthetic review" }] },
+              Summary: { type: "rich_text", rich_text: [] },
+              Complexity: { type: "select", select: { name: "S" } },
+              "Type of task ": { type: "multi_select", multi_select: [] },
+              "GitHub Pull Requests": { type: "relation", relation: [] },
+            },
+          })
+        : Response.json({ results: [], has_more: false, next_cursor: null });
+    });
+
+    const input = await source.fetchTask(
+      `https://www.notion.so/${CONVERSATION.replaceAll("-", "")}`,
+    );
+
+    const admission = store.acceptNotionTrigger(input, "Prepped", "2026-05-01T12:00:00Z");
+
+    if (admission.outcome !== "accepted") {
+      throw new Error("Expected Notion QA task admission");
+    }
+
+    const request = store.reserveNextWorkOrder(
+      "attempt/review",
+      digestAttemptCredential("synthetic"),
+    );
+
+    if (!request) {
+      throw new Error("Expected QA request");
+    }
+
+    const { message: _message, ...common } = f.work;
+
+    await f.run({
+      ...common,
+      kind: "structured-qa",
+      input: {
+        request: v.parse(WORKER_LAUNCH_REQUEST_SCHEMA, request),
+        authorization: { bearerToken: "synthetic" },
+        runtimeSelection: { client: "staging", backend: "staging" },
+        resultUrls: {
+          passed: `${f.endpoint}/result/passed`,
+          failed: `${f.endpoint}/result/failed`,
+          blocked: `${f.endpoint}/result/blocked`,
+        },
+      },
+    });
+
+    const execs = (await f.trace()).filter((call) => call.args[0] === "exec");
+    expect(execs).toHaveLength(3);
+    const [qa, review, followUp] = execs.map((call) => call.args);
+
+    expect(qa).not.toContain("resume");
+    expect(qa).toContain("mcp_servers.playwright.enabled=true");
+    // The reviewer starts fresh, ephemeral and read-only, without any MCP server.
+    expect(review).toEqual(
+      expect.arrayContaining(["--ephemeral", "read-only", 'sandbox_mode="read-only"']),
+    );
+    expect(review).toContain("--output-schema");
+    expect(review).toEqual(
+      expect.arrayContaining(["--model", "gpt-6.1-sol", 'model_reasoning_effort="high"']),
+    );
+    expect(review?.filter((arg) => /^mcp_servers\..+\.enabled=true$/u.test(arg))).toEqual([]);
+    expect(review?.join("\n")).not.toContain("sandbox_workspace_write");
+    // The follow-up continues QA's own thread with QA's tools.
+    expect(followUp?.slice(0, 2)).toEqual(["exec", "resume"]);
+    expect(followUp?.at(-2)).toBe(THREAD);
+    expect(followUp).toContain("mcp_servers.qa_checks.enabled=true");
+
+    const artifacts = join(
+      f.root,
+      "worker-artifacts",
+      `task-${encodeURIComponent(admission.task.id)}`,
+      "attempt-attempt%2Freview",
+    );
+
+    expect(
+      JSON.parse(await readFile(join(artifacts, "diagnostics", "qa-review.json"), "utf8")),
+    ).toMatchObject({
+      reviews: [{ checkId: "2", decision: "challenge", coversMainChange: true }],
+    });
+
+    for (const name of [
+      "invocation-summary.json",
+      "invocation-summary-2-review.json",
+      "invocation-summary-3-follow-up.json",
+    ]) {
+      // eslint-disable-next-line no-await-in-loop -- each turn keeps its own diagnostics summary
+      await expect(stat(join(artifacts, "diagnostics", name))).resolves.toBeDefined();
+    }
+
+    // The synthetic git cannot report revisions, so the delivered outcome is
+    // blocked for that reason; the retried check still replaced the blocked one.
+    expect(f.callbacks[0]).toMatchObject({
+      checks: [
+        { checkId: "1", status: "passed" },
+        { checkId: "3", status: "passed" },
+      ],
+    });
+  } finally {
+    database.$client.close();
+    await f.cleanup();
+  }
+}, 30_000);
 
 test("a turn interrupted by the run timeout resumes from the saved checkpoint", async () => {
   const f = await fixture([]);

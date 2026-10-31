@@ -29,7 +29,8 @@ import {
   requireAgentInvocation,
   type AgentConfig,
 } from "./agent-config.ts";
-import { CodexStructuredQaAdapter } from "./adapters/structured-qa.ts";
+import { CodexStructuredQaAdapter, type QaTurn } from "./adapters/structured-qa.ts";
+import { QA_REVIEW_MODEL } from "./qa-review.ts";
 import { prepareAgentGuidance } from "./agent-guidance.ts";
 import { createProductWorkspaceResolver } from "./product-workspace-resolver.ts";
 import { codexPluginOverrides } from "./codex-plugin.ts";
@@ -233,12 +234,19 @@ async function executeLocked(
 
   const invocation = join(directory, `turn-${randomUUID()}`);
   await ensureDirectory(invocation, true);
-  const replyPath = join(invocation, "reply.txt");
   await writeCache(cachePath, { ...expected, ready: false });
   let executed = false;
+  let turns = 0;
   let structuredArtifactDirectory: string | undefined;
 
-  const invoke = (request: CodexExecutionRequest, structured: boolean): Promise<string> =>
+  // One QA turn per invocation. After it, structured QA may run an independent
+  // review in a fresh ephemeral session and one follow-up turn in QA's thread;
+  // the checkpoint still holds exactly QA's single rollout.
+  const invoke = (
+    request: CodexExecutionRequest,
+    structured: boolean,
+    turn: QaTurn = "qa",
+  ): Promise<string> =>
     withLocalAgentEnvironment(
       environment,
       home,
@@ -260,11 +268,15 @@ async function executeLocked(
           Object.assign(agentEnvironment, githubEnvironment);
         }
 
-        if (executed) {
+        if (turn === "qa" ? executed : !executed || !structured) {
           throw new Error("A QA invocation cannot execute multiple Codex turns");
         }
 
         executed = true;
+        turns += 1;
+        // The first turn keeps the original file names; later turns are numbered.
+        const suffix = turns === 1 ? "" : `-${turns}-${turn}`;
+        const replyPath = join(invocation, `reply${suffix}.txt`);
 
         const roots = [request.workspace, ...(request.additionalDirectories ?? [])];
 
@@ -291,7 +303,7 @@ async function executeLocked(
         }
 
         const diagnostics: InvocationDiagnosticContext = {
-          directory: join(invocation, "invocation-diagnostics"),
+          directory: join(invocation, `invocation-diagnostics${suffix}`),
           credentialHome:
             environment.CODEX_HOME ??
             (environment.HOME ? join(environment.HOME, ".codex") : undefined),
@@ -315,7 +327,20 @@ async function executeLocked(
           diagnostics,
         );
 
-        let settings = config.codex;
+        // The reviewer only reads: no MCP servers, plugins or Factory tools.
+        let settings =
+          turn === "review"
+            ? {
+                ...config.codex,
+                ...QA_REVIEW_MODEL,
+                mcps: {
+                  enabled: [],
+                  disabled: [
+                    ...new Set([...config.codex.mcps.enabled, ...config.codex.mcps.disabled]),
+                  ],
+                },
+              }
+            : config.codex;
 
         if (!structured) {
           try {
@@ -356,26 +381,38 @@ async function executeLocked(
           ...request,
           additionalDirectories: undefined,
           outputLastMessage: replyPath,
-          prompt: [
-            structured
-              ? "This turn is structured QA. Only this turn's task, evidence journal and final report contract authorize a QA result. Previous conversation replies are not verdicts."
-              : "This turn is conversational QA, not a QA execution or verdict. Preserve the caller's requested conversational reply format, including action JSON when requested. A request to run checks is only a handoff to the coordinator's structured QA workflow, never permission to execute checks in this turn. Do not return a structured QA report or run browsers, mail, deployments, coordinator callbacks or host SSH. Stay in the private scratch workspace. The factory delivers the reply.",
-            request.prompt,
-          ].join("\n\n"),
+          prompt:
+            turn === "review"
+              ? request.prompt
+              : [
+                  structured
+                    ? "This turn is structured QA. Only this turn's task, evidence journal and final report contract authorize a QA result. Previous conversation replies are not verdicts."
+                    : "This turn is conversational QA, not a QA execution or verdict. Preserve the caller's requested conversational reply format, including action JSON when requested. A request to run checks is only a handoff to the coordinator's structured QA workflow, never permission to execute checks in this turn. Do not return a structured QA report or run browsers, mail, deployments, coordinator callbacks or host SSH. Stay in the private scratch workspace. The factory delivers the reply.",
+                  request.prompt,
+                ].join("\n\n"),
           // exec resume has no --cd/--add-dir. The runner sets cwd, and Codex's
           // supported config supplies the same code-owned sandbox write roots.
-          overrides: [
-            ...(request.overrides ?? []),
-            // Codex shell filtering must preserve the same nonsecret cache paths
-            // supplied to the CLI and its other children.
-            ...Object.entries({ ...packageCaches, ...githubEnvironment }).map(
-              ([key, path]) => `shell_environment_policy.set.${key}=${JSON.stringify(path)}`,
-            ),
-            'sandbox_mode="workspace-write"',
-            `sandbox_workspace_write.writable_roots=${JSON.stringify(roots)}`,
-            `sandbox_workspace_write.network_access=${structured}`,
-          ],
+          overrides:
+            turn === "review"
+              ? [...(request.overrides ?? []), 'sandbox_mode="read-only"']
+              : [
+                  ...(request.overrides ?? []),
+                  // Codex shell filtering must preserve the same nonsecret cache paths
+                  // supplied to the CLI and its other children.
+                  ...Object.entries({ ...packageCaches, ...githubEnvironment }).map(
+                    ([key, path]) => `shell_environment_policy.set.${key}=${JSON.stringify(path)}`,
+                  ),
+                  'sandbox_mode="workspace-write"',
+                  `sandbox_workspace_write.writable_roots=${JSON.stringify(roots)}`,
+                  `sandbox_workspace_write.network_access=${structured}`,
+                ],
         };
+
+        // A follow-up continues the thread QA's turn created or resumed.
+        const resumeThread =
+          turn === "follow-up"
+            ? (work.threadId ?? (await expectedRollout(codexHome, work)).threadId)
+            : work.threadId;
 
         const completed = await withInvocationDiagnostics(
           diagnostics,
@@ -386,8 +423,8 @@ async function executeLocked(
           },
           async () => {
             try {
-              return work.threadId
-                ? await codex.runResume(work.threadId, prepared)
+              return turn !== "review" && resumeThread
+                ? await codex.runResume(resumeThread, prepared)
                 : await codex.run(prepared);
             } finally {
               // Even failed/timed-out turns must not leave writers or orphan services.
@@ -396,8 +433,8 @@ async function executeLocked(
             }
           },
           structuredArtifactDirectory
-            ? join(structuredArtifactDirectory, "diagnostics", "invocation-summary.json")
-            : join(invocation, "invocation-summary.json"),
+            ? join(structuredArtifactDirectory, "diagnostics", `invocation-summary${suffix}.json`)
+            : join(invocation, `invocation-summary${suffix}.json`),
         );
 
         if (!completed) {
@@ -407,6 +444,7 @@ async function executeLocked(
         await checkedDirectory(home);
         await checkedDirectory(codexHome);
         await checkedDirectory(invocation);
+        // Also proves an ephemeral review left QA's single rollout alone.
         await expectedRollout(codexHome, work);
 
         return readBounded(replyPath, CONVERSATION_TEXT_BYTES);
@@ -485,7 +523,7 @@ async function executeLocked(
       undefined,
       undefined,
       codexPluginOverrides(config.codex.plugins),
-      (request) => invoke(request, true),
+      (request, turn) => invoke(request, true, turn),
       environment,
     );
 

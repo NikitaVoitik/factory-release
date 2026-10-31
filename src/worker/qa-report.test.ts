@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   assembleQaReport,
-  parseQaReplySummary,
+  parseQaReply,
   parseQaReport,
   type QaEvidencePackage,
 } from "./qa-report.ts";
 
-const SUMMARY = "The requested behavior works.";
+const SUMMARY_TEXT = "The requested behavior works.";
+
+const SUMMARY = { summary: SUMMARY_TEXT, outcome: null, blockingReason: null };
 
 function recorded(checkId: string, status: "passed" | "failed" | "blocked", evidence?: string[]) {
   return {
@@ -31,7 +33,7 @@ describe("QA reports", () => {
 
     expect(report).toEqual({
       outcome: "passed",
-      summary: SUMMARY,
+      summary: SUMMARY_TEXT,
       blockingReason: null,
       repositories: [],
       checks: [
@@ -71,7 +73,7 @@ describe("QA reports", () => {
     );
 
     expect(report.outcome).toBe(outcome);
-    expect(report.summary).toBe(SUMMARY);
+    expect(report.summary).toBe(SUMMARY_TEXT);
     expect(report.checks.map((check) => check.status)).toEqual(statuses);
     expect(report.blockingReason?.slice(0, reason?.length) ?? null).toBe(reason);
   });
@@ -131,21 +133,67 @@ describe("QA reports", () => {
     expect(report.blockingReason).toContain("unknown or already retried check");
   });
 
-  it("ignores an outcome the agent states in its reply", () => {
-    const summary = parseQaReplySummary(
-      JSON.stringify({ outcome: "passed", summary: "All good.", blockingReason: null }),
+  it("lets the agent block a run whose blocked checks matter, within the floors", () => {
+    const checks = journal(recorded("1", "passed"), recorded("2", "blocked"));
+
+    const blocked = parseQaReply(
+      JSON.stringify({
+        outcome: "blocked",
+        summary: "Expiry is unverified.",
+        blockingReason: "Ticket expiry, the main change, is unverified.",
+      }),
     );
 
-    expect(summary).toBe("All good.");
-    expect(assembleQaReport(summary, journal(recorded("1", "failed"))).outcome).toBe("failed");
+    expect(assembleQaReport(blocked, checks)).toMatchObject({
+      outcome: "blocked",
+      summary: "Expiry is unverified.",
+      blockingReason: "Ticket expiry, the main change, is unverified.",
+    });
+    expect(
+      assembleQaReport(parseQaReply('{"outcome":"blocked","summary":"Not enough."}'), checks),
+    ).toMatchObject({
+      outcome: "blocked",
+      blockingReason: "QA did not pass the run. Not verified: Check 2",
+    });
+    expect(
+      assembleQaReport(parseQaReply('{"outcome":"passed","summary":"Enough."}'), checks).outcome,
+    ).toBe("passed");
   });
 
-  it("reads the summary from JSON or plain prose and treats no reply as missing", () => {
-    expect(parseQaReplySummary('{"summary":"Checked."}')).toBe("Checked.");
-    expect(parseQaReplySummary("  Checked in prose.  ")).toBe("Checked in prose.");
-    expect(parseQaReplySummary("x".repeat(5000))).toHaveLength(4001);
-    expect(parseQaReplySummary("   ")).toBeNull();
-    expect(parseQaReplySummary(null)).toBeNull();
+  it.each([
+    ["a failed check", [recorded("1", "passed"), recorded("2", "failed")], "passed", "failed"],
+    ["no passed check", [recorded("1", "blocked")], "passed", "blocked"],
+    ["a reply claiming failure", [recorded("1", "passed")], "failed", "passed"],
+  ] as const)(
+    "keeps the floors when the reply disagrees with %s",
+    (_label, records, claimed, outcome) => {
+      const reply = parseQaReply(JSON.stringify({ outcome: claimed, summary: "Claimed." }));
+
+      expect(assembleQaReport(reply, journal(...records)).outcome).toBe(outcome);
+    },
+  );
+
+  it("reads the reply from JSON or plain prose and treats no reply as missing", () => {
+    expect(parseQaReply('{"summary":"Checked."}')).toEqual({
+      summary: "Checked.",
+      outcome: null,
+      blockingReason: null,
+    });
+    expect(parseQaReply('{"summary":"Checked.","outcome":"passed","blockingReason":null}')).toEqual(
+      {
+        summary: "Checked.",
+        outcome: "passed",
+        blockingReason: null,
+      },
+    );
+    expect(parseQaReply("  Checked in prose.  ")).toEqual({
+      summary: "Checked in prose.",
+      outcome: null,
+      blockingReason: null,
+    });
+    expect(parseQaReply("x".repeat(5000))?.summary).toHaveLength(4001);
+    expect(parseQaReply("   ")).toBeNull();
+    expect(parseQaReply(null)).toBeNull();
   });
 
   it("blocks a run without a reply but keeps its checks", () => {
@@ -191,7 +239,7 @@ describe("QA reports", () => {
       parseQaReport(
         JSON.stringify({
           outcome: "passed",
-          summary: SUMMARY,
+          summary: SUMMARY_TEXT,
           blockingReason: null,
           checks: [check],
           repositories: [],
@@ -206,7 +254,7 @@ describe("QA reports", () => {
       parseQaReport(
         JSON.stringify({
           outcome: "passed",
-          summary: SUMMARY,
+          summary: SUMMARY_TEXT,
           blockingReason: null,
           checks: [
             {

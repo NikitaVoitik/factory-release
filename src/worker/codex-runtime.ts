@@ -26,6 +26,8 @@ export interface CodexExecutionRequest {
   readonly outputLastMessage?: string;
   readonly json?: boolean;
   readonly ephemeral?: boolean;
+  /** Shell sandbox for a fresh session; resumed sessions keep their own. */
+  readonly sandbox?: "read-only" | "workspace-write";
   /** Code-owned Codex --config values, applied after the role's settings. */
   readonly overrides?: readonly string[];
   /** Absolute paths of private image files attached to this turn's prompt. */
@@ -57,7 +59,8 @@ export class CodexRuntime<Runner extends CommandRunner = OutputCommandRunner> {
       !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(threadId) ||
       request.ephemeral ||
       request.additionalDirectories?.length ||
-      request.outputSchema
+      request.outputSchema ||
+      request.sandbox
     ) {
       throw new Error("Invalid Codex resume request");
     }
@@ -88,7 +91,7 @@ export class CodexRuntime<Runner extends CommandRunner = OutputCommandRunner> {
       request.workspace,
       "--skip-git-repo-check",
       "--sandbox",
-      "workspace-write",
+      request.sandbox ?? "workspace-write",
     ];
 
     for (const directory of request.additionalDirectories ?? []) {
