@@ -86,6 +86,13 @@ if (images.length) fs.writeFileSync(path.join(directory, "images-seen.json"), JS
 // challenges the blocked one, and the resumed QA thread retries it.
 if (config.review) {
   const out = args[args.indexOf("--output-last-message") + 1];
+  // Like the native CLI: disabling a server the config does not define is invalid.
+  // A server is defined by the base config or by a command override in the same call.
+  const known = [...config.registry.map(entry => entry.name), ...args.filter(arg => /^mcp_servers\\.[^.]+\\.command=/.test(arg)).map(arg => arg.split(".")[1])];
+  if (args.some(arg => /^mcp_servers\\..+\\.enabled=false$/.test(arg) && !known.some(name => arg === "mcp_servers." + name + ".enabled=false"))) {
+    process.stderr.write("Error loading config.toml: invalid transport");
+    process.exit(12);
+  }
   if (args.includes("--ephemeral")) {
     fs.writeFileSync(path.join(directory, "review-args.json"), JSON.stringify(args));
     fs.writeFileSync(out, JSON.stringify({reviews: [{checkId: "2", decision: "challenge", coversMainChange: true, reason: "The app's frames can be replayed.", route: "Replay an editor frame from the viewer."}]}));
@@ -812,7 +819,8 @@ test.each(["explicit", "home-fallback"])(
 );
 
 test("structured QA runs an ephemeral read-only review and resumes its own thread for the follow-up", async () => {
-  const f = await fixture([], false, true);
+  // Like the worker: the base config defines agentmail; only QA's turn defines playwright.
+  const f = await fixture([{ name: "agentmail" }], false, true);
   const database = openFactoryDatabase(":memory:");
   const store = new TaskStore(database);
 
@@ -886,6 +894,9 @@ test("structured QA runs an ephemeral read-only review and resumes its own threa
       expect.arrayContaining(["--model", "gpt-6.1-sol", 'model_reasoning_effort="high"']),
     );
     expect(review?.filter((arg) => /^mcp_servers\..+\.enabled=true$/u.test(arg))).toEqual([]);
+    expect(review?.filter((arg) => /^mcp_servers\..+\.enabled=false$/u.test(arg))).toEqual([
+      "mcp_servers.agentmail.enabled=false",
+    ]);
     expect(review?.join("\n")).not.toContain("sandbox_workspace_write");
     // The follow-up continues QA's own thread with QA's tools.
     expect(followUp?.slice(0, 2)).toEqual(["exec", "resume"]);

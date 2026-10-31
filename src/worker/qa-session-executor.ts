@@ -327,22 +327,12 @@ async function executeLocked(
           diagnostics,
         );
 
-        // The reviewer only reads: no MCP servers, plugins or Factory tools.
-        let settings =
-          turn === "review"
-            ? {
-                ...config.codex,
-                ...QA_REVIEW_MODEL,
-                mcps: {
-                  enabled: [],
-                  disabled: [
-                    ...new Set([...config.codex.mcps.enabled, ...config.codex.mcps.disabled]),
-                  ],
-                },
-              }
-            : config.codex;
+        let settings = config.codex;
 
-        if (!structured) {
+        // Conversations and the reviewer get no MCP servers. Disable exactly the
+        // servers Codex has loaded: disabling one it does not define (such as
+        // playwright, which only QA's own turn defines) is an invalid transport.
+        if (!structured || turn === "review") {
           try {
             // Read the native, loaded registry in the exact execution environment.
             // Role defaults may name absent servers; partial definitions are invalid.
@@ -360,13 +350,15 @@ async function executeLocked(
               throw new Error("Invalid registry");
             }
 
-            settings = {
-              ...config.codex,
-              mcps: {
-                enabled: [],
-                disabled: [...new Set(registry.output.map(({ name }) => name))],
-              },
+            const mcps = {
+              enabled: [],
+              disabled: [...new Set(registry.output.map(({ name }) => name))],
             };
+
+            settings =
+              turn === "review"
+                ? { ...config.codex, ...QA_REVIEW_MODEL, mcps }
+                : { ...config.codex, mcps };
           } catch {
             // Native output may contain URLs, credentials and configuration values.
             throw new Error("QA MCP registry discovery failed");
