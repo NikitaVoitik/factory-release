@@ -36,6 +36,7 @@ test("factory host command switches SQLite safely and restores only a pre-admiss
   const coordinator = `factory-deploy-coordinator-${id}`;
   const volume = `factory-deploy-data-${id}`;
   const caddyVolume = `factory-deploy-caddy-${id}`;
+  const configVolume = `factory-deploy-config-${id}`;
   const panel = `${coordinator}-panel`;
   const panelTls = `${coordinator}-panel-tls`;
   const base = process.env.FACTORY_CONTAINER_IMAGE ?? `factory-deploy-base:${id}`;
@@ -130,6 +131,16 @@ test("factory host command switches SQLite safely and restores only a pre-admiss
     const unhealthy = await publish("unhealthy", 'CMD ["node","-e","process.exit(1)"]');
     await docker("volume", "create", volume);
     await docker("volume", "create", caddyVolume);
+    await docker("volume", "create", configVolume);
+
+    const configSource = await docker(
+      "volume",
+      "inspect",
+      configVolume,
+      "--format",
+      "{{.Mountpoint}}",
+    );
+
     const source = await docker("volume", "inspect", volume, "--format", "{{.Mountpoint}}");
 
     const caddySource = await docker(
@@ -151,6 +162,10 @@ test("factory host command switches SQLite safely and restores only a pre-admiss
       `${volume}:/var/lib/factory`,
       "-v",
       `${caddyVolume}:/var/lib/factory-caddy`,
+      "-v",
+      `${configVolume}:/etc/factory`,
+      "-e",
+      `PROOF_CONFIG_SOURCE=${configSource}`,
       "-e",
       `PROOF_DATA_SOURCE=${source}`,
       "-e",
@@ -473,6 +488,17 @@ test("factory host command switches SQLite safely and restores only a pre-admiss
 
     expect(await docker("inspect", coordinator, "--format", "{{.Config.Image}}")).toBe(next);
     await panelEnv(managementToken);
+    // Generated dummy bundle: delivery is file-only, readable by the panel UID, never env data.
+    await host(
+      "sh",
+      "-c",
+      'printf \'{"appId":"1234567","privateKey":"synthetic-not-a-real-key"}\\n\' > /etc/factory/github-app.json && chown 1000:1000 /etc/factory/github-app.json && chmod 400 /etc/factory/github-app.json',
+    );
+    await host("chmod", "644", "/etc/factory/github-app.json");
+    await expect(deploy(next, "replace")).rejects.toThrow(
+      'FACTORY_DEPLOY={"status":"control-panel-configuration"}',
+    );
+    await host("chmod", "400", "/etc/factory/github-app.json");
     await deploy(next, "replace");
 
     const inspect = async (name: string) =>
@@ -490,6 +516,22 @@ test("factory host command switches SQLite safely and restores only a pre-admiss
     expect(panelState.HostConfig.NetworkMode).toBe("host");
     expect(panelState.Config.Env).toContain("FACTORY_API_ORIGIN=http://127.0.0.1:3213");
     expect(panelState.Config.Env.join("\n")).not.toContain("FACTORY_EXECUTION_MODE");
+    expect(panelState.Config.Env).toContain(
+      "FACTORY_GITHUB_APP_CREDENTIALS_FILE=/run/secrets/factory-github-app.json",
+    );
+    expect(panelState.Config.Env.join("\n")).not.toContain("synthetic-not-a-real-key");
+    expect(await docker("exec", panel, "cat", "/run/secrets/factory-github-app.json")).toContain(
+      '"appId":"1234567"',
+    );
+    await expect(
+      docker("exec", panel, "sh", "-c", "echo changed >> /run/secrets/factory-github-app.json"),
+    ).rejects.toThrow();
+    expect(await docker("inspect", coordinator, "--format", "{{json .Mounts}}")).not.toContain(
+      "github-app",
+    );
+    expect(await docker("inspect", panelTls, "--format", "{{json .Mounts}}")).not.toContain(
+      "github-app",
+    );
     const tlsState = await inspect(panelTls);
     expect(tlsState.Config.Image).toMatch(/^docker\.io\/library\/caddy@sha256:[0-9a-f]{64}$/u);
     expect(tlsState.HostConfig.NetworkMode).toBe("host");
@@ -715,6 +757,7 @@ test("factory host command switches SQLite safely and restores only a pre-admiss
 
     await docker("volume", "rm", volume).catch(() => undefined);
     await docker("volume", "rm", caddyVolume).catch(() => undefined);
+    await docker("volume", "rm", configVolume).catch(() => undefined);
     await docker("volume", "rm", registryVolume).catch(() => undefined);
 
     await docker("image", "rm", ...images.toReversed()).catch(() => undefined);
@@ -734,7 +777,9 @@ test("factory host command switches SQLite safely and restores only a pre-admiss
     ).split("\n");
 
     errors.push(
-      ...[volume, caddyVolume, registryVolume].filter((name) => remainingVolumes.includes(name)),
+      ...[volume, caddyVolume, configVolume, registryVolume].filter((name) =>
+        remainingVolumes.includes(name),
+      ),
       ...images.filter((image) => remainingImages.includes(image)),
     );
 

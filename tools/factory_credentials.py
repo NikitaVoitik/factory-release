@@ -46,6 +46,12 @@ existing local copy is removed. The coordinator role has no s3:ListBucket, so S3
 reports a missing key as AccessDenied; both NoSuchKey and AccessDenied are treated
 as absence, while any other failure still fails the download.
 
+coordinator/github-app.json is a separate optional appId/privateKey bundle, published
+with publish-github-app directly from a private PEM source. --github-app-file installs
+it for the panel only (runtime UID/GID, mode 0400); never merge it into an env file.
+It follows the same optional-object absence policy as the control panel. All objects
+are validated before replacement. GitHub, not this tool, establishes app authorization.
+
 Every downloaded payload is validated before local replacement. Replacement is
 atomic per file, NOT across a set: stop runtimes before changing credentials/TLS.
 No secret payload, subprocess stderr, provider response or source path is logged.
@@ -77,9 +83,10 @@ OBJECTS = (
     "codex/auth.json", "github/token", "coordinator/runtime.env",
     "worker/codex-config.toml", "worker/playwright-secrets.env", "worker/deployments.json",
     "worker/runtime.env", "tls/coordinator.crt", "tls/coordinator.key", "tls/ca.crt",
-    "operator-env/factory.env", "coordinator/control-panel.env",
+    "operator-env/factory.env", "coordinator/control-panel.env", "coordinator/github-app.json",
 ) + QA_ENV_OBJECTS
 CONTROL_PANEL_OBJECT = "coordinator/control-panel.env"
+GITHUB_APP_OBJECT = "coordinator/github-app.json"
 CONTROL_PANEL_KEYS = frozenset({
     "FACTORY_UI_URL", "FACTORY_UI_GOOGLE_CLIENT_ID", "FACTORY_UI_GOOGLE_CLIENT_SECRET",
     "FACTORY_UI_SESSION_SECRET", "FACTORY_API_ORIGIN", "FACTORY_CONTROL_PLANE_TOKEN",
@@ -311,6 +318,25 @@ def validate_deployments(text):
         require(bool(value.get(provider + "Token")), "Missing deployment provider credential.")
 
 
+def validate_github_app(text):
+    value = json.loads(text)
+    require(isinstance(value, dict) and set(value) == {"appId", "privateKey"},
+            "GitHub App bundle requires exactly appId and privateKey.")
+    app_id, key = value["appId"], value["privateKey"]
+    require(isinstance(app_id, str) and re.fullmatch(r"[1-9][0-9]{0,15}", app_id) is not None
+            and int(app_id) <= 9007199254740991, "GitHub App ID must be a positive safe integer.")
+    require(isinstance(key, str) and re.fullmatch(
+        r"-----BEGIN (RSA PRIVATE KEY|PRIVATE KEY)-----\n[A-Za-z0-9+/=\r\n]+-----END \1-----\n?",
+        key) is not None, "GitHub App key must be an unencrypted RSA PEM.")
+    with tempfile.TemporaryDirectory(prefix="factory-app-validation-", dir=temporary_root()) as temp:
+        source = save_stage(Path(temp), "key.pem", key.encode())
+        run(["openssl", "rsa", "-in", str(source), "-passin", "pass:", "-check", "-noout"])
+        modulus = run(["openssl", "rsa", "-in", str(source), "-passin", "pass:", "-modulus", "-noout"])
+        require(re.fullmatch(rb"Modulus=[A-Fa-f0-9]+\n?", modulus) is not None
+                and int(modulus.split(b"=", 1)[1], 16).bit_length() >= 2048,
+                "GitHub App RSA key must be at least 2048 bits.")
+
+
 def validate(key, data, *, consumer=None):
     require(key in OBJECTS, "Unsupported credential object.")
     require(0 < len(data) <= LIMIT and b"\0" not in data, "Credential payload is empty, oversized or contains NUL.")
@@ -359,6 +385,8 @@ def validate(key, data, *, consumer=None):
             validate_playwright_secrets(text)
         elif key == CONTROL_PANEL_OBJECT:
             validate_control_panel(text)
+        elif key == GITHUB_APP_OBJECT:
+            validate_github_app(text)
         elif key.endswith("/runtime.env"):
             require(all(ord(char) >= 32 or char in "\r\n" for char in text)
                     and "\r" not in text.replace("\r\n", ""), "Runtime env contains unsupported control characters.")
@@ -476,6 +504,21 @@ def runtime_identity(value):
     return uid, gid
 
 
+def publish_github_app(args):
+    require(platform.system() == "Darwin", "Credential publication is restricted to the designated Mac.")
+    require(bool(args.profile), "Publication requires an explicit operator AWS profile.")
+    key = read_private(args.private_key_source).decode("utf-8")
+    data = json.dumps({"appId": args.app_id, "privateKey": key}).encode()
+    validate(GITHUB_APP_OBJECT, data)
+    check_target(args)
+    with tempfile.TemporaryDirectory(prefix="factory-app-publish-", dir=temporary_root()) as temp:
+        payload = save_stage(Path(temp), "payload", data)
+        aws(args, "s3api", "put-object", "--bucket", args.bucket, "--key", GITHUB_APP_OBJECT,
+            "--body", str(payload), "--server-side-encryption", "AES256",
+            "--expected-bucket-owner", args.account_id)
+    print("GitHub App credential published privately. Prepare and deploy the panel before connecting.")
+
+
 def install(path, data, uid, gid, mode, *, dir_uid, dir_gid, dir_mode, preserve_parent=False):
     path = private_path(str(path))
     with directory(path.parent, create=True) as parent:
@@ -535,6 +578,9 @@ def download(args):
     require(not qa_env or args.consumer == "worker", "QA envs are worker-only downloads.")
     control_panel = getattr(args, "control_panel_env", None)
     require(not control_panel or args.consumer == "coordinator", "The control panel env is a coordinator-only download.")
+    github_app = getattr(args, "github_app_file", None)
+    require(not github_app or (args.consumer == "coordinator" and control_panel),
+            "GitHub App credentials require a coordinator control panel download.")
     paths = [private_path(value) for value in (args.runtime_env, args.codex_dir, args.github_dir, args.tls_dir)]
     if args.consumer == "worker":
         paths.append(paths[0].parent / "playwright-secrets.env")
@@ -546,6 +592,9 @@ def download(args):
     if control_panel:
         control_panel = private_path(control_panel)
         paths.append(control_panel)
+    if github_app:
+        github_app = private_path(github_app)
+        paths.append(github_app)
     require(all(a != b and a not in b.parents and b not in a.parents
                 for i, a in enumerate(paths) for b in paths[i + 1:]), "Credential destination paths must be separate, nonoverlapping locations.")
     require(args.tls_dir == "/etc/factory/tls", "TLS installation is pinned to /etc/factory/tls.")
@@ -574,6 +623,7 @@ def download(args):
                 "--expected-bucket-owner", args.account_id, "--range", f"bytes=0-{LIMIT}", str(target))
             payloads[key] = validate(key, read_private(str(target)), consumer=args.consumer)
         panel_payload = None
+        app_payload = None
         if control_panel:
             target = Path(temp) / "control-panel"
             fetched = aws(args, "s3api", "get-object", "--bucket", args.bucket, "--key", CONTROL_PANEL_OBJECT,
@@ -581,6 +631,13 @@ def download(args):
                           absent=True)
             if fetched is not None:
                 panel_payload = validate(CONTROL_PANEL_OBJECT, read_private(str(target)))
+        if github_app and panel_payload is not None:
+            target = Path(temp) / "github-app"
+            fetched = aws(args, "s3api", "get-object", "--bucket", args.bucket, "--key", GITHUB_APP_OBJECT,
+                          "--expected-bucket-owner", args.account_id, "--range", f"bytes=0-{LIMIT}", str(target),
+                          absent=True)
+            if fetched is not None:
+                app_payload = validate(GITHUB_APP_OBJECT, read_private(str(target)))
         bundle = stage_tls(Path(temp), payloads)
         if args.consumer == "coordinator":
             tls_receipt = tls_tool("install-coordinator", "--bundle", str(bundle), "--hostname", args.tls_hostname)
@@ -618,10 +675,16 @@ def download(args):
             install(control_panel, panel_payload, 0, 0, 0o600, dir_uid=0, dir_gid=0, dir_mode=0o700, preserve_parent=True)
         elif control_panel:
             remove_private(control_panel)
+        if app_payload is not None:
+            install(github_app, app_payload, uid, gid, 0o400,
+                    dir_uid=0, dir_gid=0, dir_mode=0o700, preserve_parent=True)
+        elif github_app:
+            remove_private(github_app)
     print(json.dumps({
         "consumer": args.consumer, "runtime_env": str(env), "codex_dir": str(codex),
         "github_dir": str(github), "tls_directory": tls_directory,
         **({"control_panel_env": str(control_panel) if panel_payload is not None else None} if control_panel else {}),
+        **({"github_app_file": str(github_app) if app_payload is not None else None} if github_app else {}),
     }))
 
 
@@ -645,7 +708,8 @@ def download_qa_env(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    handlers = {"publish": publish, "download": download, "download-qa-env": download_qa_env}
+    handlers = {"publish": publish, "publish-github-app": publish_github_app,
+                "download": download, "download-qa-env": download_qa_env}
     for command in handlers:
         child = sub.add_parser(command)
         child.add_argument("--account-id", required=True)
@@ -657,6 +721,10 @@ def main():
             child.add_argument("--github-auth-token", action="store_true")
             child.add_argument("--tls-bundle", help="Private three-file leaf bundle required for every TLS object")
             child.add_argument("--tls-hostname")
+        elif command == "publish-github-app":
+            child.add_argument("--app-id", required=True)
+            child.add_argument("--private-key-source", required=True,
+                               help="Absolute private PEM path outside Git/workspace/evidence; contents never enter argv or an env file.")
         elif command == "download":
             child.add_argument("--consumer", choices=("coordinator", "worker"), required=True)
             child.add_argument("--runtime-env", required=True)
@@ -668,6 +736,7 @@ def main():
             child.add_argument("--runtime-user", required=True)
             child.add_argument("--qa-deployments", action="store_true", help="Install worker/deployments.json root-only for the deployment metadata helper; worker consumer only.")
             child.add_argument("--control-panel-env", help="Coordinator only: install optional coordinator/control-panel.env here root-only 0600; an absent object removes this file and leaves the panel unconfigured.")
+            child.add_argument("--github-app-file", help="Coordinator panel only: install optional coordinator/github-app.json here for runtime UID/GID, mode 0400. Requires --control-panel-env; absent/denied object removes the local copy.")
             child.add_argument("--qa-envs", action="store_true", help="Also install the four product QA envs and the QA app GitHub Packages token (from github/token) root-only; worker consumer only. Missing/invalid objects fail startup.")
         else:
             child.add_argument("--repository", choices=QA_REPOSITORIES, default="server")

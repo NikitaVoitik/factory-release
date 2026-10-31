@@ -41,8 +41,9 @@ Style with Tailwind utilities and the theme tokens in `globals.css` (`primary`, 
   blocked implementation, replay a completed QA trigger, and synchronize pending evidence delivery. Pausing leaves active work
   running. Retrying uses the observed task version and refuses active/quarantined/native-held work.
 - Agents and connections: inspect current model, reasoning, invocation, connector, plugin and
-  integration configuration. These settings are read-only. GitHub App setup, account linking and
-  agent configuration editing require future backend capabilities; no pretend controls are shown.
+  integration configuration. Every signed-in workspace user can connect the shared GitHub App and
+  open GitHub to configure its repository access. Agent configuration and other integrations remain
+  read-only. GitHub PR publishing still uses its existing runtime credentials in this slice.
 
 QA follows its original trigger. `Prepped` selects candidate/local QA; `In QA` verifies staging.
 **Retry QA** in task details replays the last QA attempt's saved trigger and task inputs, without
@@ -81,6 +82,56 @@ Set server-only variables using `.env.example`:
 Register `${FACTORY_UI_URL}/auth/callback` as an authorized redirect URI for your Google OAuth Web
 client. Enable access for your Workspace organization and provide its client ID/secret privately.
 Never put credentials in `NEXT_PUBLIC_*` variables or commit `.env` files.
+
+### Shared GitHub App connection
+
+Factory has no administrator role or per-user connection ownership: all verified workspace users
+have the same connection controls. There is one shared app installation in `example-org`. GitHub still
+enforces its own permissions for installing the app, approving requests, or changing repository
+access; Factory does not bypass those restrictions.
+
+One-time setup by someone able to register a GitHub App in the organization:
+
+1. Register an organization-owned app, for example **Factory**, with its chosen avatar.
+   Use the Factory UI origin as its homepage.
+2. Set **Setup URL** to `${FACTORY_UI_URL}/auth/github/callback`. This is an installation setup
+   redirect, not a user OAuth callback. Leave **Redirect on update** off: access configuration
+   happens on GitHub; return to Connections and refresh to see the verified changes.
+3. Grant repository **Contents: read/write** and **Pull requests: read/write** for future bot
+   publishing. Metadata read access is included. No administration or branch-protection bypass is
+   needed. Webhooks and user OAuth authorization are not required for this slice; disable webhook
+   delivery if unused. Restrict installation to the owning account when registering the app.
+4. Generate a private key. For production, follow [private app provisioning](../docs/control-panel.md#github-app-credentials):
+   publish the App ID and PEM together to the private credential bucket, prepare the stopped host,
+   and deploy. The UI reads the read-only bundle selected by
+   `FACTORY_GITHUB_APP_CREDENTIALS_FILE`. The PEM is never a Docker environment value.
+   For local use only, `FACTORY_GITHUB_APP_ID` and `FACTORY_GITHUB_APP_PRIVATE_KEY` remain supported;
+   the latter must be actual multiline PEM. GitHub's PKCS#1 RSA keys and PKCS#8 RSA PEM are supported.
+   A configured file takes precedence and fails closed if unavailable or invalid; it never falls
+   back to inline credentials. Do not put a key in this repository, browser configuration, or chat.
+   No OAuth client secret, personal token, or manually configured installation ID is needed.
+5. Any workspace user can open **Connections → Connect GitHub**. Install the app for `example-org`
+   and select repositories. If GitHub requires organization approval, complete that approval there
+   and return to Connections; a pending request is not reported as a verified installation.
+
+The server authenticates the configured app, discovers its `example-org` installation, checks its
+identity and suspension status, and lists every accessible repository. It requests a metadata-only
+installation token for inspection; tokens are never returned to the browser or saved locally.
+The app's long-lived private key lives only in the private secret store and mounted credential file.
+GitHub remains authoritative, so access changes and uninstallation appear on the next page load,
+including after a Factory restart. No local connection database or schema migration is required.
+
+Install initiation requires a same-origin POST and a valid workspace session. The ten-minute signed
+state cookie is bound to that exact session. The setup redirect checks state and independently
+compares the returned installation ID with the configured app's verified `example-org` installation;
+it cannot associate a supplied arbitrary installation with Factory or claim ownership by a user.
+Callbacks without a valid flow fail safely. Installing directly on GitHub still appears on the next
+Connections page load because discovery does not depend on the callback.
+
+The card distinguishes missing server configuration, no installation, suspension and verification
+failure. Connected installations show repository access and whether the write grants are present.
+**Connected does not mean PR publishing has switched identities**: wiring the publisher to this app
+is a separate next slice. This UI flow does not push commits, create PRs, or merge anything.
 
 The Factory backend must run the matching code with `FACTORY_CONTROL_PLANE_TOKEN` configured.
 Management routes under `/control-plane/v1/` are served only by a separate authenticated listener on
@@ -121,7 +172,8 @@ pnpm client:check
 pnpm exec playwright test tests/api/control-plane.spec.ts --project=api --workers=1
 ```
 
-`client:check` runs formatting, strict Oxlint, route generation/type checks, a production build and
+`client:check` runs formatting, strict Oxlint, route generation/type checks, a production build,
+HTTP GitHub connection contracts and
 Playwright contracts at desktop/mobile sizes. Tests use an isolated backend and independently signed
 synthetic sessions. They verify evidence navigation, admission behavior, imports/retries, anonymous,
 expired and wrong-domain denial, and cross-origin rejection. Successful interactions attach

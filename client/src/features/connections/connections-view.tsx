@@ -1,6 +1,6 @@
 "use client";
 
-import { BookOpen, FileCheck2, GitFork, MessageSquare, ShieldCheck } from "lucide-react";
+import { BookOpen, FileCheck2, MessageSquare, ShieldCheck } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import {
   Card,
@@ -16,16 +16,25 @@ import { UserAvatar } from "@/components/nav-user";
 import { ConsoleState } from "@/features/factory/console-state";
 import type { ControlSnapshot } from "@/lib/contracts";
 import { cn } from "@/lib/utils";
+import type { GitHubConnection } from "@/server/github";
+import { GitHubConnectionCard } from "./github-connection";
 
-export function ConnectionsView(props: { user: { name: string; email: string } }) {
+interface ConnectionsProps {
+  user: { name: string; email: string };
+  github: GitHubConnection;
+  githubFailed: boolean;
+}
+
+export function ConnectionsView(props: ConnectionsProps) {
   return (
-    <ConsoleState>
-      {(snapshot) => <Connections snapshot={snapshot} user={props.user} />}
-    </ConsoleState>
+    <div className="flex flex-col gap-4">
+      <GitHubConnectionCard connection={props.github} failed={props.githubFailed} />
+      <ConsoleState>{(snapshot) => <Connections snapshot={snapshot} {...props} />}</ConsoleState>
+    </div>
   );
 }
 
-function Connections(props: { snapshot: ControlSnapshot; user: { name: string; email: string } }) {
+function Connections(props: ConnectionsProps & { snapshot: ControlSnapshot }) {
   const connections = props.snapshot.connections;
 
   return (
@@ -51,16 +60,6 @@ function Connections(props: { snapshot: ControlSnapshot; user: { name: string; e
           description="Verified reports and artifacts are retained in S3."
           connected={connections.evidence}
           detail="Open a task’s Evidence tab to inspect package warnings, checks and Notion delivery."
-        />
-        <ConnectionCard
-          icon={GitFork}
-          name="GitHub"
-          description="Factory reads linked PRs and publishes implementation work."
-          connected={null}
-          detail={
-            connections.github +
-            ". Dedicated GitHub App identity and Slack account linking are not configured through this API yet."
-          }
         />
       </div>
       <SectionCard

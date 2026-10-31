@@ -89,6 +89,10 @@ class CoordinatorPreparationContracts(unittest.TestCase):
                 return '[{"addr_info":[{"local":"10.0.0.10"}]}]'
             if arguments[0] == sys.executable and arguments[2] == "download":
                 staged = Path(arguments[arguments.index("--runtime-env") + 1])
+                # The key is a separate panel-only file, never merged into either env file.
+                self.assertIn("--github-app-file", arguments)
+                app_file = Path(arguments[arguments.index("--github-app-file") + 1])
+                self.assertEqual(app_file, base / "github-app.json")
                 staged.write_text(
                     "FACTORY_CODEX_CLOUD_ENVIRONMENT_ID=synthetic\n"
                     "FACTORY_CODEX_CLOUD_BASE_BRANCH=main\n"

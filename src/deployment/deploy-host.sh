@@ -16,6 +16,7 @@ qa_backup_ready=0
 qa_phase=preflight
 # Optional operator console: same image digest, its own private env file, behind Caddy.
 panel_env=/etc/factory/control-panel.env
+panel_github_file=/etc/factory/github-app.json
 panel=factory-control-panel
 panel_tls=factory-control-panel-tls
 panel_host=''
@@ -178,6 +179,7 @@ panel_configuration() {
   local line name value token='' url secret key
   declare -A settings=()
   panel_host=''
+  panel_github=()
   [[ -e "$panel_env" || -L "$panel_env" ]] || return 0
   private_file "$panel_env" || return 1
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -208,6 +210,15 @@ panel_configuration() {
      ${#secret} -ge 32 && ${#key} -ge 32 && "$secret" != "$key" && "$token" == "$key" ]] || return 1
   [[ "$url" =~ ^https://([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+)$ ]] || return 1
   panel_host="${BASH_REMATCH[1]}"
+  if [[ -e "$panel_github_file" || -L "$panel_github_file" ]]; then
+    [[ -f "$panel_github_file" && ! -L "$panel_github_file" &&
+       "$(realpath -e "$panel_github_file")" == "$panel_github_file" &&
+       "$(stat -c %u:%g:%a:%h "$panel_github_file")" == 1000:1000:400:1 ]] || return 1
+    panel_github=(
+      --mount "type=bind,source=$panel_github_file,target=/run/secrets/factory-github-app.json,readonly"
+      -e FACTORY_GITHUB_APP_CREDENTIALS_FILE=/run/secrets/factory-github-app.json
+    )
+  fi
 }
 stop_panel() { docker rm -f "$panel" "$panel_tls" >/dev/null || true; }
 panel_image() {
@@ -225,6 +236,7 @@ start_panel() {
     docker run -d --init --name "$panel" --platform linux/amd64 --restart on-failure:5 \
       --network host --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
       --env-file "$panel_env" -e NODE_ENV=production -e HOSTNAME=127.0.0.1 -e PORT=3100 \
+      "${panel_github[@]}" \
       -e NEXT_TELEMETRY_DISABLED=1 --workdir /opt/factory-control-panel/client \
       "$1" node server.js >/dev/null &&
     docker run -d --name "$panel_tls" --platform linux/amd64 --restart on-failure:5 \

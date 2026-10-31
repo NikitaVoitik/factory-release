@@ -430,6 +430,7 @@ def main():
                 "--runtime-user", "1000", "--tls-dir", str(base / "tls"),
                 "--tls-hostname", hostname,
                 "--control-panel-env", str(staged_panel),
+                "--github-app-file", str(base / "github-app.json"),
             ], environment, timeout=180))
             settings = docker_environment(regular_file(staged_env, private=True))
             # Optional console: absent object means not configured (and any old copy goes).

@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -42,6 +43,107 @@ SETTINGS = {
 def payload(settings=None, extra=""):
     lines = [f"{name}={value}" for name, value in (settings or SETTINGS).items()]
     return ("# Synthetic control panel\n" + "\n".join(lines) + "\n" + extra).encode()
+
+
+def github_app_payload():
+    key = subprocess.run(
+        ["openssl", "genrsa", "2048"], check=True,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ).stdout.decode()
+    return json.dumps({"appId": "1234567", "privateKey": key}).encode()
+
+
+# Failure inventory: wrong/missing app IDs, non-RSA/encrypted/malformed keys, public or linked
+# sources, unsafe source locations, payload leakage, and worker consumption. Download failure
+# must preserve the installed credential; optional absence must remove it. Keys below are
+# generated transient fixtures, never real credentials or committed PEM material.
+class GitHubAppPublication(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="factory-github-app-contract-")
+        self.addCleanup(self.temp.cleanup)
+        self.source = Path(self.temp.name) / "app.pem"
+        self.data = github_app_payload()
+        self.source.write_text(json.loads(self.data)["privateKey"])
+        self.source.chmod(0o600)
+        self.args = argparse.Namespace(
+            account_id="123456789012", region="eu-west-1", profile="synthetic-operator",
+            bucket="factory-credentials-123456789012-eu-west-1",
+            app_id="1234567", private_key_source=str(self.source),
+        )
+        self.uploaded = []
+
+    def provider(self, args, *command):
+        self.assertEqual(command[:2], ("s3api", "put-object"))
+        self.assertEqual(command[command.index("--key") + 1], "coordinator/github-app.json")
+        self.assertEqual(command[command.index("--server-side-encryption") + 1], "AES256")
+        staged = Path(command[command.index("--body") + 1])
+        self.assertEqual(stat.S_IMODE(staged.stat().st_mode), 0o600)
+        self.uploaded.append(staged.read_bytes())
+        return b"{}"
+
+    def publish(self):
+        output = io.StringIO()
+        with patch.object(credentials, "check_target"), \
+                patch.object(credentials.platform, "system", return_value="Darwin"), \
+                patch.object(credentials, "aws", self.provider), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            credentials.publish_github_app(self.args)
+        self.assertNotIn(self.source.read_text(), output.getvalue())
+        self.assertNotIn(str(self.source), output.getvalue())
+
+    def test_publishes_app_id_and_real_multiline_key_as_one_private_object(self):
+        self.publish()
+        self.assertEqual(len(self.uploaded), 1)
+        self.assertEqual(json.loads(self.uploaded[0]), json.loads(self.data))
+
+    def test_publication_keeps_the_designated_mac_and_explicit_profile_boundary(self):
+        for system, profile in (("Linux", "synthetic-operator"), ("Darwin", None)):
+            with self.subTest(system=system, profile=profile):
+                self.args.profile = profile
+                with patch.object(credentials.platform, "system", return_value=system), \
+                        patch.object(credentials, "aws") as provider:
+                    with self.assertRaises(credentials.CredentialError):
+                        credentials.publish_github_app(self.args)
+                    provider.assert_not_called()
+
+    def test_invalid_id_key_or_source_never_reaches_provider(self):
+        valid_key = self.source.read_bytes()
+        cases = [
+            ("0", valid_key, 0o600), ("1234567\n", valid_key, 0o600),
+            ("9007199254740992", valid_key, 0o600),
+            ("1234567", b"not a key", 0o600),
+            ("1234567", b"-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n", 0o600),
+            ("1234567", valid_key, 0o644),
+        ]
+        for app_id, key, mode in cases:
+            with self.subTest(app_id=app_id, mode=mode):
+                self.args.app_id = app_id
+                self.source.write_bytes(key)
+                self.source.chmod(mode)
+                with self.assertRaises(credentials.CredentialError):
+                    self.publish()
+                self.assertEqual(self.uploaded, [])
+        self.source.chmod(0o600)
+        self.source.write_bytes(valid_key)
+        link = self.source.with_name("linked.pem")
+        link.symlink_to(self.source)
+        self.args.private_key_source = str(link)
+        with self.assertRaises((credentials.CredentialError, OSError)):
+            self.publish()
+        self.assertEqual(self.uploaded, [])
+
+    def test_rejects_non_rsa_keys_and_unexpected_bundle_fields(self):
+        ec = subprocess.run(
+            ["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        ).stdout.decode()
+        for value in (
+            {"appId": "1234567", "privateKey": ec},
+            {**json.loads(self.data), "NODE_OPTIONS": "unsafe"},
+        ):
+            with self.subTest(fields=list(value)):
+                with self.assertRaises(credentials.CredentialError):
+                    credentials.validate("coordinator/github-app.json", json.dumps(value).encode())
 
 
 class ControlPanelValidation(unittest.TestCase):
@@ -120,6 +222,8 @@ class ControlPanelDownload(unittest.TestCase):
         self.panel = self.private / "control-panel.env"
         self.object = payload()
         self.failure = None
+        self.app_object = None
+        self.app_failure = None
         self.requested = []
         self.addCleanup(patch.stopall)
         patch.object(credentials, "check_target", self.target).start()
@@ -153,10 +257,18 @@ class ControlPanelDownload(unittest.TestCase):
                 raise credentials.CredentialError("Provider/tool operation failed.")
             Path(command[-1]).write_bytes(self.object)
             return b"{}"
+        if key == "coordinator/github-app.json":
+            self.assertTrue(absent)
+            if self.app_failure == "provider":
+                raise credentials.CredentialError("Provider/tool operation failed.")
+            if self.app_object is None:
+                return None
+            Path(command[-1]).write_bytes(self.app_object)
+            return b"{}"
         Path(command[-1]).write_bytes(objects[key])
         return b"{}"
 
-    def download(self, consumer="coordinator"):
+    def download(self, consumer="coordinator", github_app=False):
         args = argparse.Namespace(
             account_id="123456789012", region="eu-west-1", profile=None, consumer=consumer,
             runtime_env=str(self.private / "runtime.env"), codex_dir=str(self.private / "codex"),
@@ -165,6 +277,7 @@ class ControlPanelDownload(unittest.TestCase):
             tls_ca_sha256=None if consumer == "coordinator" else "a" * 64,
             runtime_user="1000", qa_envs=False, qa_deployments=False,
             control_panel_env=str(self.panel),
+            github_app_file=str(self.private / "github-app.json") if github_app else None,
         )
         output = io.StringIO()
         with patch.object(credentials, "aws", self.provider), \
@@ -199,6 +312,36 @@ class ControlPanelDownload(unittest.TestCase):
     def test_worker_consumer_cannot_request_the_panel(self):
         with self.assertRaises(credentials.CredentialError):
             self.download(consumer="worker")
+        self.assertEqual(self.requested, [])
+
+    def test_app_bundle_is_runtime_readonly_and_absence_unconfigures(self):
+        self.app_object = github_app_payload()
+        receipt = self.download(github_app=True)
+        installed = self.private / "github-app.json"
+        self.assertEqual(receipt["github_app_file"], str(installed))
+        self.assertEqual(installed.read_bytes(), self.app_object)
+        info = installed.stat()
+        self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)), (1000, 1000, 0o400))
+        self.app_object = None
+        receipt = self.download(github_app=True)
+        self.assertIsNone(receipt["github_app_file"])
+        self.assertFalse(installed.exists())
+
+    def test_bad_app_bundle_or_provider_error_preserves_previous_key(self):
+        self.app_object = github_app_payload()
+        self.download(github_app=True)
+        installed = self.private / "github-app.json"
+        original = installed.read_bytes()
+        for failure, data in (("provider", self.app_object), (None, b'{"privateKey":"invalid"}')):
+            with self.subTest(failure=failure):
+                self.app_failure, self.app_object = failure, data
+                with self.assertRaises(credentials.CredentialError):
+                    self.download(github_app=True)
+                self.assertEqual(installed.read_bytes(), original)
+
+    def test_worker_cannot_request_app_bundle(self):
+        with self.assertRaises(credentials.CredentialError):
+            self.download(consumer="worker", github_app=True)
         self.assertEqual(self.requested, [])
 
 

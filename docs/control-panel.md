@@ -11,7 +11,7 @@ internet :80/:443 ─► factory-control-panel-tls (Caddy, pinned digest, host n
                         │  reverse_proxy 127.0.0.1:3100
                         ▼
                      factory-control-panel (coordinator image digest, host network,
-                        │  UID 1000, --env-file /etc/factory/control-panel.env only)
+                        │  UID 1000, private env file and optional read-only GitHub credential file)
                         │  http://127.0.0.1:3213 + FACTORY_CONTROL_PLANE_TOKEN
                         ▼
                      factory-coordinator (bridge network; 0.0.0.0:3213 inside the
@@ -99,6 +99,84 @@ Workspace accounts.
    previous local copy.
 4. **Deploy** an image built from this revision with the normal
    `pnpm factory deploy coordinator --image <ecr repo@sha256> --replace` flow.
+
+## GitHub App credentials
+
+All signed-in workspace users share one GitHub App connection; there is no admin role. GitHub still
+controls who can install/configure the app in `example-org`. Register the app with Setup URL
+`https://factory.example.com/auth/github/callback` as described in the [client guide](../client/README.md#shared-github-app-connection).
+
+App ID **1234567** is the configured owner's supplied ID. The private key stays on the designated
+Mac until explicitly uploaded. Do not attach it to chat, copy it into this repository, paste it
+into shell commands, encode it into a Docker env file, or publish an image containing it.
+
+### Publish from your Mac
+
+Use the reviewed version of `tools/factory_credentials.py` from this change. Prerequisites:
+Python 3, OpenSSL, AWS CLI v2, and the existing operator AWS profile with write access to the
+Factory credential bucket. Set `ACCOUNT`, `REGION`, and `PROFILE` to your actual Factory AWS
+account, credential-bucket region, and operator profile; they are not GitHub values.
+
+From the repository root, replace the PEM filename below with the exact downloaded filename:
+
+```sh
+set +x
+KEY="$HOME/Downloads/REPLACE-WITH-EXACT-KEY-FILENAME.pem"
+chmod 600 "$KEY"
+python3 -B tools/factory_credentials.py publish-github-app \
+  --account-id "$ACCOUNT" --region "$REGION" --profile "$PROFILE" \
+  --app-id 1234567 --private-key-source "$KEY"
+```
+
+The command keeps the existing designated-Mac / explicit-profile restriction. It refuses public,
+symlinked, hardlinked, encrypted, non-RSA, malformed or undersized keys and source/workspace/evidence
+paths. It validates the RSA key with OpenSSL and uploads a single `coordinator/github-app.json`
+object containing `appId` and `privateKey`, using S3 SSE-S3 encryption and expected bucket-owner
+checks. Key contents stay out of command arguments, logs and shell history. Temporary staging is
+private and removed afterward; your original downloaded file remains in place. Existing app
+credentials at that object key are replaced, so coordinate rotation with the release operator.
+
+### Prepare and deploy
+
+1. In the **external AWS configuration**, add only
+   `arn:aws:s3:::factory-credentials-<ACCOUNT>-<REGION>/coordinator/github-app.json` to the
+   coordinator role's exact `s3:GetObject` resources. Do not grant this key to the QA worker or
+   give the UI AWS credentials. Do not broaden bucket or prefix access. This repository change
+   does not apply IAM changes.
+2. Follow [release preparation](release-preparation.md) before maintenance: prepare the reviewed
+   tools and candidate image, pass required checks and native proofs, then use the existing
+   stopped-host preparation and immutable-image deployment protocol. Do not hand-restart running
+   consumers or begin a drain to build/debug the release.
+3. `prepare_coordinator_host.py` requests `--github-app-file /etc/factory/github-app.json`
+   alongside the panel env. The credential helper validates the bundle before replacing any
+   downloaded credentials, installs it as UID/GID `1000:1000`, mode `0400`, and keeps it out of
+   both env files. The parent remains root-managed. Replacement is atomic per file, not across
+   the full credential set; preparation requires stopped consumers.
+4. The deployment command checks the file's type, ownership and mode before draining. It bind-mounts
+   it **read-only into the UI container only** at `/run/secrets/factory-github-app.json` and sets
+   `FACTORY_GITHUB_APP_CREDENTIALS_FILE` to that path. Neither the coordinator nor Caddy receives
+   the file. The UI bounds/parses the file, signs with the key and verifies the app with GitHub.
+
+The bundle is optional, following the panel's existing absence policy: missing or AccessDenied
+counts as not configured (S3 cannot distinguish missing from denied without ListBucket). Preparation
+removes a previous local bundle on absence or when the panel is absent. Other provider failures or
+invalid bundles abort without replacing the installed credential. A configured mounted file that
+cannot be read or parsed shows **Unable to verify**; it never falls back to personal credentials.
+Removing the S3 object is therefore an explicit unconfiguration action, not a safe rotation step.
+
+### Verify without displaying the key
+
+- Sign into Factory, open **Connections**, and confirm the app can be connected. After installation
+  for `example-org`, check the verified app name, repository list and write grants.
+- On the host, `sudo stat -c '%u:%g %a' /etc/factory/github-app.json` should report `1000:1000 400`.
+  Do not `cat` the bundle or include it in diagnostics.
+- Inspect only mount metadata if needed:
+  `sudo docker inspect -f '{{json .Mounts}}' factory-control-panel` should show the secret's
+  destination with `"RW":false`. Never dump all container environment settings; the panel's
+  existing Google/session secrets are still environment values.
+
+This slice does **not** switch Git pushes or PR creation to the app, deploy anything automatically,
+create the app on GitHub, or upload a real key from this runner.
 
 ## Verify
 
