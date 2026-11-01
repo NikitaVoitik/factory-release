@@ -62,7 +62,7 @@ ${
         // must terminate/reap the CLI itself, not merely race its promise.
         await expect(
           Promise.race([
-            source.isMerged("https://github.com/example-org/server/pull/733"),
+            source.stateOf("https://github.com/example-org/server/pull/733"),
             new Promise<never>((_resolve, reject) => {
               guard = setTimeout(
                 () => reject(new Error("Test guard expired without CLI cleanup")),

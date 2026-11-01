@@ -87,7 +87,7 @@ describe("CoordinatorRunner", () => {
       1_000,
       undefined,
       undefined,
-      { isMerged: async () => false },
+      { stateOf: async () => "open" as const },
     );
 
     try {

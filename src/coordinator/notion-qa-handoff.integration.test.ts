@@ -48,7 +48,16 @@ describe("successful QA Notion handoff", () => {
     ["merged", "In QA", ["MERGED", "MERGED"], "QA Passed"],
     ["open", "In QA", ["OPEN", "OPEN"], "In review"],
     ["mixed repositories", "In QA", ["MERGED", "OPEN"], "In review"],
-    ["closed without merge", "In QA", ["MERGED", "CLOSED"], "In review"],
+    // Closed without merging is discarded: the repository's next older PR decides,
+    // and a repository whose PRs were all discarded does not hold the task.
+    ["all server PRs closed without merge", "In QA", ["MERGED", "CLOSED"], "QA Passed"],
+    [
+      "newest server PR discarded, older merged",
+      "In QA",
+      ["MERGED", "DISCARDED_MERGED"],
+      "QA Passed",
+    ],
+    ["newest server PR discarded, older open", "In QA", ["MERGED", "DISCARDED_OPEN"], "In review"],
     ["merged Prepped", "Prepped", ["MERGED", "MERGED"], "QA Passed"],
     ["unavailable", "In QA", ["OPEN", null], "In review"],
     ["malformed", "In QA", ["OPEN", "invalid"], "In review"],
@@ -89,13 +98,18 @@ describe("successful QA Notion handoff", () => {
             return states[1] === null ? null : "{}";
           }
 
-          const state = url.includes("/client/")
-            ? states[0]
-            : states[1] === "MERGED"
-              ? "MERGED"
-              : states[1] === "CLOSED"
+          const server =
+            states[1] === "DISCARDED_MERGED" || states[1] === "DISCARDED_OPEN"
+              ? url.endsWith("/733")
                 ? "CLOSED"
+                : states[1] === "DISCARDED_MERGED"
+                  ? "MERGED"
+                  : "OPEN"
+              : states[1] === "MERGED" || states[1] === "CLOSED"
+                ? states[1]
                 : "OPEN";
+
+          const state = url.includes("/client/") ? states[0] : server;
 
           return JSON.stringify({
             state,
@@ -215,8 +229,22 @@ describe("successful QA Notion handoff", () => {
         expect(patches).toEqual(
           drift ? [] : [{ properties: { Status: { status: { name: expected } } } }],
         );
+
+        // Each repository is read newest first, past PRs closed without merging.
+        const serverReads =
+          states[1] === "CLOSED"
+            ? [733, 732, 900]
+            : states[1] === "DISCARDED_MERGED" || states[1] === "DISCARDED_OPEN"
+              ? [733, 732]
+              : [733];
+
         expect(requests).toEqual(
-          noPr ? [] : [reference("client", 42).url, reference("server", 733).url],
+          noPr
+            ? []
+            : [
+                reference("client", 42).url,
+                ...serverReads.map((number) => reference("server", number).url),
+              ],
         );
         expect(store.getTask(taskId)).toMatchObject({
           state: drift ? "qa_queued" : "qa_passed",
@@ -283,12 +311,12 @@ describe("successful QA Notion handoff", () => {
       undefined,
       undefined,
       {
-        isMerged: async () => {
+        stateOf: async () => {
           if (uncertain) {
             throw new Error("GitHub unavailable");
           }
 
-          return false;
+          return "open" as const;
         },
       },
     );

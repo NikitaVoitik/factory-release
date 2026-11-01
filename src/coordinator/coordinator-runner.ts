@@ -284,18 +284,35 @@ export class CoordinatorRunner {
 
         // The complete ordered list retains linked history followed by factory
         // publications. Do not use softwareTarget's original-reference preference.
-        const latest = new Map(task.pullRequests.map((pr) => [pr.repository, pr]));
+        // Each repository's URLs, newest first.
+        const byRepository = new Map<string, string[]>();
+
+        for (const pr of task.pullRequests) {
+          const urls = (byRepository.get(pr.repository) ?? []).filter((url) => url !== pr.url);
+          byRepository.set(pr.repository, [pr.url, ...urls]);
+        }
 
         // No PR is not evidence of a merge: preserve the existing trigger-based intent.
-        if (latest.size > 0) {
+        if (byRepository.size > 0) {
           let allMerged = true;
+          let live = 0;
 
-          for (const pr of latest.values()) {
-            // Resolve every repository, even after an unmerged PR: uncertainty
-            // must leave delivery pending rather than guess a handoff status.
-            // oxlint-disable-next-line eslint/no-await-in-loop
-            const merged = await this.pullRequestMergeSource.isMerged(pr.url);
-            allMerged = allMerged && merged;
+          for (const urls of byRepository.values()) {
+            for (const url of urls) {
+              // Resolve every repository, even after an unmerged PR: uncertainty
+              // must leave delivery pending rather than guess a handoff status.
+              // oxlint-disable-next-line eslint/no-await-in-loop
+              const state = await this.pullRequestMergeSource.stateOf(url);
+
+              // A PR closed without merging was discarded, as QA treats it: the
+              // repository's next older PR decides, and a repository whose PRs
+              // were all discarded does not hold the task in review.
+              if (state !== "closed") {
+                live += 1;
+                allMerged = allMerged && state === "merged";
+                break;
+              }
+            }
           }
 
           const current = this.store.getTask(update.taskId);
@@ -307,7 +324,10 @@ export class CoordinatorRunner {
             throw new Error(`Notion handoff context changed for task ${update.taskId}`);
           }
 
-          status = allMerged ? "QA Passed" : "In review";
+          // Only discarded PRs: keep the trigger-based intent, as with no PR.
+          if (live > 0) {
+            status = allMerged ? "QA Passed" : "In review";
+          }
         }
       }
 

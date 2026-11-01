@@ -10,8 +10,11 @@ export interface PullRequestBranchSource {
   branchFor(pullRequestUrl: string): Promise<string>;
 }
 
+export type PullRequestState = "open" | "merged" | "closed";
+
 export interface PullRequestMergeSource {
-  isMerged(pullRequestUrl: string): Promise<boolean>;
+  /** "closed" means closed without merging. */
+  stateOf(pullRequestUrl: string): Promise<PullRequestState>;
 }
 
 const MERGE_SCHEMA = v.pipe(
@@ -48,7 +51,7 @@ export class GhPullRequestBranchSource implements PullRequestBranchSource, PullR
     return v.parse(v.pipe(v.string(), v.parseJson(), PULL_REQUEST_SCHEMA), output).headRefName;
   }
 
-  async isMerged(pullRequestUrl: string): Promise<boolean> {
+  async stateOf(pullRequestUrl: string): Promise<PullRequestState> {
     const args = ["pr", "view", pullRequestUrl, "--json", "state,mergedAt"];
 
     // Merge handoff runs in the coordinator cycle. Bound private output and
@@ -64,6 +67,8 @@ export class GhPullRequestBranchSource implements PullRequestBranchSource, PullR
       throw new Error(`GitHub pull request merge status unavailable: ${pullRequestUrl}`);
     }
 
-    return v.parse(v.pipe(v.string(), v.parseJson(), MERGE_SCHEMA), output).mergedAt !== null;
+    const { state } = v.parse(v.pipe(v.string(), v.parseJson(), MERGE_SCHEMA), output);
+
+    return state === "MERGED" ? "merged" : state === "CLOSED" ? "closed" : "open";
   }
 }

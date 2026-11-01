@@ -91,7 +91,7 @@ describe("local software and QA flow", () => {
       1_000,
       undefined,
       undefined,
-      { isMerged: async () => false },
+      { stateOf: async () => "open" as const },
     );
 
     store.initializeNotionPolling("2026-04-20T09:00:00.000Z");
