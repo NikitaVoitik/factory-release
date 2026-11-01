@@ -175,8 +175,28 @@ Removing the S3 object is therefore an explicit unconfiguration action, not a sa
   destination with `"RW":false`. Never dump all container environment settings; the panel's
   existing Google/session secrets are still environment values.
 
-This slice does **not** switch Git pushes or PR creation to the app, deploy anything automatically,
-create the app on GitHub, or upload a real key from this runner.
+### Publishing as the app
+
+With the bundle installed, Factory's coordinator pushes branches and opens PRs as the GitHub App
+instead of the personal `github/token` login. The deployment protocol installs
+`factory-github-app-token.timer`, and the coordinator service runs the same refresh before every
+start. Each refresh runs `src/deployment/github-app-token.ts` from the selected image in a throwaway
+container (UID 1000, read-only root, no capabilities) whose only mount is the read-only bundle. It
+verifies the app identity and its `example-org` installation (not suspended, `contents` and
+`pull_requests` write), then mints a one-hour installation token limited to those permissions plus
+`workflows` when granted. The root host script atomically rewrites `/etc/factory/github/hosts.yml`
+(`1000:1000 600`), which `gh` and its Git helper read inside the coordinator. The key never enters
+the coordinator or agent shells. Refreshes run every 20 minutes.
+
+There is no personal fallback. If a refresh fails while the bundle is installed, a non-installation
+token is removed from `hosts.yml`, so publication fails visibly (and an existing installation token
+simply expires) rather than publishing under a person's identity. The journal records only
+`FACTORY_GITHUB_APP_TOKEN={"status":"..."}` codes such as `github-app-not-installed` or
+`github-app-permissions`; inspect them with `journalctl -u factory-github-app-token.service`.
+Without the bundle, nothing changes: the downloaded personal login stays in place. The QA worker
+still uses `github/token` (including the GitHub Packages token for QA apps).
+
+This slice does not create or install the app on GitHub or upload a real key from this runner.
 
 ## Verify
 

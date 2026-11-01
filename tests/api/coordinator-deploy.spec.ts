@@ -499,7 +499,26 @@ test("factory host command switches SQLite safely and restores only a pre-admiss
       'FACTORY_DEPLOY={"status":"control-panel-configuration"}',
     );
     await host("chmod", "400", "/etc/factory/github-app.json");
+    // A downloaded personal gh login must not survive once the app is configured: the
+    // synthetic key cannot mint an installation token, so publication fails closed.
+    await host(
+      "sh",
+      "-c",
+      "mkdir -p /etc/factory/github && printf 'github.com:\\n    oauth_token: \"gho_personal\"\\n    git_protocol: https\\n' > /etc/factory/github/hosts.yml",
+    );
     await deploy(next, "replace");
+    const hosts = await host("cat", "/etc/factory/github/hosts.yml");
+    expect(hosts).not.toContain("gho_personal");
+    expect(hosts).not.toContain("oauth_token");
+    expect(await host("stat", "-c", "%u:%g %a", "/etc/factory/github/hosts.yml")).toBe(
+      "1000:1000 600",
+    );
+    expect(await host("cat", "/etc/systemd/system/factory-github-app-token.timer")).toContain(
+      "OnUnitActiveSec=20min",
+    );
+    expect(await host("cat", "/tmp/dependency-actions")).toContain(
+      "systemctl enable factory-github-app-token.timer",
+    );
 
     const inspect = async (name: string) =>
       v.parse(

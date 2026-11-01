@@ -23,6 +23,9 @@ panel_host=''
 # Official caddy:2.11.7 multi-arch index. Certificates persist outside the SQLite volume.
 caddy_image=docker.io/library/caddy@sha256:685ae3d7c34d9b5f8caeddc5d14051db7bbd88ff1f5a2fa0c16bd8ca328fb7af
 caddy_root=/var/lib/factory-caddy
+# Git pushes and PRs use gh's login in this directory (mounted into the coordinator).
+github_dir=/etc/factory/github
+github_token_lock=/run/lock/factory-github-app-token.lock
 
 receipt() { printf 'FACTORY_DEPLOY={"status":"%s"}\n' "$1"; }
 fail() { receipt "$1"; exit 1; }
@@ -221,6 +224,49 @@ panel_configuration() {
   fi
 }
 stop_panel() { docker rm -f "$panel" "$panel_tls" >/dev/null || true; }
+github_hosts() {
+  local hosts="$github_dir/hosts.yml"
+  printf '%s' "$1" > "$hosts.tmp" &&
+    chown 1000:1000 "$hosts.tmp" && chmod 600 "$hosts.tmp" && mv -f "$hosts.tmp" "$hosts"
+}
+# With the app bundle installed, Factory publishes as the GitHub App. A throwaway
+# image-user container that mounts only the read-only bundle mints a one-hour example-org
+# installation token; the key never enters the coordinator or agent shells. There is no
+# fallback: on failure a non-installation (personal) token is removed from gh's login,
+# so pushes fail visibly instead of publishing under a person's identity.
+github_app_token() {
+  local selected output='' code=github-app-token
+  [[ -e "$panel_github_file" || -L "$panel_github_file" ]] || return 0
+  [[ -d "$github_dir" && ! -L "$github_dir" ]] || return 0
+  exec 8>"$github_token_lock"
+  flock -w 60 8 || return 1
+  selected="$(cat "$state/selected")" || selected=''
+  if immutable "$selected" && [[ -f "$panel_github_file" && ! -L "$panel_github_file" &&
+       "$(stat -c %u:%g:%a:%h "$panel_github_file")" == 1000:1000:400:1 ]]; then
+    output="$(docker run --rm --platform linux/amd64 --user 1000:1000 --read-only \
+      --cap-drop ALL --security-opt no-new-privileges \
+      --mount "type=bind,source=$panel_github_file,target=/run/secrets/factory-github-app.json,readonly" \
+      "$selected" node src/deployment/github-app-token.ts)" || true
+  fi
+  if [[ "$output" =~ ^\{\"token\":\"(ghs_[A-Za-z0-9]{20,255})\",\"expiresAt\":\"[0-9T:.Z-]+\"\}$ ]] &&
+     github_hosts "github.com:
+    oauth_token: \"${BASH_REMATCH[1]}\"
+    git_protocol: https
+"; then
+    printf 'FACTORY_GITHUB_APP_TOKEN={"status":"refreshed"}\n'
+    flock -u 8
+    return 0
+  fi
+  [[ "$output" =~ ^\{\"error\":\"(github-app-[a-z-]+)\"\}$ ]] && code="${BASH_REMATCH[1]}"
+  if ! grep -qE '^    oauth_token: "ghs_' "$github_dir/hosts.yml"; then
+    github_hosts 'github.com:
+    git_protocol: https
+' || true
+  fi
+  printf 'FACTORY_GITHUB_APP_TOKEN={"status":"%s"}\n' "$code"
+  flock -u 8
+  return 1
+}
 panel_image() {
   docker run --rm --network none --platform linux/amd64 "$1" test -f /opt/factory-control-panel/client/server.js
 }
@@ -558,6 +604,8 @@ case "${1:-}" in
       database_check "$selected" || fail restart-database-mismatch
     fi
     worker_tls_check "$selected"
+    # A GitHub failure never blocks the coordinator; publication just fails until refreshed.
+    github_app_token || true
     if docker inspect "$container" >/dev/null; then
       [[ "$(docker inspect --format '{{.State.Running}}' "$container")" == false ]] || fail existing-running-container
       docker rm "$container" >/dev/null
@@ -695,8 +743,30 @@ KillMode=process
 [Install]
 WantedBy=multi-user.target
 UNIT
+    # Installation tokens last an hour; refresh well inside that window.
+    cat > /etc/systemd/system/factory-github-app-token.service <<'UNIT'
+[Unit]
+Description=Refresh Factory's GitHub App installation token
+After=docker.service
+Requires=docker.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/factory/deploy-host.sh github-app-token
+UNIT
+    cat > /etc/systemd/system/factory-github-app-token.timer <<'UNIT'
+[Unit]
+Description=Refresh Factory's GitHub App installation token every 20 minutes
+[Timer]
+OnActiveSec=1min
+OnUnitActiveSec=20min
+AccuracySec=30s
+[Install]
+WantedBy=timers.target
+UNIT
     systemctl daemon-reload
     systemctl enable "$service" >/dev/null
+    systemctl enable factory-github-app-token.timer >/dev/null
+    systemctl start factory-github-app-token.timer
     trap recover ERR
     # Persist uncertainty BEFORE stopping; later deployments must not guess ownership.
     stage verify
@@ -712,6 +782,10 @@ UNIT
     resume
     start_panel "$image" || { receipt healthy-control-panel-start-failed; exit 1; }
     receipt healthy
+    ;;
+  github-app-token)
+    trap - ERR
+    github_app_token
     ;;
   *) fail arguments ;;
 esac
