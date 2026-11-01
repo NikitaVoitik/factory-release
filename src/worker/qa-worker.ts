@@ -108,10 +108,14 @@ export async function runQaWorker(
       if (remoteEvidence) {
         remoteEvidenceFailure = evidenceFailureReason(evidenceStage, error);
         const safeVerdict = redactReport(verdict, knownSensitiveValues(process.env));
+        // A failed check stays a failure: the fix needs it more than the files.
+        // A pass cannot stand without its evidence.
+        const failed = safeVerdict.outcome === "failed";
+
         deliveryReport = {
           ...safeVerdict,
-          outcome: "blocked",
-          blockingReason: remoteEvidenceFailure,
+          outcome: failed ? "failed" : "blocked",
+          blockingReason: failed ? safeVerdict.blockingReason : remoteEvidenceFailure,
           evidencePackage: {
             status: "unavailable",
             warnings: [remoteEvidenceFailure],
@@ -166,28 +170,21 @@ export async function runQaWorker(
 }
 
 // Exception messages may include credentials, paths or provider response bodies.
-// Publish only the failed stage and a bounded filesystem/network error code.
+// Publish only the failed stage and the error's code or built-in class name.
 // eslint-disable-next-line anti-slop/no-unknown-parameters -- exceptions are an untyped I/O boundary
 function evidenceFailureReason(stage: "finalization" | "upload", error: unknown): string {
   const parsed = v.safeParse(
-    v.object({
-      code: v.picklist([
-        "EACCES",
-        "EPERM",
-        "ENOENT",
-        "ENOSPC",
-        "EIO",
-        "EISDIR",
-        "ENOTDIR",
-        "ELOOP",
-        "ETIMEDOUT",
-        "ECONNRESET",
-      ]),
-    }),
+    v.object({ code: v.pipe(v.string(), v.regex(/^(?:E[A-Z]{2,15}|ERR_[A-Z_]{2,60})$/u)) }),
     error,
   );
 
-  return `QA evidence ${stage} failed (${parsed.success ? parsed.output.code : "unexpected_error"}).`;
+  const name =
+    error instanceof Error &&
+    /^(?:Range|Type|Syntax|Reference|Eval|URI|Vali)Error$/u.test(error.name)
+      ? error.name
+      : null;
+
+  return `QA evidence ${stage} failed (${parsed.success ? parsed.output.code : (name ?? "unexpected_error")}).`;
 }
 
 async function removeArtifactDirectory(artifactDirectory: string): Promise<void> {

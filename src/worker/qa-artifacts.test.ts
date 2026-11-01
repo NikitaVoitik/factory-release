@@ -65,7 +65,7 @@ describe("QA artifacts", () => {
       });
       expect(generated.browser.contextOptions.recordHar).toEqual({
         path: join(artifactDirectory, "internal/network.har"),
-        content: "embed",
+        content: "attach",
         mode: "minimal",
       });
       expect(generated).not.toHaveProperty("saveVideo");
@@ -86,30 +86,7 @@ describe("QA artifacts", () => {
       await writeFile(join(rawOutput, "unclassified.txt"), "preserved");
       await writeFile(join(artifactDirectory, "video", "recording.webm"), "video");
       await writeFile(join(artifactDirectory, "internal", "qa-checks.jsonl"), "journal");
-      await writeFile(
-        join(artifactDirectory, "internal", "network.har"),
-        JSON.stringify({
-          log: {
-            entries: [
-              {
-                startedDateTime: "2026-04-20T10:00:10.000Z",
-                time: 42,
-                request: {
-                  method: "GET",
-                  url: "https://client.test/api/videos?token=secret",
-                  headers: [{ name: "authorization", value: "secret" }],
-                },
-                response: {
-                  status: 200,
-                  statusText: "OK",
-                  headers: [{ name: "set-cookie", value: "secret" }],
-                  content: { mimeType: "application/json", text: "private response" },
-                },
-              },
-            ],
-          },
-        }),
-      );
+      await writeNetworkCapture(artifactDirectory);
       await utimes(
         join(rawOutput, "page-2026-04-20.yml"),
         new Date("2026-04-20T10:00:20.000Z"),
@@ -238,22 +215,7 @@ describe("QA artifacts", () => {
         "## What remains unverified\n\n- External access — Access denied by sandbox",
       );
       expect(serializedReport.verdict.outcome).toBe("passed");
-      await expect(
-        readFile(join(artifactDirectory, "diagnostics/network.jsonl"), "utf8"),
-      ).resolves.toBe(
-        `${JSON.stringify({
-          startedAt: "2026-04-20T10:00:10.000Z",
-          durationMs: 42,
-          method: "GET",
-          url: "https://client.test/api/videos",
-          status: 200,
-          statusText: "OK",
-          mimeType: "application/json",
-        })}\n`,
-      );
-      await expect(
-        readFile(join(artifactDirectory, "internal/network.har"), "utf8"),
-      ).rejects.toMatchObject({ code: "ENOENT" });
+      await expectNetworkEvidence(artifactDirectory, finalized);
     });
   });
 
@@ -957,4 +919,225 @@ function qaCheck(
     startedAt,
     completedAt,
   };
+}
+
+const capture = {
+  videos: `${"1".repeat(40)}.json`,
+  login: `${"2".repeat(40)}.json`,
+  unauthorized: `${"3".repeat(40)}.html`,
+  script: `${"4".repeat(40)}.js`,
+  avatar: `${"5".repeat(40)}.png`,
+  frames: `${"6".repeat(32)}.jsonl`,
+};
+
+function harEntry(
+  resourceType: string,
+  method: string,
+  url: string,
+  response: { status: number; mimeType: string; file: string },
+  postData?: { mimeType: string; _file: string },
+) {
+  const request = {
+    method,
+    url,
+    headers: [
+      { name: "Authorization", value: "Bearer private-header-value" },
+      { name: "Accept", value: "application/json" },
+    ],
+    postData,
+  };
+
+  return {
+    startedDateTime: "2026-04-20T10:00:10.000Z",
+    time: 42,
+    _resourceType: resourceType,
+    request,
+    response: {
+      status: response.status,
+      statusText: response.status === 200 ? "OK" : "Unauthorized",
+      headers: [
+        { name: "Set-Cookie", value: "sid=private-cookie-value" },
+        { name: "Content-Type", value: response.mimeType },
+      ],
+      content: { mimeType: response.mimeType, _file: response.file },
+    },
+  };
+}
+
+function redactedHeaders(mimeType: string) {
+  return {
+    request: { authorization: "[REDACTED]", accept: "application/json" },
+    response: { "set-cookie": "[REDACTED]", "content-type": mimeType },
+  };
+}
+
+/** A browser capture in Playwright's attach format: metadata in the HAR, bodies beside it. */
+async function writeNetworkCapture(artifactDirectory: string): Promise<void> {
+  const internal = join(artifactDirectory, "internal");
+
+  await mkdir(internal, { recursive: true });
+  await writeFile(
+    join(internal, capture.videos),
+    JSON.stringify({
+      videos: [{ id: 1 }],
+      accessToken: "private-body-token",
+      signedUrl: "https://cdn.test/video.mp4?token=short1&size=2",
+    }),
+  );
+  await writeFile(
+    join(internal, capture.login),
+    JSON.stringify({ email: "qa@example.test", password: "private-password" }),
+  );
+  await writeFile(join(internal, capture.unauthorized), "<h1>Unauthorized</h1>");
+  await writeFile(join(internal, capture.script), "console.log('bundle')");
+  await writeFile(join(internal, capture.avatar), "png bytes");
+  await writeFile(
+    join(internal, capture.frames),
+    `${JSON.stringify({ type: "receive", opcode: 1, data: "hello" })}\n`,
+  );
+  await writeFile(
+    join(internal, "network.har"),
+    JSON.stringify({
+      log: {
+        entries: [
+          harEntry("fetch", "GET", "https://client.test/api/videos?token=secret-query&page=2", {
+            status: 200,
+            mimeType: "application/json; charset=utf-8",
+            file: capture.videos,
+          }),
+          harEntry(
+            "fetch",
+            "POST",
+            "https://client.test/api/login",
+            { status: 401, mimeType: "text/html", file: capture.unauthorized },
+            { mimeType: "application/json", _file: capture.login },
+          ),
+          harEntry("script", "GET", "https://client.test/_next/static/chunk.js", {
+            status: 200,
+            mimeType: "application/javascript",
+            file: capture.script,
+          }),
+          harEntry("fetch", "GET", "https://client.test/api/avatar", {
+            status: 200,
+            mimeType: "image/png",
+            file: capture.avatar,
+          }),
+          harEntry("websocket", "GET", "wss://client.test/sync", {
+            status: 101,
+            mimeType: "x-unknown",
+            file: capture.frames,
+          }),
+        ],
+      },
+    }),
+  );
+}
+
+async function expectNetworkEvidence(
+  artifactDirectory: string,
+  finalized: Awaited<ReturnType<typeof finalizeQaArtifacts>>,
+): Promise<void> {
+  const index = (await readFile(join(artifactDirectory, "network/index.jsonl"), "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => v.parse(v.record(v.string(), v.unknown()), JSON.parse(line)));
+
+  expect(index).toEqual([
+    expect.objectContaining({
+      seq: 1,
+      method: "GET",
+      url: "https://client.test/api/videos?token=[REDACTED]&page=2",
+      status: 200,
+      requestHeaders: redactedHeaders("").request,
+      responseHeaders: redactedHeaders("application/json; charset=utf-8").response,
+      requestBody: null,
+      responseBody: "network/bodies/00001-response.json",
+      note: null,
+    }),
+    expect.objectContaining({
+      seq: 2,
+      method: "POST",
+      status: 401,
+      requestBody: "network/bodies/00002-request.json",
+      responseBody: "network/bodies/00002-response.txt",
+    }),
+    // Page assets are listed without headers or bodies.
+    {
+      seq: 3,
+      startedAt: "2026-04-20T10:00:10.000Z",
+      durationMs: 42,
+      resourceType: "script",
+      method: "GET",
+      url: "https://client.test/_next/static/chunk.js",
+      status: 200,
+      statusText: "OK",
+      mimeType: "application/javascript",
+    },
+    expect.objectContaining({
+      seq: 4,
+      responseBody: null,
+      note: "response body not kept (image/png)",
+    }),
+    expect.objectContaining({
+      seq: 5,
+      resourceType: "websocket",
+      responseBody: "network/bodies/00005-response.jsonl",
+    }),
+  ]);
+
+  const body = (name: string) => readFile(join(artifactDirectory, "network/bodies", name), "utf8");
+
+  expect(JSON.parse(await body("00001-response.json"))).toEqual({
+    videos: [{ id: 1 }],
+    accessToken: "[REDACTED]",
+    signedUrl: "https://cdn.test/video.mp4?token=[REDACTED]&size=2",
+  });
+  expect(JSON.parse(await body("00002-request.json"))).toEqual({
+    email: "qa@example.test",
+    password: "[REDACTED]",
+  });
+  await expect(body("00002-response.txt")).resolves.toBe("<h1>Unauthorized</h1>");
+  await expect(body("00005-response.jsonl")).resolves.toContain('"data":"hello"');
+
+  // Nothing raw remains: not the HAR, not a captured body.
+  const internal = await readdir(join(artifactDirectory, "internal"));
+
+  expect(internal).not.toContain("network.har");
+  expect(internal.filter((name) => Object.values(capture).includes(name))).toEqual([]);
+
+  const published = await Promise.all(
+    finalized.manifest.artifacts.map((artifact) =>
+      readFile(join(artifactDirectory, artifact.path), "utf8"),
+    ),
+  );
+
+  for (const secret of [
+    "private-header-value",
+    "private-cookie-value",
+    "private-body-token",
+    "private-password",
+    "secret-query",
+  ]) {
+    expect(published.join("\n")).not.toContain(secret);
+  }
+
+  // The index is evidence for every check; a body only when a check names it.
+  const network = finalized.manifest.artifacts.filter((artifact) => artifact.kind === "network");
+
+  expect(network.map((artifact) => artifact.path)).toEqual([
+    "network/bodies/00001-response.json",
+    "network/bodies/00002-request.json",
+    "network/bodies/00002-response.txt",
+    "network/bodies/00005-response.jsonl",
+    "network/index.jsonl",
+  ]);
+
+  const indexId = network.find((artifact) => artifact.path === "network/index.jsonl")?.id;
+
+  expect(finalized.report.checks[0]?.evidenceIds).toContain(indexId);
+  expect(
+    finalized.report.checks[0]?.evidenceIds.filter((id) =>
+      network.some((artifact) => artifact.id === id && artifact.path.includes("/bodies/")),
+    ),
+  ).toEqual([]);
 }

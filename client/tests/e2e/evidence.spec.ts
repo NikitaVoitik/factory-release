@@ -16,6 +16,7 @@ import { signIn } from "./session";
 //  9. A report without uploaded files hides its verdict or pretends to have files.
 //     A pass with a check it could not finish hides what remains unverified.
 // 10. The console still sends operators to the S3 viewer instead of the Factory page.
+// 11. A file cannot be opened by its manifest path, which is all an agent knows.
 
 const fixtures = new URL("../../../tools/fixtures/qa-evidence/", import.meta.url);
 
@@ -120,6 +121,14 @@ test("a signed-out reader reviews a QA attempt's evidence on the Factory domain"
 
   expect(log.headers()["content-type"]).toBe("text/plain; charset=utf-8");
   expect(Buffer.compare(await log.body(), await fixture("console.txt"))).toBe(0);
+
+  // Agents fixing a failed check know a file's path, not its ID.
+  const byPath = await page.request.get(
+    `${new URL(evidenceUrl).pathname}/artifacts/${encodeURIComponent("diagnostics/console.log")}`,
+  );
+
+  expect(byPath.status()).toBe(200);
+  expect(Buffer.compare(await byPath.body(), await fixture("console.txt"))).toBe(0);
 
   const json = await page.request.get(
     (await page.getByRole("link", { name: "JSON report" }).getAttribute("href")) ?? "",

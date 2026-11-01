@@ -233,5 +233,6 @@ export function qaEvidencePrompt(link?: QaEvidenceLink | null): readonly string[
   return [
     ...heading,
     `The link opens the Factory evidence page for that exact QA attempt: verdict, checks, screenshots, video and every artifact. ${link.url}/files/report.md and ${link.url}/files/report.json are its Markdown and JSON reports. Use them to understand observed checks and evidence, not as a new verdict for this run. No credentials are needed; never request, print, or embed credentials to access evidence.`,
+    `Open any artifact by its path, with each / written as %2F: ${link.url}/artifacts/network%2Findex.jsonl lists every browser request QA made (URL, status, headers with credentials removed); for the app's own API calls it names the request and response bodies saved under network/bodies/. When a check failed on an API call, start there.`,
   ];
 }

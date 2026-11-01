@@ -115,7 +115,7 @@ export class QaEvidenceFiles {
 
 /**
  * Serve one accepted QA attempt: its view without `file`, otherwise `files/report.json`, `files/report.md`
- * or `artifacts/<id>` from its manifest. Nothing outside the accepted manifest is reachable.
+ * or `artifacts/<id or path>` from its manifest. Nothing outside the accepted manifest is reachable.
  */
 export async function serveEvidence(
   store: TaskStore,
@@ -200,7 +200,10 @@ function fileTarget(found: EvidencePackage, file: string) {
     return null;
   }
 
-  const artifact = found.manifest.artifacts.find((candidate) => candidate.id === id);
+  // An artifact is addressed by its ID or by its manifest path (paths never contain %).
+  const artifact =
+    found.manifest.artifacts.find((candidate) => candidate.id === id) ??
+    found.manifest.artifacts.find((candidate) => candidate.path === id);
 
   return artifact ? { key: found.prefix + artifact.path, bytes: artifact.bytes } : null;
 }

@@ -33,6 +33,7 @@ it.each([
   "lost-response",
   "callback-unavailable",
   "finalization-failure",
+  "finalization-failure-pass",
   "empty-har",
   "truncated-har",
   "invalid-har-schema",
@@ -136,7 +137,9 @@ it.each([
   vi.stubEnv("AWS_SECRET_ACCESS_KEY", "offline-secret-key");
   vi.stubEnv("AWS_EC2_METADATA_DISABLED", "true");
   let callback: unknown;
-  const productOutcome = scenario === "empty-har" ? "passed" : "failed";
+
+  const productOutcome =
+    scenario === "empty-har" || scenario === "finalization-failure-pass" ? "passed" : "failed";
 
   const checks: QaAgentReport["checks"] = [
     {
@@ -168,9 +171,14 @@ it.each([
     finalizeArtifacts:
       scenario === "finalization-failure"
         ? async () => {
-            throw new Error("Evidence exceeds package bounds");
+            // What reading a capture beyond the largest JavaScript string throws.
+            throw new RangeError("Invalid string length: Evidence exceeds package bounds");
           }
-        : finalizeQaArtifacts,
+        : scenario === "finalization-failure-pass"
+          ? async () => {
+              throw new Error("Evidence exceeds package bounds");
+            }
+          : finalizeQaArtifacts,
     fetch: vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
       operations.push("callback");
       callback = JSON.parse(v.parse(v.string(), init?.body));
@@ -319,23 +327,52 @@ it.each([
   } else {
     await expect(run).rejects.toThrow("QA evidence");
     const report = parseQaReport(JSON.stringify(callback));
-    expect(report.outcome).toBe("blocked");
-    expect(report.checks).toEqual(checks);
-    expect(report.summary).toContain("Keyboard undo failed.");
-    expect(report.evidencePackage.status).toBe("unavailable");
-    expect(report.evidencePackage).not.toHaveProperty("manifestRef");
-    expect(operations.some((operation) => operation.endsWith("/manifest.json"))).toBe(false);
-    expect(report.blockingReason).toBe(
+
+    const reason =
       scenario === "finalization-failure"
-        ? "QA evidence finalization failed (unexpected_error)."
-        : scenario === "lost-response"
-          ? "QA evidence upload failed (ECONNRESET)."
-          : "QA evidence upload failed (unexpected_error).",
+        ? "QA evidence finalization failed (RangeError)."
+        : scenario === "finalization-failure-pass"
+          ? "QA evidence finalization failed (unexpected_error)."
+          : scenario === "lost-response"
+            ? "QA evidence upload failed (ECONNRESET)."
+            : "QA evidence upload failed (unexpected_error).";
+
+    // A failure stays a failure without its files; a pass cannot stand without them.
+    expect(report.outcome).toBe(productOutcome === "passed" ? "blocked" : "failed");
+    expect(report.blockingReason).toBe(productOutcome === "passed" ? reason : null);
+    expect(report.checks).toEqual(checks);
+    expect(report.summary).toContain(
+      productOutcome === "passed" ? "Keyboard undo passed." : "Keyboard undo failed.",
     );
+    expect(report.evidencePackage).toEqual({ status: "unavailable", warnings: [reason] });
+    expect(operations.some((operation) => operation.endsWith("/manifest.json"))).toBe(false);
     expect(JSON.stringify(callback)).not.toContain("Evidence exceeds package bounds");
   }
 });
 /* eslint-enable vitest/no-conditional-expect */
+
+it.each([
+  ["failed", true],
+  ["blocked", true],
+  ["passed", false],
+] as const)("accepts a %s result without delivered evidence: %s", async (outcome, accepted) => {
+  const client = new S3Client({ region: "us-east-1", maxAttempts: 1 });
+
+  try {
+    expect(
+      await new S3QaEvidenceVerifier("private-evidence", client).verify("task-1", "attempt-1", {
+        outcome,
+        summary: "Evidence upload failed.",
+        blockingReason: null,
+        checks: [],
+        repositories: [],
+        evidencePackage: { status: "unavailable", warnings: ["QA evidence upload failed (EIO)."] },
+      }),
+    ).toBe(accepted);
+  } finally {
+    client.destroy();
+  }
+});
 
 const hash = (bytes: Buffer): string => createHash("sha256").update(bytes).digest("hex");
 

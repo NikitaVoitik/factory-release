@@ -63,10 +63,10 @@ export class S3QaEvidenceVerifier implements QaEvidenceVerifier {
   async verify(taskId: string, attemptId: string, report: QaReport): Promise<boolean> {
     const evidence = report.evidencePackage;
 
-    // A blocked worker can report an upload failure without pretending to
-    // have delivered evidence. Neither pass nor fail may use a local path.
+    // A worker whose evidence upload failed still reports what QA found, without
+    // pretending to have delivered evidence. Only a pass needs a delivered package.
     if (evidence.status === "unavailable") {
-      return report.outcome === "blocked";
+      return report.outcome !== "passed";
     }
 
     if (!("manifestRef" in evidence)) {

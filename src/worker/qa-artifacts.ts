@@ -11,6 +11,11 @@ import type { QaWorkerProcessInput } from "../dispatcher/local-qa-process-launch
 import type { Task } from "../task.ts";
 import { qaModeForTask } from "./qa-mode.ts";
 import {
+  QA_NETWORK_BODIES_DIRECTORY,
+  QA_NETWORK_HAR_FILENAME,
+  packageNetworkCapture,
+} from "./qa-network-evidence.ts";
+import {
   type QaAgentReport,
   type QaCheck,
   type QaEvidencePackage,
@@ -28,10 +33,6 @@ export const QA_REPORT_HTML_FILENAME = "report.html";
 const PLAYWRIGHT_OUTPUT_DIRECTORY = "internal/playwright-output";
 
 const PLAYWRIGHT_CONFIG_FILENAME = "internal/playwright-mcp.json";
-
-const PLAYWRIGHT_NETWORK_HAR_FILENAME = "internal/network.har";
-
-const NETWORK_DIAGNOSTICS_FILENAME = "diagnostics/network.jsonl";
 
 const REPORT_FILES = new Set([
   QA_MANIFEST_FILENAME,
@@ -88,30 +89,6 @@ const PLAYWRIGHT_BASE_CONFIG_SCHEMA = v.strictObject({
   saveSession: v.boolean(),
   console: v.strictObject({
     level: v.picklist(["error", "warning", "info", "debug"]),
-  }),
-});
-
-const HAR_SCHEMA = v.object({
-  log: v.object({
-    entries: v.array(
-      v.object({
-        startedDateTime: v.string(),
-        time: v.number(),
-        request: v.object({
-          method: v.string(),
-          url: v.string(),
-        }),
-        response: v.object({
-          status: v.number(),
-          statusText: v.string(),
-          content: v.optional(
-            v.object({
-              mimeType: v.optional(v.string()),
-            }),
-          ),
-        }),
-      }),
-    ),
   }),
 });
 
@@ -337,8 +314,9 @@ export async function prepareQaArtifactDirectory(
           size: { width: 1440, height: 1000 },
         },
         recordHar: {
-          path: join(artifactDirectory, PLAYWRIGHT_NETWORK_HAR_FILENAME),
-          content: "embed",
+          path: join(artifactDirectory, QA_NETWORK_HAR_FILENAME),
+          // Bodies go to separate files, so a long run cannot outgrow what packaging can read.
+          content: "attach",
           mode: "minimal",
         },
       },
@@ -370,7 +348,7 @@ export async function finalizeQaArtifacts(
     })),
   };
 
-  const networkWarnings = await collectNetworkDiagnostics(input.artifactDirectory);
+  const networkWarnings = await packageNetworkCapture(input.artifactDirectory);
   const generatedSecrets = await discoverSensitiveQueryValues(input, namedVerdict);
 
   const secrets = [
@@ -867,65 +845,6 @@ async function streamContainsPattern(path: string, patterns: readonly Buffer[]):
   return matched;
 }
 
-async function collectNetworkDiagnostics(artifactDirectory: string): Promise<readonly string[]> {
-  const harPath = join(artifactDirectory, PLAYWRIGHT_NETWORK_HAR_FILENAME);
-  let serializedHar: string;
-
-  try {
-    serializedHar = await readFile(harPath, "utf8");
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
-      return [];
-    }
-
-    throw error;
-  }
-
-  const parsed = v.safeParse(v.pipe(v.string(), v.parseJson(), HAR_SCHEMA), serializedHar);
-
-  if (!parsed.success) {
-    // A stopped browser may leave an empty/truncated capture. Preserve the other
-    // evidence, expose the gap, and keep raw HAR credentials out of publication.
-    await rm(harPath);
-
-    return [
-      "Browser network capture was empty or invalid; network request metadata is unavailable.",
-    ];
-  }
-
-  const har = parsed.output;
-
-  const entries = har.log.entries.map((entry) => ({
-    startedAt: entry.startedDateTime,
-    durationMs: entry.time,
-    method: entry.request.method,
-    url: sanitizeNetworkUrl(entry.request.url),
-    status: entry.response.status,
-    statusText: entry.response.statusText,
-    mimeType: entry.response.content?.mimeType ?? null,
-  }));
-
-  const output = entries.map((entry) => JSON.stringify(entry)).join("\n");
-
-  if (output) {
-    await writeFile(join(artifactDirectory, NETWORK_DIAGNOSTICS_FILENAME), `${output}\n`);
-  }
-
-  await rm(harPath);
-
-  return [];
-}
-
-function sanitizeNetworkUrl(value: string): string {
-  try {
-    const url = new URL(value);
-
-    return `${url.origin}${url.pathname}`;
-  } catch {
-    return "[invalid URL]";
-  }
-}
-
 async function ensureArtifactDirectories(artifactDirectory: string): Promise<void> {
   await Promise.all(
     ["diagnostics", "internal", "screenshots", "snapshots", "video"].map((directory) =>
@@ -1105,7 +1024,10 @@ async function deduplicateArtifactRows(
     left.path.localeCompare(right.path),
   )) {
     const key =
-      DEDUPLICATED_ARTIFACT_KINDS.has(artifact.kind) && !claimedPaths.has(artifact.path)
+      // The network index names its body files, so they keep their paths.
+      DEDUPLICATED_ARTIFACT_KINDS.has(artifact.kind) &&
+      !claimedPaths.has(artifact.path) &&
+      !isNetworkBody(artifact.path)
         ? `${artifact.kind}:${artifact.sha256}`
         : `${artifact.kind}:${artifact.sha256}:${artifact.path}`;
 
@@ -1137,6 +1059,10 @@ async function deduplicateArtifactRows(
   );
 }
 
+function isNetworkBody(path: string): boolean {
+  return path.startsWith(`${QA_NETWORK_BODIES_DIRECTORY}/`);
+}
+
 function artifactKind(artifactDirectory: string, path: string): QaArtifactKind {
   const relativePath = toRelativePath(artifactDirectory, path);
   const file = basename(path).toLowerCase();
@@ -1157,7 +1083,10 @@ function artifactKind(artifactDirectory: string, path: string): QaArtifactKind {
     return "console";
   }
 
-  if (relativePath.startsWith("diagnostics/") && file.includes("network")) {
+  if (
+    relativePath.startsWith("network/") ||
+    (relativePath.startsWith("diagnostics/") && file.includes("network"))
+  ) {
     return "network";
   }
 
@@ -1269,7 +1198,8 @@ function evidenceIdsForCheck(
     .filter(
       (artifact) =>
         claimedPaths.has(artifact.path) ||
-        ["console", "network", "video"].includes(artifact.kind) ||
+        (["console", "network", "video"].includes(artifact.kind) &&
+          !isNetworkBody(artifact.path)) ||
         // A screenshot or snapshot no check named belongs to the check during
         // which it was taken.
         (["screenshot", "snapshot"].includes(artifact.kind) &&
