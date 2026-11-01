@@ -9,7 +9,8 @@ const pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
 
 const bundle = JSON.stringify({ appId: "1234567", privateKey: pem });
 
-const token = `ghs_${"a".repeat(36)}`;
+// The shape GitHub issues since November 2026: 383 characters with "_", "." and "-".
+const token = `ghs_${"a".repeat(40)}_${"b".repeat(110)}.${"c".repeat(110)}-${"d".repeat(116)}`;
 
 const now = 1_793_500_000;
 
@@ -220,6 +221,16 @@ describe("GitHub App installation tokens", () => {
         "/app/installations/42/access_tokens": [
           201,
           { token: "ghp_personal", expires_at: "2026-11-01T02:00:00Z" },
+        ],
+      },
+      "github-app-token",
+    ],
+    [
+      "a token that could break out of the YAML string",
+      {
+        "/app/installations/42/access_tokens": [
+          201,
+          { token: `ghs_${"a".repeat(30)}"\n`, expires_at: "2026-11-01T02:00:00Z" },
         ],
       },
       "github-app-token",

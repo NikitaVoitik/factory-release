@@ -248,7 +248,9 @@ github_app_token() {
       --mount "type=bind,source=$panel_github_file,target=/run/secrets/factory-github-app.json,readonly" \
       "$selected" node src/deployment/github-app-token.ts)" || true
   fi
-  if [[ "$output" =~ ^\{\"token\":\"(ghs_[A-Za-z0-9]{20,255})\",\"expiresAt\":\"[0-9T:.Z-]+\"\}$ ]] &&
+  # Installation tokens are opaque: ghs_ and a safe alphabet, not a fixed length.
+  if [[ "$output" =~ ^\{\"token\":\"(ghs_[A-Za-z0-9_.-]{20,})\",\"expiresAt\":\"[0-9T:.Z-]+\"\}$ ]] &&
+     ((${#BASH_REMATCH[1]} <= 1024)) &&
      github_hosts "github.com:
     oauth_token: \"${BASH_REMATCH[1]}\"
     git_protocol: https

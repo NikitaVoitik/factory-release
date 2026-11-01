@@ -29,7 +29,9 @@ const installationSchema = v.object({
 });
 
 const tokenSchema = v.object({
-  token: v.pipe(v.string(), v.regex(/^ghs_[A-Za-z0-9]{20,255}$/u)),
+  // Installation tokens are opaque and have grown (383 characters with "_", "." and "-" in
+  // November 2026); check only the prefix, a safe alphabet and a sane length.
+  token: v.pipe(v.string(), v.regex(/^ghs_[A-Za-z0-9_.-]{20,1020}$/u)),
   expires_at: v.pipe(v.string(), v.isoTimestamp()),
 });
 
