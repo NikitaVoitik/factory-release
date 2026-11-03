@@ -15,10 +15,7 @@ Every merge needs a linked task in the Notion **Tasks** database (database `0000
 - **Into `main`/`prod`:** a linked task must exist with Status **QA Passed**. Anything else: stop and report the task and its status. After the land, set Status to **Deployed**.
 - No task found, or the PR maps to several: stop and ask.
 
-Use the Notion API with `$AGENT_NOTION_TOKEN` (header `Notion-Version: 2022-06-28`). If the token is missing or a call fails, stop before merging and say so.
-
-- Find the task: `POST https://api.notion.com/v1/databases/00000000000000000000000000000000/query` with `{"filter":{"property":"Task ID","unique_id":{"equals":<id>}}}`; read `properties.Status.status.name`.
-- Set status: `PATCH https://api.notion.com/v1/pages/<page id>` with `{"properties":{"Status":{"status":{"name":"In QA"}}}}` (or `"Deployed"`). Confirm the merge succeeded first.
+Use the Notion MCP: search the database for the task, read its Status, and update Status only after confirming the merge succeeded. If the Notion tools are unavailable or a call fails, stop before merging and say so.
 
 ## Repos
 
