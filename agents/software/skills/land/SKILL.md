@@ -19,7 +19,7 @@ Use the Notion MCP: search the database for the task, read its Status, and updat
 
 ## Repos
 
-Only repos approved for this invocation. Anything else (factory, product-landing, infrastructure, websiteParser): tell the requester to land it from the devbox.
+Only repos approved for this invocation. Anything else: tell the requester to land it from the devbox.
 
 - **Branch flow:** client, server, parser, viral_scraper, signaling, lambdas.
 - **PR flow, merge deploys:** social-data-package.
