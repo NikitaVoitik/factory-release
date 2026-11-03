@@ -442,7 +442,8 @@ function conversationPrompt(instructions: string, message: string, baseBranch?: 
     "This invocation is a software conversation in Codex Cloud, not a structured factory work order.",
     "Return a human-readable final reply to this conversation. Do not call coordinator APIs or use host SSH.",
     "The factory owns Slack reply delivery. Do not post duplicate Slack messages yourself.",
-    "Do not invent a factory task, work-order publication contract, or permission to update Notion.",
+    "Do not invent a factory task or work-order publication contract.",
+    "When a human in this conversation asks to land, deploy, or merge to staging, follow the land skill, including its Notion task checks and status updates.",
     "Keep Git-backed work you want to retain on GitHub. Never save credentials or browser state.",
     ...(baseBranch
       ? [
