@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { expect, test } from "@playwright/test";
@@ -24,6 +25,7 @@ const RECEIPT = v.object({
 
 const ALL_CHECKS = [
   "nonroot-without-privileges",
+  "seccomp-denies-privileged-syscalls",
   "no-docker-socket",
   "process-and-source-tools",
   "dev-shm",
@@ -107,8 +109,33 @@ test.describe("QA runner container", () => {
     request: _request,
   }, testInfo) => {
     const production = await checkCommand();
+    const seccompIndex = production.findIndex((item) => item.startsWith("seccomp="));
 
-    const variants: [string, string[], string | undefined][] = [
+    const reviewed = v.parse(
+      v.looseObject({ syscalls: v.array(v.unknown()) }),
+      JSON.parse(await readFile(seccomp, "utf8")),
+    );
+
+    const looser = testInfo.outputPath("looser-seccomp.json");
+
+    await writeFile(
+      looser,
+      JSON.stringify({
+        ...reviewed,
+        syscalls: [
+          ...reviewed.syscalls,
+          { names: ["setns", "keyctl", "perf_event_open"], action: "SCMP_ACT_ALLOW" },
+        ],
+      }),
+    );
+
+    const { stdout: securityOptions } = await execute("docker", [
+      "info",
+      "--format",
+      "{{json .SecurityOptions}}",
+    ]);
+
+    const variants: [string, string[], string][] = [
       [
         "unconfined seccomp",
         replaceOption(production, "--security-opt", /^seccomp=/u, "seccomp=unconfined"),
@@ -134,11 +161,24 @@ test.describe("QA runner container", () => {
         ),
         "no-docker-socket",
       ],
-      // Docker's default profile denies bwrap's namespaces where it filters at all.
+      [
+        "looser seccomp",
+        production.with(seccompIndex, `seccomp=${looser}`),
+        "seccomp-denies-privileged-syscalls",
+      ],
+      [
+        "privilege escalation",
+        production.toSpliced(production.indexOf("no-new-privileges") - 1, 2),
+        "nonroot-without-privileges",
+      ],
+      ["small /dev/shm", replaceOption(production, "--shm-size", /^2g$/u, "64m"), "dev-shm"],
+      // Docker's default profile denies bwrap's namespaces; Docker Desktop's default is unconfined.
       [
         "Docker default seccomp",
-        production.toSpliced(production.findIndex((item) => item.startsWith("seccomp=")) - 1, 2),
-        undefined,
+        production.toSpliced(seccompIndex - 1, 2),
+        securityOptions.includes("profile=unconfined")
+          ? "nonroot-without-privileges"
+          : "codex-workspace-sandbox",
       ],
     ];
 
@@ -149,10 +189,7 @@ test.describe("QA runner container", () => {
       const receipt = await selfCheck(argv);
       results[name] = receipt;
       expect(receipt.ok, name).toBe(false);
-
-      if (failed) {
-        expect(receipt.failed, name).toBe(failed);
-      }
+      expect(receipt.failed, name).toBe(failed);
     }
 
     await testInfo.attach("qa-runner-weaker-confinement", {

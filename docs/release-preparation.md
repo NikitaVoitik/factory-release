@@ -74,10 +74,11 @@ match. If full preparation is required, know that before pausing admission.
 
 A worker installed with `--runner-image` runs the QA agent in a fresh container
 from the published image on every boot ([QA runner container](qa-runner-container.md)).
-Load the same archive with `tools/prepare-qa-runner-host.sh` (it verifies the
-archive SHA256 and the loaded image ID), reinstall with the new image ID, and run
-the installed runner's `check` phase before the maintenance window. CI runs the
-same self-check against the candidate image. Native preparation and code-only
+Before maintenance, load the same archive on the idle worker with
+`tools/prepare-qa-runner-host.sh` (it verifies the archive SHA256 and the loaded
+image ID). Reinstalling with the new image ID and running the installed runner's
+`check` phase need the short worker drain described below, like any worker
+service change. CI runs the same self-check against the candidate image. Native preparation and code-only
 releases do not apply to a container-mode worker.
 
 ## Maintenance and cutover

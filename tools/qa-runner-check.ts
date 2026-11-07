@@ -5,6 +5,8 @@
  * Failure inventory, written before this check:
  * - The runner is root, keeps capabilities, can gain privileges, or runs without
  *   a seccomp filter (for example Docker's unconfined default on Docker Desktop).
+ * - The filter is looser than the reviewed profile: setns, keyctl or
+ *   perf_event_open reach the kernel instead of failing with EPERM.
  * - The Docker socket is reachable from the runner.
  * - Codex's workspace-write sandbox (bwrap) cannot start, or a write escapes it.
  * - The pinned MCP Playwright Chromium cannot launch with its sandbox, or cannot
@@ -33,6 +35,21 @@ const MIN_SHM_BYTES = 1024 ** 3;
 const PLAYWRIGHT = v.object({
   chromium: v.custom<BrowserType>((input) => input instanceof Object && "launch" in input),
 });
+
+// errno of setns(-1, 0), keyctl(KEYCTL_GET_KEYRING_ID, session, 0) and
+// perf_event_open(NULL, 0, -1, -1, 0); EPERM (1) is the profile's denial.
+const SYSCALL_PROBE = `
+import ctypes, platform
+numbers = {"x86_64": (308, 250, 298), "aarch64": (268, 219, 241)}[platform.machine()]
+arguments = ((-1, 0), (0, -3, 0), (0, 0, -1, -1, 0))
+libc = ctypes.CDLL(None, use_errno=True)
+results = []
+for number, values in zip(numbers, arguments):
+    ctypes.set_errno(0)
+    returned = libc.syscall(number, *[ctypes.c_long(value) for value in values])
+    results.append(str(ctypes.get_errno() if returned == -1 else 0))
+print(" ".join(results))
+`;
 
 const passed: string[] = [];
 
@@ -88,8 +105,15 @@ async function main(): Promise<void> {
         ),
       );
       ensure(status.get("NoNewPrivs") === "1");
-      // 2 = filter mode: the installed profile is applied, not "unconfined".
+      // 2 = some filter is active; the syscall probes below show which kind.
       ensure(status.get("Seccomp") === "2");
+    });
+
+    await step("seccomp-denies-privileged-syscalls", () => {
+      // Unfiltered these fail differently (EBADF, success or ENOKEY, EFAULT).
+      const probe = run("/usr/bin/python3", ["-I", "-c", SYSCALL_PROBE]);
+
+      ensure(probe.status === 0 && probe.stdout.trim() === "1 1 1");
     });
 
     await step("no-docker-socket", async () => {

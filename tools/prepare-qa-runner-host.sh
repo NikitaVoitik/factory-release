@@ -80,7 +80,7 @@ PY
 prefix=/opt/product-factory-qa/host
 # Never repair an untrusted installation by recursively changing ownership.
 for destination in /opt /opt/product-factory-qa "$prefix" "$prefix/bin" "$prefix/bin/node" \
-  "$prefix/app-packages" "$prefix/app-packages/node_modules"; do
+  "$prefix/app-packages" "$prefix/app-packages/node_modules" /var/lib/product-factory-qa; do
   [[ ! -L "$destination" ]] || die "Refusing a symlinked runtime destination."
   if [[ -e "$destination" ]]; then
     # stat only: a missing helper must never turn this check into a pass.
@@ -122,15 +122,17 @@ chmod 755 "$tmp/node"
 # Prove the copied Node runs on this AL2023 host and the packages match the
 # root app helper's pins before replacing anything.
 [[ "$("$tmp/node" --version)" = v22.21.1 ]] || die "Image Node is not the pinned release."
-"$tmp/node" -e '
-  const { readFileSync } = require("node:fs");
-  for (const [name, version] of [["dotenv", "17.3.1"], ["valibot", "1.5.0"]]) {
-    const metadata = JSON.parse(readFileSync(process.argv[1] + "/" + name + "/package.json", "utf8"));
-    if (metadata.version !== version) process.exit(1);
-  }
-' "$tmp/node_modules" || die "Image app packages differ from the app helper pins."
+/usr/bin/python3 -I - "$tmp/node_modules" <<'PY' || die "Image app packages differ from the app helper pins."
+import json, sys
+for name, version in (("dotenv", "17.3.1"), ("valibot", "1.5.0")):
+    with open(sys.argv[1] + "/" + name + "/package.json") as stream:
+        if json.load(stream).get("version") != version:
+            raise SystemExit(1)
+PY
 
 install -d -m 755 "$prefix" "$prefix/bin" "$prefix/app-packages" "$prefix/app-packages/node_modules"
+# The installer creates the scratch root inside this root-managed parent.
+install -d -m 755 -o root -g root /var/lib/product-factory-qa
 install -m 755 "$tmp/node" "$prefix/bin/node"
 for package in dotenv valibot; do
   rm -rf -- "$prefix/app-packages/node_modules/$package"

@@ -54,14 +54,17 @@ The installer creates the scratch root (root-owned, `0755`) with a root-owned
 marker file. At each boot `sync` refuses to touch anything unless the root, its
 ancestors and the marker are root-managed, the configured roots are exactly
 `home`, `workspaces`, `artifacts` and `runs` under it, there are no other
-entries and none of them is a symlink. It then deletes each tree with Python's
-fd-based `rmtree` (which never follows symlinks planted inside it) and recreates
-it empty, owned by the worker, `0700`.
+entries and none of them is a symlink. It then deletes each tree with GNU
+`rm -rf --one-file-system` (no recursion limit, never follows symlinks planted
+inside, never crosses into another mount) and recreates it empty, owned by the
+worker, `0700`.
 
 Deletion is synchronous: about 1.5 s for 200k small files on local disk. A cold
 EBS cache after power-on is slower, within the unit's 180 s start timeout and the
-coordinator's 5-minute boot deadline. If it is ever too slow, give the scratch
-root its own volume and recreate its filesystem at boot instead.
+coordinator's 5-minute boot deadline. If it is ever too slow, a dedicated
+volume recreated at boot is the next step; operator recovery would then need its
+backups on that volume, because it moves session caches with a same-filesystem
+rename.
 
 Within one boot, warm sessions keep their workspaces and checkpoint caches as
 before. Across boots, the coordinator's S3 checkpoints are authoritative: a
@@ -116,10 +119,16 @@ Regenerate with `python3 tools/qa-runner-seccomp.py > tools/qa-runner-seccomp.js
 confinement and fails unless: the process is nonroot with every capability set
 empty, `NoNewPrivs` is set and a seccomp filter is active; the Docker socket is
 absent; `ps`, git, gh, pnpm and codex run; `/dev/shm` is at least 1 GiB; the
-image's browser settings are complete; a Codex workspace-write sandbox blocks a
-write outside its workspace; and sandboxed Chromium launches and records video.
-It is weaker-confinement tested: unconfined seccomp, root, an added capability,
-a mounted Docker socket and Docker's default profile each fail it.
+image's browser settings are complete; `setns`, `keyctl` and `perf_event_open`
+fail with the profile's `EPERM`; a Codex workspace-write sandbox blocks a write
+outside its workspace; and sandboxed Chromium launches and records video. Each
+weaker variant fails it at the expected step: unconfined or looser seccomp,
+Docker's default profile, root, an added capability, no `no-new-privileges`, a
+mounted Docker socket and a 64 MB `/dev/shm`.
+
+The self-check runs without the production mounts. Those are covered by the
+unit tests and by a root test that runs the exact `launch` argv against the real
+image until the first networked credential check (`ProductionRunPathTests`).
 
 ## Prepare and cut over
 
@@ -178,6 +187,12 @@ preparation under `/opt/product-factory-qa` and the native checkout are left in
 place by container preparation.
 
 ## Known differences and follow-ups
+
+- The operator-curated `worker/codex-config.toml` must not reference host-only
+  paths (for example `/opt/product-factory-qa/bin`); inside the runner, tools are
+  under `/usr/local/bin` and the factory source is `/app`.
+- The root app helper bind-mounts `.env` files into workspaces after the runner
+  starts; the workspace mount uses `rslave` propagation so they appear inside.
 
 - The first lease after each power-on clones and installs from scratch; pnpm's
   store lives in the per-boot HOME. Measure this on the real worker.

@@ -8,6 +8,7 @@
 - Node that does not run on the host, or app packages that differ from the
   root app helper's pins, replace a working installation.
 - A temporary container is left behind on success or failure.
+- Preparation runs while a Factory worker process is alive.
 - Success leaves anything but root-owned, non-writable Node and packages.
 
 This runs the real script in a disposable AL2023 container (it replaces
@@ -53,12 +54,16 @@ elif args[0] == "cp":
     name = source.split(":", 1)[1]
     if name == "/usr/local/bin/node":
         shutil.copyfile(state / "node", target)
+        os.chmod(target, 0o777)
     else:
         package = Path(target)
         package.mkdir(parents=True)
         version = config["versions"][Path(name).name]
         (package / "package.json").write_text(json.dumps({"version": version}))
         (package / "index.js").write_text("module.exports = {};\n")
+        # Image files may be writable by anyone; preparation must not keep that.
+        for path in (package, package / "package.json", package / "index.js"):
+            os.chmod(path, 0o777)
 elif args[:2] == ["rm", "--force"]:
     for container in args[2:]:
         (state / "containers" / container).unlink(missing_ok=True)
@@ -66,18 +71,9 @@ else:
     sys.exit(9)
 '''
 
+# Only the version probe is simulated; package pins are checked by the script itself.
 FAKE_NODE = r'''#!/usr/bin/env bash
 if [[ "$1" = --version ]]; then echo "${FAKE_NODE_VERSION:-v22.21.1}"; exit 0; fi
-if [[ "$1" = -e ]]; then
-  python3 - "$3" <<'PY'
-import json, sys
-for name, version in (("dotenv", "17.3.1"), ("valibot", "1.5.0")):
-    with open(sys.argv[1] + "/" + name + "/package.json") as stream:
-        if json.load(stream)["version"] != version:
-            sys.exit(1)
-PY
-  exit $?
-fi
 exit 9
 '''
 
@@ -130,7 +126,8 @@ class PrepareRunnerHostTests(unittest.TestCase):
     def test_installs_root_owned_node_and_app_packages_from_the_image(self):
         result = self.prepare("--image-id", IMAGE)
         self.assertEqual(result.returncode, 0, result.stderr)
-        for path in (PREFIX / "bin/node", PREFIX / "app-packages/node_modules/dotenv/package.json",
+        for path in (PREFIX / "bin/node", PREFIX / "app-packages/node_modules/dotenv",
+                     PREFIX / "app-packages/node_modules/dotenv/package.json",
                      PREFIX / "app-packages/node_modules/valibot/package.json"):
             with self.subTest(path=str(path)):
                 info = path.stat()
@@ -175,6 +172,8 @@ class PrepareRunnerHostTests(unittest.TestCase):
         before = (PREFIX / "bin/node").read_bytes()
         self.write_config(versions={"dotenv": "17.3.1", "valibot": "9.9.9"})
         self.assertNotEqual(self.prepare("--image-id", IMAGE).returncode, 0)
+        # Correct packages: only the Node version can cause this refusal.
+        self.write_config()
         self.assertNotEqual(self.prepare("--image-id", IMAGE, FAKE_NODE_VERSION="v24.0.0").returncode, 0)
         self.assertEqual((PREFIX / "bin/node").read_bytes(), before)
         package = json.loads((PREFIX / "app-packages/node_modules/valibot/package.json").read_text())
@@ -197,7 +196,24 @@ class PrepareRunnerHostTests(unittest.TestCase):
     def test_refuses_an_active_host(self):
         (self.bin / "systemctl").write_text("#!/bin/sh\nexit 0\n")
         self.assertRefused(self.prepare("--image-id", IMAGE))
-        self.assertFalse([call for call in self.calls() if call[0] != "image"])
+        self.assertEqual(self.calls(), [])
+
+    def test_refuses_while_a_factory_worker_process_is_alive(self):
+        # Like `node /app/src/worker/reusable-worker-main.ts`: the script is an argument.
+        worker = subprocess.Popen(["python3", "-c", "import time; time.sleep(60)",
+                                   "/app/src/worker/reusable-worker-main.ts"])
+        self.addCleanup(worker.wait)
+        self.addCleanup(worker.kill)
+        self.assertRefused(self.prepare("--image-id", IMAGE))
+        self.assertEqual(self.calls(), [])
+
+    def test_refuses_to_run_as_nonroot(self):
+        result = subprocess.run(
+            ["bash", str(SCRIPT), "--image-id", IMAGE],
+            env={"PATH": f"{self.bin}:/usr/sbin:/usr/bin:/bin", "FAKE_DOCKER_STATE": str(self.state)},
+            capture_output=True, text=True, timeout=60, user=65534, group=65534, extra_groups=[])
+        self.assertRefused(result)
+        self.assertEqual(self.calls(), [])
 
 
 if __name__ == "__main__":

@@ -2,12 +2,12 @@
 """Host-only, one-attempt entrypoint; never interprets secret env as code."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shlex
-import shutil
 import stat
 import subprocess
 import sys
@@ -34,6 +34,9 @@ CONTAINER_FACTORY_ROOT = "/app"
 CONTAINER_TOOL_BIN = "/usr/local/bin"
 CONTAINER_BROWSER_ENV = "/usr/local/share/product-factory-qa/qa-browser.env"
 CONTAINER_CHECK = "/app/tools/qa-runner-check.ts"
+# The reviewed tools/qa-runner-seccomp.json; regenerate both together.
+SECCOMP_SHA256 = "396b503aa66109570a0abf43635b40609eb503c4f1944cf61fb5aadbaf09ba64"
+RM = "/usr/bin/rm"
 # The installer creates this root-owned marker; reset refuses any other directory.
 SCRATCH_MARKER = ".product-factory-qa-scratch"
 SCRATCH_LAYOUT = {
@@ -198,6 +201,15 @@ def runner_mounts(config, config_path):
     return [(canonical(path), readonly) for path, readonly in mounts]
 
 
+def mount_option(config, path, readonly):
+    option = f"type=bind,source={path},target={path}"
+    if path == config["workspace_root"]:
+        # The root app helper bind-mounts read-only .env files into workspaces
+        # after the runner starts; receive them (and their EBUSY) like native.
+        option += ",bind-propagation=rslave"
+    return option + (",readonly" if readonly else "")
+
+
 def confinement_options(config):
     """The runner's isolation, shared by the service, its self-check and E2E fixtures."""
     uid, gid, _ = runner_identity(config)
@@ -228,7 +240,7 @@ def runner_docker_command(config, config_path, command, check=False):
         argv += ["--tmpfs", "/var/tmp:rw,nosuid,nodev,mode=1777", "--env", "TMPDIR=/var/tmp"]
     else:
         for path, readonly in runner_mounts(config, config_path):
-            argv += ["--mount", f"type=bind,source={path},target={path}" + (",readonly" if readonly else "")]
+            argv += ["--mount", mount_option(config, path, readonly)]
     return argv + [image, *command]
 
 
@@ -245,12 +257,25 @@ def require_runner_image(config):
         raise ValueError("Installed runner image is missing or not linux/amd64")
 
 
-def remove_runner_container(name=RUNNER_CONTAINER):
+def remove_runner_container(name=RUNNER_CONTAINER, timeout=60):
+    """Remove only the named runner; tolerate a removal already in progress."""
     query = ("ps", "--all", "--quiet", "--no-trunc", "--filter", f"name=^/{name}$")
-    for container in docker(*query).split():
-        docker("rm", "--force", container)
-    if docker(*query).strip():
-        raise ValueError("Runner container could not be removed")
+    deadline = time.monotonic() + timeout
+    for container in docker(*query, timeout=timeout).split():
+        try:
+            docker("rm", "--force", container, timeout=max(1, deadline - time.monotonic()))
+        except subprocess.CalledProcessError:
+            pass  # e.g. Docker's --rm is already removing it; the poll below decides.
+    while docker(*query, timeout=max(1, deadline - time.monotonic())).strip():
+        if time.monotonic() >= deadline:
+            raise ValueError("Runner container could not be removed")
+        time.sleep(0.5)
+
+
+def require_seccomp_profile(path):
+    with root_file(path).open("rb") as stream:
+        if hashlib.sha256(stream.read()).hexdigest() != SECCOMP_SHA256:
+            raise ValueError("Runner seccomp profile is not the reviewed profile")
 
 
 def require_runner_container():
@@ -309,10 +334,16 @@ def reset_scratch(config):
     for name in SCRATCH_LAYOUT.values():
         entry = scratch / name
         if entry.exists():
-            # Linux rmtree is fd-based and never follows symlinks inside the tree.
-            if not shutil.rmtree.avoids_symlink_attacks:
-                raise ValueError("Safe recursive removal is unavailable")
-            shutil.rmtree(entry)
+            # GNU rm walks arbitrarily deep trees without recursion, never follows
+            # symlinks inside them and refuses to cross into another filesystem.
+            # (Python 3.9's rmtree recurses per level: a deep tree would block
+            # every later boot.)
+            subprocess.run([RM, "-rf", "--one-file-system", "--", str(entry)], check=True,
+                           env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, timeout=150,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+            if entry.exists() or entry.is_symlink():
+                raise ValueError("Scratch root could not be emptied")
         entry.mkdir(mode=0o700)
         os.chown(entry, config["uid"], config["gid"])
         os.chmod(entry, 0o700)
@@ -401,7 +432,7 @@ def sync(config, startup):
     environment.update(pinned)
     if config.get("qa_app_runtime", False):
         environment["FACTORY_QA_APP_RUNTIME_SOCKET"] = APP_SOCKET
-        environment["FACTORY_QA_APP_COMMAND_PATH"] = "/opt/product-factory-qa/service/qa-app-command.ts"
+        environment["FACTORY_QA_APP_COMMAND_PATH"] = str(SERVICE_ROOT / "qa-app-command.ts")
     if config.get("qa_deployments", False):
         environment["FACTORY_QA_DEPLOYMENTS_ENABLED"] = "1"
     environment.update(browser)
@@ -536,6 +567,9 @@ def run(config, startup):
             raise ValueError("Runtime roots must be private and worker-owned")
     startup["stage"] = "supervisor_exec"
     os.chdir(config["factory_root"])
+    if container:
+        # Docker starts the runner with umask 0022; keep the unit's private default.
+        os.umask(0o077)
     os.execve(config["tool_bin"] + "/node",
               [config["tool_bin"] + "/node", "src/worker/reusable-worker-main.ts"], environment)
 
@@ -559,7 +593,7 @@ def launch(config, startup, config_path):
         raise ValueError("Runner launch requires this boot's sync")
     startup["stage"] = "runner_image"
     require_runner_image(config)
-    root_file(config["seccomp_profile"])
+    require_seccomp_profile(config["seccomp_profile"])
     if config.get("qa_app_runtime", False):
         startup["stage"] = "app_runtime_validation"
         wait_for_app_socket(config["gid"])
@@ -578,7 +612,8 @@ def teardown(config, startup):
     if os.geteuid() != 0 or not container_mode(config):
         raise ValueError("Container teardown requires root and a container installation")
     startup["stage"] = "runner_removal"
-    remove_runner_container()
+    # Stay inside systemd's per-command TimeoutStopSec=30.
+    remove_runner_container(timeout=20)
 
 
 def check(config, startup, config_path):
@@ -591,7 +626,7 @@ def check(config, startup, config_path):
     require_idle()
     startup["stage"] = "runner_image"
     require_runner_image(config)
-    root_file(config["seccomp_profile"])
+    require_seccomp_profile(config["seccomp_profile"])
     remove_runner_container(CHECK_CONTAINER)
     startup["stage"] = "runner_check"
     argv = runner_docker_command(config, config_path,

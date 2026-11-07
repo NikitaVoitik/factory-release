@@ -380,6 +380,9 @@ jobs:
             [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" == 1 ]]
           fi
           pnpm exec playwright test tests/api/qa-runner-container.spec.ts --project=api --workers=1 --retries=0
+          # The exact launch argv and mounts against the image, up to the first credential check.
+          sudo env FACTORY_QA_RUNNER_IMAGE="$(docker image inspect --format '{{.Id}}' "$FACTORY_CONTAINER_IMAGE")" \
+            python3 -B -m unittest discover -s tools -p test_qa_runner_container.py -k ProductionRunPath
       - name: Make synthetic native artifacts available to the uploader
         if: always()
         run: |

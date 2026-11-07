@@ -3,6 +3,7 @@
 
 import argparse
 import grp
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -198,6 +199,7 @@ SCRATCH_LAYOUT = {
     "home": "home", "workspace_root": "workspaces",
     "artifact_root": "artifacts", "agent_run_root": "runs",
 }
+DOCKER_SOCKET = Path("/var/run/docker.sock")
 CONTAINER_ONLY_ROOTS = ("factory_root", "workspace_root", "artifact_root", "agent_run_root")
 
 
@@ -243,7 +245,7 @@ def require_private_docker(args, identity):
     subprocess.run(["/usr/bin/docker", "info"], check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     # Agents must never receive Docker daemon access, natively or in the runner.
-    docker_socket = Path("/var/run/docker.sock").stat()
+    docker_socket = DOCKER_SOCKET.stat()
     if not stat.S_ISSOCK(docker_socket.st_mode) or docker_socket.st_uid != 0 or (
         docker_socket.st_mode & 0o006
     ) or identity.pw_gid == docker_socket.st_gid or (
@@ -397,7 +399,8 @@ def main():
         module.root_file(required)
     if container:
         seccomp_source = trusted_source(source.with_name("qa-runner-seccomp.json"))
-        json.loads(seccomp_source.read_text())
+        if hashlib.sha256(seccomp_source.read_bytes()).hexdigest() != module.SECCOMP_SHA256:
+            raise ValueError("Runner seccomp profile is not the reviewed profile")
     else:
         module.root_file(args.browser_env)
         if not (Path(args.factory_root) / "src/worker/reusable-worker-main.ts").is_file():

@@ -84,7 +84,8 @@ COPY --from=runtime-tools --chown=0:0 /opt/runtime-tools/gh /usr/local/bin/
 COPY --from=dependencies /app/node_modules ./node_modules
 # The QA worker runs this same digest as a fresh, nonroot runner container per
 # boot (docs/qa-runner-container.md). Install the lockfile-pinned MCP Playwright's
-# Chromium, FFmpeg and Debian libraries, root-owned and read-only at runtime.
+# Chromium, FFmpeg and Debian libraries, root-owned and read-only at runtime. The
+# runner always launches this full build by path, so skip the headless shell.
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 RUN node -e ' \
       const { createRequire } = require("node:module"); \
@@ -93,7 +94,7 @@ RUN node -e ' \
       const mcp = createRequire(require.resolve("@playwright/mcp")); \
       if (mcp("playwright/package.json").version !== "1.64.0-alpha-1789764292000") process.exit(2); \
       const cli = join(dirname(mcp.resolve("playwright/package.json")), "cli.js"); \
-      process.exit(spawnSync(process.execPath, [cli, "install", "--with-deps", "chromium"], { stdio: "inherit" }).status ?? 1); \
+      process.exit(spawnSync(process.execPath, [cli, "install", "--with-deps", "--no-shell", "chromium"], { stdio: "inherit" }).status ?? 1); \
     ' \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -m 755 /usr/local/share/product-factory-qa \
