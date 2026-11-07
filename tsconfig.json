@@ -12,6 +12,7 @@
   "include": [
     "oxlint.config.ts",
     "tools/qa-app-*.ts",
+    "tools/qa-runner-check.ts",
     "playwright.config.ts",
     "src/**/*.ts",
     "tests/**/*.ts",

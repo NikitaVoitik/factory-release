@@ -83,7 +83,8 @@ jobs:
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.repository == 'example-org/factory'
     # Keep publication on the known-working runner; ubuntu-latest moved to Docker 29.
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # The image includes the QA runner's Chromium; allow for an uncached build and push.
+    timeout-minutes: 20
     permissions:
       contents: read
       id-token: write
@@ -202,6 +203,13 @@ jobs:
         run: |
           python3 -B -m unittest discover -s tools -p 'test_prepare_coordinator_host.py'
           sudo python3 -B -m unittest discover -s tools -p 'test_control_panel_env.py'
+      - name: Verify the per-boot QA runner service, reset and host preparation
+        run: |
+          python3 -B -m unittest discover -s tools -p 'test_qa_runner_container.py'
+          sudo python3 -B -m unittest discover -s tools -p 'test_qa_runner_container.py'
+          # The real script on a disposable AL2023 container; Docker, dnf and systemctl are fakes.
+          docker run --rm --platform linux/amd64 -v "$PWD/tools:/src:ro" -e FACTORY_DISPOSABLE_HOST=1 \
+            amazonlinux:2023 bash -c 'cp -r /src /tools && python3 -B -m unittest discover -s /tools -p test_prepare_qa_runner_host.py'
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - name: Build coordinator image
@@ -257,7 +265,7 @@ jobs:
     needs: validated-tree
     if: ${{ !cancelled() && !needs.validated-tree.outputs.run-id }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     permissions:
       contents: read
     steps:
@@ -351,6 +359,27 @@ jobs:
             FACTORY_CONTAINER_IMAGE="factory-coordinator:${REVISION}" \
             FACTORY_RELEASE_REVISION="$REVISION" FACTORY_RELEASE_USER="$(id -un)" \
             python3 -B -m unittest discover -s tools -p test_release_validation_native.py
+      - name: Verify the fresh QA runner container from the candidate image
+        env:
+          FACTORY_QA_RUNNER_SMOKE: "1"
+          FACTORY_CONTAINER_IMAGE: factory-coordinator:${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # Production AL2023 has no AppArmor. As for native Chromium above, allow
+          # only the runner image's exact sandbox executables (container paths) to
+          # create user namespaces; keep the host-wide restriction and both sandboxes.
+          if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns && "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" == 1 ]]; then
+            chromium="$(docker run --rm --network none --entrypoint sh "$FACTORY_CONTAINER_IMAGE" -c \
+              '. /usr/local/share/product-factory-qa/qa-browser.env && printf %s "$PLAYWRIGHT_MCP_EXECUTABLE_PATH"')"
+            [[ "$chromium" =~ ^/opt/ms-playwright/[-A-Za-z0-9_./]+$ ]]
+            for entry in "factory-ci-runner-bwrap /usr/local/codex-resources/bwrap" "factory-ci-runner-chromium $chromium"; do
+              printf 'abi <abi/4.0>,\ninclude <tunables/global>\n\nprofile %s "%s" flags=(unconfined) {\n  userns,\n}\n' \
+                "${entry%% *}" "${entry#* }" | sudo tee "/etc/apparmor.d/${entry%% *}" >/dev/null
+              sudo apparmor_parser -r "/etc/apparmor.d/${entry%% *}"
+            done
+            [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" == 1 ]]
+          fi
+          pnpm exec playwright test tests/api/qa-runner-container.spec.ts --project=api --workers=1 --retries=0
       - name: Make synthetic native artifacts available to the uploader
         if: always()
         run: |

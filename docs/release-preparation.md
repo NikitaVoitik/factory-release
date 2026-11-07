@@ -70,6 +70,16 @@ and actual Unix identity; do not assume its user is `factory-qa`. Check whether
 code-only preparation accepts that installation and whether dependency/tool pins
 match. If full preparation is required, know that before pausing admission.
 
+### QA worker in container mode
+
+A worker installed with `--runner-image` runs the QA agent in a fresh container
+from the published image on every boot ([QA runner container](qa-runner-container.md)).
+Load the same archive with `tools/prepare-qa-runner-host.sh` (it verifies the
+archive SHA256 and the loaded image ID), reinstall with the new image ID, and run
+the installed runner's `check` phase before the maintenance window. CI runs the
+same self-check against the candidate image. Native preparation and code-only
+releases do not apply to a container-mode worker.
+
 ## Maintenance and cutover
 
 1. Finish source archive/image publication, required CI checks and native proofs.

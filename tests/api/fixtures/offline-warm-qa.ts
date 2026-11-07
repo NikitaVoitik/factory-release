@@ -1,5 +1,6 @@
 import { S3Client } from "@aws-sdk/client-s3";
 import { spawn, execFile, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
@@ -24,6 +25,22 @@ const workerMain = fileURLToPath(
   new URL("../../../src/worker/reusable-worker-main.ts", import.meta.url),
 );
 
+const runnerTool = fileURLToPath(new URL("../../../tools/run-qa-worker.py", import.meta.url));
+
+const runnerSeccomp = fileURLToPath(
+  new URL("../../../tools/qa-runner-seccomp.json", import.meta.url),
+);
+
+// The production runner confinement, from the same builder the service uses.
+const CONFINEMENT = `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("runner", sys.argv[1])
+runner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runner)
+print(json.dumps(runner.confinement_options({"uid": int(sys.argv[2]), "gid": int(sys.argv[3]),
+    "runner_image": sys.argv[4], "seccomp_profile": sys.argv[5]})))
+`;
+
 const workerId = "offline-qa";
 
 const instanceId = "i-12345678";
@@ -35,6 +52,11 @@ const keyArn = "arn:aws:kms:us-east-1:123456789012:key/11111111-2222-3333-4444-5
 const credentials = { accessKeyId: "SYNTHETIC", secretAccessKey: "SYNTHETIC" };
 
 type Scenario = "success" | "wrong-version" | "child-crash" | "untrusted-tls" | "disabled-tls";
+
+export interface OfflineWarmQaOptions {
+  /** Run the supervisor in this image ID as a fresh, confined QA runner container. */
+  readonly runnerImage?: string;
+}
 
 interface WarmQaReceipt {
   actions: { action: string; status: number }[];
@@ -53,12 +75,13 @@ export async function withOfflineWarmQa(
   scenario: Scenario,
   testInfo: TestInfo,
   check: (worker: Awaited<ReturnType<typeof fixture>>) => Promise<void>,
+  options: OfflineWarmQaOptions = {},
 ): Promise<void> {
   const cleanups: (() => void | Promise<void>)[] = [];
   let worker: Awaited<ReturnType<typeof fixture>> | undefined;
 
   try {
-    worker = await fixture(scenario, cleanups);
+    worker = await fixture(scenario, cleanups, options);
     await check(worker);
   } finally {
     try {
@@ -104,7 +127,33 @@ async function disposeFixture(cleanups: (() => void | Promise<void>)[]): Promise
   }
 }
 
-async function fixture(scenario: Scenario, cleanups: (() => void | Promise<void>)[]) {
+async function runnerConfinement(image: string): Promise<string[]> {
+  const uid = process.getuid?.();
+  const gid = process.getgid?.();
+
+  if (uid === undefined || gid === undefined) {
+    throw new Error("The QA runner fixture requires a POSIX host");
+  }
+
+  const { stdout } = await execute("python3", [
+    "-I",
+    "-c",
+    CONFINEMENT,
+    runnerTool,
+    String(uid),
+    String(gid),
+    image,
+    runnerSeccomp,
+  ]);
+
+  return v.parse(v.array(v.string()), JSON.parse(stdout));
+}
+
+async function fixture(
+  scenario: Scenario,
+  cleanups: (() => void | Promise<void>)[],
+  options: OfflineWarmQaOptions,
+) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "factory-warm-qa-")));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
   const database = openFactoryDatabase(join(root, "factory.sqlite"));
@@ -117,6 +166,9 @@ async function fixture(scenario: Scenario, cleanups: (() => void | Promise<void>
   const configRoot = join(root, "configs");
   const codexHome = join(root, "codex");
   const marker = join(root, "turns");
+  const confinement = options.runnerImage ? await runnerConfinement(options.runnerImage) : [];
+  // The runner image has its own Node; host paths do not exist inside it.
+  const interpreter = options.runnerImage ? "/usr/bin/env node" : process.execPath;
 
   const receipt: WarmQaReceipt = {
     actions: [],
@@ -137,7 +189,7 @@ async function fixture(scenario: Scenario, cleanups: (() => void | Promise<void>
   const codex = join(bin, "codex");
   await writeFile(
     codex,
-    `#!${process.execPath}
+    `#!${interpreter}
 const fs = require("node:fs");
 const path = require("node:path");
 const args = process.argv.slice(2);
@@ -157,7 +209,7 @@ process.stdin.resume();
   );
   await writeFile(
     join(bin, "git"),
-    `#!${process.execPath}
+    `#!${interpreter}
 const fs = require("node:fs");
 const path = require("node:path");
 const args = process.argv.slice(2);
@@ -278,7 +330,9 @@ else if (!["reset", "clean", "fetch", "checkout"].includes(args[2])) process.exi
           state = "running";
 
           const environment: NodeJS.ProcessEnv = {
-            PATH: `${bin}:${process.env.PATH}`,
+            PATH: options.runnerImage
+              ? `${bin}:/usr/local/bin:/usr/bin:/bin`
+              : `${bin}:${process.env.PATH}`,
             HOME: root,
             CODEX_HOME: codexHome,
             AWS_REGION: "us-east-1",
@@ -301,11 +355,45 @@ else if (!["reset", "clean", "fetch", "checkout"].includes(args[2])) process.exi
             environment.NODE_TLS_REJECT_UNAUTHORIZED = "0";
           }
 
-          child = spawn(process.execPath, [workerMain], {
-            cwd: root,
-            env: environment,
-            stdio: ["ignore", "ignore", "pipe"],
-          });
+          if (options.runnerImage) {
+            // One fresh runner per boot: same path bind mount, production confinement.
+            const name = `offline-qa-runner-${randomUUID()}`;
+            cleanups.push(() =>
+              execute("docker", ["rm", "--force", name]).then(
+                () => undefined,
+                () => undefined,
+              ),
+            );
+            child = spawn(
+              "docker",
+              [
+                "run",
+                "--rm",
+                "--name",
+                name,
+                "--workdir",
+                root,
+                ...confinement,
+                "--mount",
+                `type=bind,source=${root},target=${root}`,
+                ...Object.entries(environment).flatMap(([key, setting]) => [
+                  "--env",
+                  `${key}=${setting ?? ""}`,
+                ]),
+                options.runnerImage,
+                "/usr/local/bin/node",
+                "/app/src/worker/reusable-worker-main.ts",
+              ],
+              { stdio: ["ignore", "ignore", "pipe"] },
+            );
+          } else {
+            child = spawn(process.execPath, [workerMain], {
+              cwd: root,
+              env: environment,
+              stdio: ["ignore", "ignore", "pipe"],
+            });
+          }
+
           child.stderr?.on("data", (chunk: Buffer) => {
             receipt.diagnostic += chunk.toString("utf8");
           });

@@ -5,14 +5,41 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
 import time
 
 SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
-INSTALLATION_PENDING = Path("/opt/product-factory-qa/service/installation-pending")
+SERVICE_ROOT = Path("/opt/product-factory-qa/service")
+INSTALLATION_PENDING = SERVICE_ROOT / "installation-pending"
+APP_SOCKET = "/run/product-factory-qa-apps.sock"
+APP_SOCKET_DEADLINE_SECONDS = 60
+
+# Container mode: the service runs one fresh container per boot from the
+# installed image ID. The host keeps Docker, credentials and this service only.
+DOCKER = "/usr/bin/docker"
+DOCKER_ENV = {"PATH": "/usr/sbin:/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8",
+              "DOCKER_CONFIG": "/nonexistent"}
+RUNNER_CONTAINER = "product-factory-qa-runner"
+CHECK_CONTAINER = "product-factory-qa-runner-check"
+IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+CANONICAL_PATH = re.compile(r"/[A-Za-z0-9_./-]+")
+CONTAINER_MARKER_ENV = "FACTORY_QA_RUNNER_CONTAINER"
+DOCKERENV = Path("/.dockerenv")
+CONTAINER_FACTORY_ROOT = "/app"
+CONTAINER_TOOL_BIN = "/usr/local/bin"
+CONTAINER_BROWSER_ENV = "/usr/local/share/product-factory-qa/qa-browser.env"
+CONTAINER_CHECK = "/app/tools/qa-runner-check.ts"
+# The installer creates this root-owned marker; reset refuses any other directory.
+SCRATCH_MARKER = ".product-factory-qa-scratch"
+SCRATCH_LAYOUT = {
+    "home": "home", "workspace_root": "workspaces",
+    "artifact_root": "artifacts", "agent_run_root": "runs",
+}
 
 BROWSER_KEYS = {
     "PLAYWRIGHT_MCP_BROWSER", "PLAYWRIGHT_MCP_HEADLESS",
@@ -119,13 +146,191 @@ def require_idle():
             raise ValueError("An existing factory worker is active")
 
 
+def browser_settings(path):
+    browser = env_data(path, BROWSER_KEYS, exports=True)
+    if set(browser) != BROWSER_KEYS or any(
+        browser.get(key) != value for key, value in {
+            "PLAYWRIGHT_MCP_BROWSER": "chromium",
+            "PLAYWRIGHT_MCP_HEADLESS": "true",
+            "PLAYWRIGHT_MCP_SANDBOX": "true",
+        }.items()
+    ):
+        raise ValueError("Worker browser preparation is incomplete")
+    cache = Path(browser["PLAYWRIGHT_BROWSERS_PATH"])
+    if not cache.is_absolute() or not cache.is_dir():
+        raise ValueError("Worker browser cache must be an existing absolute directory")
+    return browser
+
+
+def container_mode(config):
+    return "runner_image" in config
+
+
+def canonical(value):
+    if type(value) is not str or not CANONICAL_PATH.fullmatch(value) or (
+        os.path.normpath(value) != value or ".." in Path(value).parts
+    ):
+        raise ValueError("Runner paths must be canonical and absolute")
+    return value
+
+
+def runner_identity(config):
+    uid, gid = config["uid"], config["gid"]
+    if type(uid) is not int or type(gid) is not int or uid <= 0 or gid <= 0:
+        raise ValueError("Runner identity must be a nonroot numeric UID/GID")
+    image = config["runner_image"]
+    if type(image) is not str or not IMAGE_ID.fullmatch(image):
+        raise ValueError("Runner image must be an installed image ID")
+    return uid, gid, image
+
+
+def runner_mounts(config, config_path):
+    """Bind mounts at identical paths: the app helper and recovery see the same files."""
+    secrets = Path(config["runtime_env"]).with_name("playwright-secrets.env")
+    mounts = [
+        (config_path, True), (str(SERVICE_ROOT), True), (config["state"], True),
+        (config["tls_dir"], True), (config["codex_dir"], False),
+        (config["github_dir"], False), (str(secrets), True),
+    ]
+    if config.get("qa_app_runtime", False):
+        mounts.append((APP_SOCKET, False))
+    mounts += [(config[key], False) for key in SCRATCH_LAYOUT]
+    return [(canonical(path), readonly) for path, readonly in mounts]
+
+
+def confinement_options(config):
+    """The runner's isolation, shared by the service, its self-check and E2E fixtures."""
+    uid, gid, _ = runner_identity(config)
+    return [
+        "--pull", "never", "--user", f"{uid}:{gid}",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        # Docker's default profile plus the namespace syscalls that Codex's
+        # bwrap and Chromium's sandbox need; see tools/qa-runner-seccomp.py.
+        "--security-opt", "seccomp=" + canonical(config["seccomp_profile"]),
+        # A no-op on AL2023 (no AppArmor); docker-default would deny bwrap mounts.
+        "--security-opt", "apparmor=unconfined",
+        # IMDSv2 hop limit 1, loopback app ports and the private coordinator name.
+        "--network", "host",
+        # The root app helper watches the agent's PID through host /proc.
+        "--pid", "host",
+        "--shm-size", "2g", "--ulimit", "core=0", "--log-driver", "none",
+    ]
+
+
+def runner_docker_command(config, config_path, command, check=False):
+    _, _, image = runner_identity(config)
+    argv = [
+        DOCKER, "run", "--rm", "--name", CHECK_CONTAINER if check else RUNNER_CONTAINER,
+        "--workdir", "/", *confinement_options(config),
+        "--env", CONTAINER_MARKER_ENV + "=1",
+    ]
+    if check:
+        argv += ["--tmpfs", "/var/tmp:rw,nosuid,nodev,mode=1777", "--env", "TMPDIR=/var/tmp"]
+    else:
+        for path, readonly in runner_mounts(config, config_path):
+            argv += ["--mount", f"type=bind,source={path},target={path}" + (",readonly" if readonly else "")]
+    return argv + [image, *command]
+
+
+def docker(*args, timeout=60):
+    return subprocess.run([DOCKER, *args], env=DOCKER_ENV, check=True, timeout=timeout,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True).stdout
+
+
+def require_runner_image(config):
+    _, _, image = runner_identity(config)
+    inspected = docker("image", "inspect", "--format", "{{.Id}} {{.Os}} {{.Architecture}}", image)
+    if inspected.strip() != f"{image} linux amd64":
+        raise ValueError("Installed runner image is missing or not linux/amd64")
+
+
+def remove_runner_container(name=RUNNER_CONTAINER):
+    query = ("ps", "--all", "--quiet", "--no-trunc", "--filter", f"name=^/{name}$")
+    for container in docker(*query).split():
+        docker("rm", "--force", container)
+    if docker(*query).strip():
+        raise ValueError("Runner container could not be removed")
+
+
+def require_runner_container():
+    if os.environ.get(CONTAINER_MARKER_ENV) != "1" or not DOCKERENV.is_file():
+        raise ValueError("Container installation must run inside its runner container")
+
+
+def wait_for_app_socket(gid):
+    """The helper recovers a crashed run before it listens; never race that cleanup."""
+    path = Path(APP_SOCKET)
+    deadline = time.monotonic() + APP_SOCKET_DEADLINE_SECONDS
+    while True:
+        try:
+            info = path.lstat()
+            break
+        except FileNotFoundError:
+            if time.monotonic() >= deadline:
+                raise ValueError("Private app runtime readiness deadline exceeded")
+            time.sleep(0.1)
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != 0 or info.st_gid != gid or (
+        info.st_mode & 0o777
+    ) != 0o660:
+        raise ValueError("Private app runtime socket is not ready")
+
+
+def reset_scratch(config):
+    """Return every runtime root to an empty, worker-owned directory."""
+    scratch = root_path(canonical(config["scratch_root"]))
+    info = scratch.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("Scratch root must be a directory")
+    try:
+        marker_info = (scratch / SCRATCH_MARKER).lstat()
+    except FileNotFoundError:
+        raise ValueError("Scratch root is not an installed runner scratch root") from None
+    if not stat.S_ISREG(marker_info.st_mode) or marker_info.st_uid != 0:
+        raise ValueError("Scratch root is not an installed runner scratch root")
+    for key, name in SCRATCH_LAYOUT.items():
+        if config[key] != str(scratch / name):
+            raise ValueError("Runtime roots must use the installed scratch layout")
+    private = Path(canonical(config["private_root"]))
+    if private == scratch or scratch in private.parents or private in scratch.parents:
+        raise ValueError("Scratch root must be separate from private credentials")
+    expected = {SCRATCH_MARKER, *SCRATCH_LAYOUT.values()}
+    entries = {entry.name: entry for entry in scratch.iterdir()}
+    if set(entries) - expected:
+        raise ValueError("Scratch root contains unexpected entries")
+    for name in SCRATCH_LAYOUT.values():
+        entry = scratch / name
+        try:
+            entry_info = entry.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(entry_info.st_mode):
+            raise ValueError("Scratch roots must be real directories")
+    for name in SCRATCH_LAYOUT.values():
+        entry = scratch / name
+        if entry.exists():
+            # Linux rmtree is fd-based and never follows symlinks inside the tree.
+            if not shutil.rmtree.avoids_symlink_attacks:
+                raise ValueError("Safe recursive removal is unavailable")
+            shutil.rmtree(entry)
+        entry.mkdir(mode=0o700)
+        os.chown(entry, config["uid"], config["gid"])
+        os.chmod(entry, 0o700)
+
+
 def sync(config, startup):
     startup["stage"] = "installation_checks"
     if os.geteuid() != 0:
         raise ValueError("Credential sync requires root")
     require_complete_installation()
-    startup["stage"] = "runtime_tools"
-    runtime_tools(config["tool_bin"])
+    container = container_mode(config)
+    if container:
+        # Tools, browsers and source come from the image, never from the host.
+        startup["stage"] = "runner_image"
+        require_runner_image(config)
+    else:
+        startup["stage"] = "runtime_tools"
+        runtime_tools(config["tool_bin"])
     startup["stage"] = "idle_check"
     require_idle()
     startup["stage"] = "state_and_boot_fence"
@@ -139,6 +344,16 @@ def sync(config, startup):
     guard = state / "attempted"
     if guard.exists() or guard.is_symlink():
         raise ValueError("This boot already attempted a lease; recovery required")
+    if container:
+        startup["stage"] = "stale_runner_removal"
+        remove_runner_container()
+        if config.get("qa_app_runtime", False):
+            startup["stage"] = "app_runtime_recovery"
+            wait_for_app_socket(config["gid"])
+        # Nothing from an earlier boot survives: workspaces, HOME, caches,
+        # evidence and session caches start empty. S3 checkpoints are authoritative.
+        startup["stage"] = "scratch_reset"
+        reset_scratch(config)
     clean = {
         "HOME": "/root", "PATH": SYSTEM_PATH,
         "AWS_REGION": config["region"], "AWS_DEFAULT_REGION": config["region"],
@@ -175,25 +390,17 @@ def sync(config, startup):
     for key, value in pinned.items():
         if key in environment and environment[key] != value:
             raise ValueError("Runtime identity does not match installation")
-    startup["stage"] = "browser_validation"
-    browser = env_data(config["browser_env"], BROWSER_KEYS, exports=True)
-    if set(browser) != BROWSER_KEYS or any(
-        browser.get(key) != value for key, value in {
-            "PLAYWRIGHT_MCP_BROWSER": "chromium",
-            "PLAYWRIGHT_MCP_HEADLESS": "true",
-            "PLAYWRIGHT_MCP_SANDBOX": "true",
-        }.items()
-    ):
-        raise ValueError("Worker browser preparation is incomplete")
-    cache = Path(browser["PLAYWRIGHT_BROWSERS_PATH"])
-    if not cache.is_absolute() or not cache.is_dir():
-        raise ValueError("Worker browser cache must be an existing absolute directory")
+    # Container mode validates the image's browser settings inside the runner.
+    browser = {}
+    if not container:
+        startup["stage"] = "browser_validation"
+        browser = browser_settings(config["browser_env"])
     startup["stage"] = "tls_validation"
     root_file(config["ca"])
     startup["stage"] = "environment_installation"
     environment.update(pinned)
     if config.get("qa_app_runtime", False):
-        environment["FACTORY_QA_APP_RUNTIME_SOCKET"] = "/run/product-factory-qa-apps.sock"
+        environment["FACTORY_QA_APP_RUNTIME_SOCKET"] = APP_SOCKET
         environment["FACTORY_QA_APP_COMMAND_PATH"] = "/opt/product-factory-qa/service/qa-app-command.ts"
     if config.get("qa_deployments", False):
         environment["FACTORY_QA_DEPLOYMENTS_ENABLED"] = "1"
@@ -242,10 +449,17 @@ def run(config, startup):
     if os.geteuid() != config["uid"] or os.geteuid() == 0:
         raise ValueError("Runtime must use the configured nonroot identity")
     require_complete_installation()
+    container = container_mode(config)
+    if container:
+        startup["stage"] = "runner_container"
+        require_runner_container()
     startup["stage"] = "runtime_tools"
     runtime_tools(config["tool_bin"])
     startup["stage"] = "environment_loading"
     environment = json.loads(root_file(Path(config["state"]) / "runtime.json").read_text())
+    if container:
+        startup["stage"] = "browser_validation"
+        environment.update(browser_settings(config["browser_env"]))
     if config.get("qa_app_runtime", False):
         startup["stage"] = "app_runtime_validation"
         path = Path(environment["FACTORY_QA_APP_RUNTIME_SOCKET"])
@@ -326,6 +540,72 @@ def run(config, startup):
               [config["tool_bin"] + "/node", "src/worker/reusable-worker-main.ts"], environment)
 
 
+def launch(config, startup, config_path):
+    """Host root: replace this process with the attached, confined runner container."""
+    startup["stage"] = "installation_checks"
+    if os.geteuid() != 0 or not container_mode(config):
+        raise ValueError("Container launch requires root and a container installation")
+    require_complete_installation()
+    startup["stage"] = "boot_fence"
+    # Only this boot's completed sync may start a runner.
+    state = Path(config["state"])
+    guard, environment = state / "attempted", state / "runtime.json"
+    if not guard.is_file() or not environment.is_file():
+        raise ValueError("Runner launch requires this boot's sync")
+    root_file(environment)
+    if root_file(guard).read_text().strip() != Path(
+        "/proc/sys/kernel/random/boot_id"
+    ).read_text().strip():
+        raise ValueError("Runner launch requires this boot's sync")
+    startup["stage"] = "runner_image"
+    require_runner_image(config)
+    root_file(config["seccomp_profile"])
+    if config.get("qa_app_runtime", False):
+        startup["stage"] = "app_runtime_validation"
+        wait_for_app_socket(config["gid"])
+    startup["stage"] = "runner_exec"
+    argv = runner_docker_command(config, config_path, [
+        "/usr/bin/python3", "-I", str(SERVICE_ROOT / "run-qa-worker.py"),
+        "run", "--config", config_path,
+    ])
+    # Never inherit DOCKER_HOST, a root Docker config or credential helpers.
+    os.execve(DOCKER, argv, DOCKER_ENV)
+
+
+def teardown(config, startup):
+    """Host root: always remove the runner, including after a failed or killed start."""
+    startup["stage"] = "installation_checks"
+    if os.geteuid() != 0 or not container_mode(config):
+        raise ValueError("Container teardown requires root and a container installation")
+    startup["stage"] = "runner_removal"
+    remove_runner_container()
+
+
+def check(config, startup, config_path):
+    """Host root: prove the installed image's sandboxes under production confinement."""
+    startup["stage"] = "installation_checks"
+    if os.geteuid() != 0 or not container_mode(config):
+        raise ValueError("Runner check requires root and a container installation")
+    require_complete_installation()
+    startup["stage"] = "idle_check"
+    require_idle()
+    startup["stage"] = "runner_image"
+    require_runner_image(config)
+    root_file(config["seccomp_profile"])
+    remove_runner_container(CHECK_CONTAINER)
+    startup["stage"] = "runner_check"
+    argv = runner_docker_command(config, config_path,
+                                 [CONTAINER_TOOL_BIN + "/node", CONTAINER_CHECK], check=True)
+    # The receipt names checks only; it never contains credentials.
+    result = subprocess.run(argv, env=DOCKER_ENV, check=True, timeout=600,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True)
+    receipt = json.loads(result.stdout)
+    if type(receipt) is not dict or receipt.get("ok") is not True:
+        raise ValueError("Runner check did not pass")
+    print(json.dumps(receipt, sort_keys=True))
+
+
 class StartupArgumentParser(argparse.ArgumentParser):
     def error(self, message):
         # argparse's default error includes untrusted argument values.
@@ -337,12 +617,15 @@ def main(args=None):
     startup = {"phase": "startup", "stage": "arguments"}
     try:
         parser = StartupArgumentParser(description=__doc__)
-        parser.add_argument("phase", choices=("sync", "run"))
+        parser.add_argument("phase", choices=("sync", "run", "launch", "teardown", "check"))
         parser.add_argument("--config", required=True)
         args = parser.parse_args(args)
         startup.update(phase=args.phase, stage="configuration")
         config = json.loads(root_file(args.config).read_text())
-        (sync if args.phase == "sync" else run)(config, startup)
+        if args.phase in ("launch", "check"):
+            {"launch": launch, "check": check}[args.phase](config, startup, args.config)
+        else:
+            {"sync": sync, "run": run, "teardown": teardown}[args.phase](config, startup)
     except Exception as error:
         # Never format exception text, command arguments, output, or environment.
         reason = next((kind.__name__ for kind in (

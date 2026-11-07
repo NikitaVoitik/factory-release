@@ -1,0 +1,223 @@
+/**
+ * QA runner self-check, run inside a fresh runner container with production
+ * confinement by `run-qa-worker.py check` (and by CI against the candidate image).
+ *
+ * Failure inventory, written before this check:
+ * - The runner is root, keeps capabilities, can gain privileges, or runs without
+ *   a seccomp filter (for example Docker's unconfined default on Docker Desktop).
+ * - The Docker socket is reachable from the runner.
+ * - Codex's workspace-write sandbox (bwrap) cannot start, or a write escapes it.
+ * - The pinned MCP Playwright Chromium cannot launch with its sandbox, or cannot
+ *   record video (FFmpeg missing).
+ * - The image's browser settings are incomplete or point outside the image.
+ * - ps (QA process-group cleanup), git, gh, pnpm or codex are missing.
+ * - /dev/shm is too small for Chromium.
+ *
+ * Prints one JSON receipt of check names only, never environment or tool output.
+ */
+import { spawnSync } from "node:child_process";
+import type { BrowserType } from "@playwright/test";
+import { mkdir, mkdtemp, readFile, rm, stat, statfs, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import * as v from "valibot";
+
+const BROWSER_ENV = "/usr/local/share/product-factory-qa/qa-browser.env";
+
+const FACTORY_ROOT = "/app";
+
+const MIN_SHM_BYTES = 1024 ** 3;
+
+// The MCP's own lockfile-pinned Playwright, not the factory test runner's.
+const PLAYWRIGHT = v.object({
+  chromium: v.custom<BrowserType>((input) => input instanceof Object && "launch" in input),
+});
+
+const passed: string[] = [];
+
+let current = "startup";
+
+function ensure(condition: boolean): void {
+  if (!condition) {
+    throw new Error(current);
+  }
+}
+
+function run(
+  command: string,
+  args: string[],
+  options: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
+) {
+  return spawnSync(command, args, {
+    ...options,
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 60_000,
+    encoding: "utf8",
+  });
+}
+
+async function step(name: string, body: () => Promise<void> | void): Promise<void> {
+  current = name;
+  await body();
+  passed.push(name);
+}
+
+function statusFields(text: string): Map<string, string> {
+  return new Map(
+    text.split("\n").flatMap((line) => {
+      const [key, ...value] = line.split(":");
+
+      return key && value.length ? [[key.trim(), value.join(":").trim()] as const] : [];
+    }),
+  );
+}
+
+async function main(): Promise<void> {
+  const scratch = await mkdtemp(join(tmpdir(), "qa-runner-check-"));
+  process.env.HOME = scratch;
+
+  try {
+    await step("nonroot-without-privileges", async () => {
+      const status = statusFields(await readFile("/proc/self/status", "utf8"));
+      ensure(process.getuid?.() !== 0 && process.getgid?.() !== 0);
+      // --cap-drop ALL empties every set, including the bounding set.
+      ensure(
+        ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"].every((field) =>
+          /^0+$/u.test(status.get(field) ?? ""),
+        ),
+      );
+      ensure(status.get("NoNewPrivs") === "1");
+      // 2 = filter mode: the installed profile is applied, not "unconfined".
+      ensure(status.get("Seccomp") === "2");
+    });
+
+    await step("no-docker-socket", async () => {
+      const reachable = await Promise.all(
+        ["/var/run/docker.sock", "/run/docker.sock"].map((path) =>
+          stat(path).then(
+            () => true,
+            () => false,
+          ),
+        ),
+      );
+
+      ensure(!reachable.includes(true));
+    });
+
+    await step("process-and-source-tools", () => {
+      for (const [command, args] of [
+        ["ps", ["-axo", "pid=,pgid="]],
+        ["git", ["--version"]],
+        ["gh", ["--version"]],
+        ["pnpm", ["--version"]],
+        ["codex", ["--version"]],
+      ] as const) {
+        ensure(run(command, [...args]).status === 0);
+      }
+    });
+
+    await step("dev-shm", async () => {
+      const shm = await statfs("/dev/shm");
+      ensure(shm.bsize * shm.blocks >= MIN_SHM_BYTES);
+    });
+
+    const browser = new Map<string, string>();
+    await step("browser-settings", async () => {
+      for (const line of (await readFile(BROWSER_ENV, "utf8")).split("\n")) {
+        const match = /^export ([A-Z_]+)=([^\s'"$`\\]+)$/u.exec(line);
+
+        if (match?.[1] && match[2]) {
+          browser.set(match[1], match[2]);
+        } else {
+          ensure(line === "");
+        }
+      }
+
+      ensure(browser.get("PLAYWRIGHT_MCP_BROWSER") === "chromium");
+      ensure(browser.get("PLAYWRIGHT_MCP_HEADLESS") === "true");
+      ensure(browser.get("PLAYWRIGHT_MCP_SANDBOX") === "true");
+      const cache = browser.get("PLAYWRIGHT_BROWSERS_PATH") ?? "";
+      const executable = browser.get("PLAYWRIGHT_MCP_EXECUTABLE_PATH") ?? "";
+      ensure(cache.startsWith("/") && executable.startsWith(cache + "/"));
+      ensure((await stat(cache)).isDirectory() && (await stat(executable)).isFile());
+      ensure(browser.size === 5);
+    });
+
+    await step("codex-workspace-sandbox", async () => {
+      const probe = join(scratch, "codex");
+      const home = join(probe, "home");
+      const workspace = join(probe, "workspace");
+      const outside = join(probe, "outside");
+
+      ensure(!outside.startsWith("/tmp/"));
+
+      await mkdir(home, { recursive: true, mode: 0o700 });
+      await mkdir(workspace, { mode: 0o700 });
+      await writeFile(outside, "unchanged\n");
+
+      const result = run(
+        "codex",
+        [
+          "--config",
+          'sandbox_mode="workspace-write"',
+          "sandbox",
+          "--",
+          "/bin/sh",
+          "-c",
+          'printf "sandbox-ready\\n" > journal || exit 41; if (printf "escaped\\n" > "$1") 2>/dev/null; then exit 42; fi',
+          "sh",
+          outside,
+        ],
+        {
+          cwd: workspace,
+          // workspace-write deliberately allows $TMPDIR and /tmp. Production sets
+          // neither for the agent; probe a path outside both.
+          env: {
+            ...Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== "TMPDIR")),
+            HOME: home,
+            CODEX_HOME: home,
+          },
+        },
+      );
+
+      ensure(result.status === 0);
+      ensure((await readFile(join(workspace, "journal"), "utf8")) === "sandbox-ready\n");
+      ensure((await readFile(outside, "utf8")) === "unchanged\n");
+    });
+
+    await step("sandboxed-chromium-video", async () => {
+      const fromFactory = createRequire(join(FACTORY_ROOT, "package.json"));
+      const fromMcp = createRequire(fromFactory.resolve("@playwright/mcp"));
+      const { chromium } = v.parse(PLAYWRIGHT, fromMcp("playwright"));
+      const videos = join(scratch, "videos");
+
+      const browserInstance = await chromium.launch({
+        executablePath: browser.get("PLAYWRIGHT_MCP_EXECUTABLE_PATH"),
+        headless: true,
+        chromiumSandbox: true,
+      });
+
+      try {
+        const page = await browserInstance.newPage({ recordVideo: { dir: videos } });
+        await page.setContent("<title>Factory QA runner</title>");
+        ensure((await page.title()) === "Factory QA runner");
+        const video = await page.video()?.path();
+        await page.close();
+        ensure(video !== undefined && dirname(video) === videos && (await stat(video)).size > 0);
+      } finally {
+        await browserInstance.close();
+      }
+    });
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+try {
+  await main();
+  console.log(JSON.stringify({ ok: true, checks: passed }));
+} catch {
+  console.log(JSON.stringify({ ok: false, checks: passed, failed: current }));
+  process.exitCode = 1;
+}

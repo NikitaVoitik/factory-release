@@ -30,9 +30,10 @@ FROM node:22.21.1-bookworm-slim AS software-tools
 
 # Slack software conversations clone repositories and run their Node toolchains.
 # Share native build tools with the dependency build and the nonroot runtime.
+# procps: QA process-group cleanup lists processes with ps.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates curl git ripgrep python3 make g++ \
+        ca-certificates curl git ripgrep python3 make g++ procps \
     && rm -rf /var/lib/apt/lists/*
 RUN npm install --global --ignore-scripts --no-audit --no-fund pnpm@11.0.0 \
     && npm cache clean --force
@@ -81,9 +82,37 @@ ENV NODE_ENV=production \
 COPY --from=runtime-tools --chown=0:0 /opt/runtime-tools/codex/ /usr/local/
 COPY --from=runtime-tools --chown=0:0 /opt/runtime-tools/gh /usr/local/bin/
 COPY --from=dependencies /app/node_modules ./node_modules
+# The QA worker runs this same digest as a fresh, nonroot runner container per
+# boot (docs/qa-runner-container.md). Install the lockfile-pinned MCP Playwright's
+# Chromium, FFmpeg and Debian libraries, root-owned and read-only at runtime.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+RUN node -e ' \
+      const { createRequire } = require("node:module"); \
+      const { spawnSync } = require("node:child_process"); \
+      const { dirname, join } = require("node:path"); \
+      const mcp = createRequire(require.resolve("@playwright/mcp")); \
+      if (mcp("playwright/package.json").version !== "1.64.0-alpha-1789764292000") process.exit(2); \
+      const cli = join(dirname(mcp.resolve("playwright/package.json")), "cli.js"); \
+      process.exit(spawnSync(process.execPath, [cli, "install", "--with-deps", "chromium"], { stdio: "inherit" }).status ?? 1); \
+    ' \
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -m 755 /usr/local/share/product-factory-qa \
+    && node -e ' \
+      const mcp = require("node:module").createRequire(require.resolve("@playwright/mcp")); \
+      const settings = { PLAYWRIGHT_MCP_BROWSER: "chromium", PLAYWRIGHT_MCP_HEADLESS: "true", \
+        PLAYWRIGHT_MCP_SANDBOX: "true", PLAYWRIGHT_MCP_EXECUTABLE_PATH: mcp("playwright").chromium.executablePath(), \
+        PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH }; \
+      for (const [key, value] of Object.entries(settings)) { \
+        if (!/^[A-Za-z0-9_./-]+$/.test(value)) process.exit(3); \
+        console.log("export " + key + "=" + value); \
+      } \
+    ' > /usr/local/share/product-factory-qa/qa-browser.env \
+    && chmod 644 /usr/local/share/product-factory-qa/qa-browser.env \
+    && chmod -R go-w /opt/ms-playwright
 COPY package.json ./
 COPY src ./src
 COPY agents ./agents
+COPY tools/playwright-mcp.json tools/qa-microphone.wav tools/qa-runner-check.ts ./tools/
 # Same digest, separate container: deploy-host.sh runs the panel from here, never /app.
 COPY --from=control-panel --chown=0:0 /build/client/.next/standalone /opt/factory-control-panel
 
