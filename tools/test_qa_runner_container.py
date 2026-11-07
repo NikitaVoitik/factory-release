@@ -557,16 +557,16 @@ class LifecycleTests(RootFixture):
         self.runner.sync(self.config, startup)
         return startup
 
-    def fake_clock(self, sleep=lambda seconds: None, expire_after=None):
-        """Replace only the runner's clock; subprocess must keep the real one."""
-        calls = []
+    def fake_clock(self, on_sleep=None):
+        """Only the runner's clock is fake; sleeping advances it, so deadlines expire."""
+        now = [0.0]
 
-        def monotonic():
-            calls.append(None)
-            return 0 if expire_after is None or len(calls) <= expire_after else 10_000
+        def sleep(seconds):
+            if on_sleep:
+                on_sleep(seconds)
+            now[0] += seconds
 
-        self.runner.time = SimpleNamespace(monotonic=monotonic if expire_after is not None
-                                           else time.monotonic, sleep=sleep)
+        self.runner.time = SimpleNamespace(monotonic=lambda: now[0], sleep=sleep)
 
     def listen(self, mode=0o660, gid=None):
         server = socket.socket(socket.AF_UNIX)
@@ -615,7 +615,7 @@ class LifecycleTests(RootFixture):
 
     def test_sync_refuses_when_a_stale_runner_cannot_be_removed(self):
         self.docker.sticky.add("0123abcd")
-        self.fake_clock(expire_after=4)
+        self.fake_clock()
         self.assertSyncRefused("stale_runner_removal")
 
     def test_sync_waits_for_app_helper_recovery_before_reset(self):
@@ -629,7 +629,7 @@ class LifecycleTests(RootFixture):
                 self.listen()
 
         self.write_tree()
-        self.fake_clock(sleep=helper_finishes_recovery)
+        self.fake_clock(on_sleep=helper_finishes_recovery)
         self.sync()
         self.assertEqual(observed, [True])
         self.assertFalse((self.scratch / "home/.cache/pnpm").exists())
@@ -716,9 +716,23 @@ class LifecycleTests(RootFixture):
 
     def test_teardown_fails_when_the_runner_survives_removal(self):
         self.docker.sticky.add("0123abcd")
-        self.fake_clock(expire_after=4)
+        self.fake_clock()
         with self.assertRaises(ValueError):
             self.runner.teardown(self.config, {"phase": "teardown", "stage": "start"})
+        removals = [call for call in self.docker.calls if call[1] == "rm"]
+        # Retried while the deadline allows; never past TimeoutStopSec=30.
+        self.assertGreater(len(removals), 1)
+        self.assertLessEqual(len(removals) * 0.5, 30)
+
+    def test_teardown_retries_until_an_in_progress_removal_finishes(self):
+        self.docker.sticky.add("0123abcd")
+
+        def finish_removal(seconds):
+            self.docker.sticky.clear()
+
+        self.fake_clock(on_sleep=finish_removal)
+        self.runner.teardown(self.config, {"phase": "teardown", "stage": "start"})
+        self.assertNotIn("0123abcd", self.docker.containers)
 
     def run_phase(self, browser_env=None):
         """run() as the configured nonroot UID, up to its first host-only stage."""
@@ -761,6 +775,9 @@ class LifecycleTests(RootFixture):
             self.assertEqual(self.run_phase(self.browser_env("false")), "browser_validation")
             # Complete settings pass; the next stage needs installed credentials.
             self.assertEqual(self.run_phase(self.browser_env()), "private_auth_validation")
+        # Every file the container phase and its supervisor create stays private.
+        current = os.umask(0o022)
+        self.assertEqual(current, 0o077)
 
     def test_image_browser_settings_must_be_complete_and_sandboxed(self):
         path = self.browser_env()
@@ -810,7 +827,7 @@ class LifecycleTests(RootFixture):
         config.write_text(json.dumps({**self.config, "private_note": "synthetic-private-value"}))
         self.docker.sticky.add("0123abcd")
         self.docker.receipt = {"ok": False, "failed": "synthetic-private-value"}
-        self.fake_clock(expire_after=4)
+        self.fake_clock()
         for phase, stage in (("launch", "boot_fence"), ("teardown", "runner_removal"),
                              ("check", "runner_check")):
             stderr = io.StringIO()
@@ -831,6 +848,27 @@ class ResetDepthTests(RootFixture):
         os.chown(path, self.uid, self.gid)
         self.runner.reset_scratch(self.config)
         self.assertEqual(list((self.scratch / "workspaces").iterdir()), [])
+
+    def test_reset_never_deletes_through_a_mount_point(self):
+        mountinfo = self.base / "mountinfo"
+        for target in (self.scratch / "workspaces/conversation", self.scratch):
+            with self.subTest(target=str(target)):
+                escaped = str(target).replace(" ", "\\040")
+                mountinfo.write_text(
+                    "22 1 259:1 / / rw,relatime shared:1 - xfs /dev/root rw\n"
+                    f"90 22 259:1 /elsewhere {escaped} rw,relatime shared:1 - xfs /dev/root rw\n")
+                self.runner.MOUNTINFO = mountinfo
+                sentinel = self.scratch / "workspaces/sentinel"
+                sentinel.write_text("retained")
+                with self.assertRaisesRegex(ValueError, "mount point"):
+                    self.runner.reset_scratch(self.config)
+                self.assertEqual(sentinel.read_text(), "retained")
+
+    def test_reset_ignores_unrelated_mounts(self):
+        mountinfo = self.base / "mountinfo"
+        mountinfo.write_text(f"90 22 259:1 / {self.scratch}-other rw - xfs /dev/root rw\n")
+        self.runner.MOUNTINFO = mountinfo
+        self.runner.reset_scratch(self.config)
 
     def test_reset_refuses_a_marker_not_owned_by_root(self):
         os.chown(self.scratch / self.runner.SCRATCH_MARKER, self.uid, self.gid)
@@ -908,8 +946,9 @@ class InstallerContainerChecksTests(RootFixture):
             self.installer.container_checks(self.runner, self.args(self.base / "s"), self.identity)
 
 
-@unittest.skipUnless(LINUX_ROOT and os.environ.get("FACTORY_QA_RUNNER_IMAGE"),
-                     "requires root on Linux, Docker and FACTORY_QA_RUNNER_IMAGE (an image ID)")
+REQUIRE_RUN_PATH = os.environ.get("FACTORY_QA_RUNNER_SMOKE") == "1"
+
+
 class ProductionRunPathTests(RootFixture):
     """The exact launch argv against the real image, up to the first networked credential check.
 
@@ -917,6 +956,16 @@ class ProductionRunPathTests(RootFixture):
     ownership, runtime.json through the group, /.dockerenv, the image's tools and
     browser settings, the private auth files and the app helper socket.
     """
+
+    # Opted in (CI): run or fail, never skip. Otherwise run only where possible.
+    __unittest_skip__ = not (REQUIRE_RUN_PATH or (LINUX_ROOT and os.environ.get("FACTORY_QA_RUNNER_IMAGE")))
+    __unittest_skip_why__ = "requires root on Linux, Docker and FACTORY_QA_RUNNER_IMAGE (an image ID)"
+
+    def setUp(self):
+        if REQUIRE_RUN_PATH:
+            self.assertTrue(LINUX_ROOT, "FACTORY_QA_RUNNER_SMOKE requires root on Linux")
+            self.assertRegex(os.environ.get("FACTORY_QA_RUNNER_IMAGE", ""), r"^sha256:[0-9a-f]{64}$")
+        super().setUp()
 
     def test_runner_reaches_credential_validation_in_the_real_image(self):
         image = os.environ["FACTORY_QA_RUNNER_IMAGE"]

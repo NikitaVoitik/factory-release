@@ -37,6 +37,7 @@ CONTAINER_CHECK = "/app/tools/qa-runner-check.ts"
 # The reviewed tools/qa-runner-seccomp.json; regenerate both together.
 SECCOMP_SHA256 = "396b503aa66109570a0abf43635b40609eb503c4f1944cf61fb5aadbaf09ba64"
 RM = "/usr/bin/rm"
+MOUNTINFO = Path("/proc/self/mountinfo")
 # The installer creates this root-owned marker; reset refuses any other directory.
 SCRATCH_MARKER = ".product-factory-qa-scratch"
 SCRATCH_LAYOUT = {
@@ -261,14 +262,17 @@ def remove_runner_container(name=RUNNER_CONTAINER, timeout=60):
     """Remove only the named runner; tolerate a removal already in progress."""
     query = ("ps", "--all", "--quiet", "--no-trunc", "--filter", f"name=^/{name}$")
     deadline = time.monotonic() + timeout
-    for container in docker(*query, timeout=timeout).split():
-        try:
-            docker("rm", "--force", container, timeout=max(1, deadline - time.monotonic()))
-        except subprocess.CalledProcessError:
-            pass  # e.g. Docker's --rm is already removing it; the poll below decides.
-    while docker(*query, timeout=max(1, deadline - time.monotonic())).strip():
+    while True:
+        remaining = docker(*query, timeout=max(1, deadline - time.monotonic())).split()
+        if not remaining:
+            return
         if time.monotonic() >= deadline:
             raise ValueError("Runner container could not be removed")
+        for container in remaining:
+            try:
+                docker("rm", "--force", container, timeout=max(1, deadline - time.monotonic()))
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                pass  # e.g. Docker's --rm is already removing it; poll and retry.
         time.sleep(0.5)
 
 
@@ -313,6 +317,13 @@ def reset_scratch(config):
         raise ValueError("Scratch root is not an installed runner scratch root") from None
     if not stat.S_ISREG(marker_info.st_mode) or marker_info.st_uid != 0:
         raise ValueError("Scratch root is not an installed runner scratch root")
+    # rm --one-file-system only compares devices: a same-filesystem bind mount
+    # inside the tree would be followed. Mounts do not survive a reboot, so any
+    # mount here means something is wrong; never delete through it.
+    for line in MOUNTINFO.read_text().splitlines():
+        target = line.split()[4].encode().decode("unicode_escape")
+        if target == str(scratch) or target.startswith(str(scratch) + "/"):
+            raise ValueError("Scratch root contains a mount point")
     for key, name in SCRATCH_LAYOUT.items():
         if config[key] != str(scratch / name):
             raise ValueError("Runtime roots must use the installed scratch layout")
@@ -482,6 +493,9 @@ def run(config, startup):
     require_complete_installation()
     container = container_mode(config)
     if container:
+        # Docker starts the runner with umask 0022; keep the unit's private default
+        # for every file this phase, its checks and the supervisor create.
+        os.umask(0o077)
         startup["stage"] = "runner_container"
         require_runner_container()
     startup["stage"] = "runtime_tools"
@@ -567,9 +581,6 @@ def run(config, startup):
             raise ValueError("Runtime roots must be private and worker-owned")
     startup["stage"] = "supervisor_exec"
     os.chdir(config["factory_root"])
-    if container:
-        # Docker starts the runner with umask 0022; keep the unit's private default.
-        os.umask(0o077)
     os.execve(config["tool_bin"] + "/node",
               [config["tool_bin"] + "/node", "src/worker/reusable-worker-main.ts"], environment)
 

@@ -54,13 +54,16 @@ The installer creates the scratch root (root-owned, `0755`) with a root-owned
 marker file. At each boot `sync` refuses to touch anything unless the root, its
 ancestors and the marker are root-managed, the configured roots are exactly
 `home`, `workspaces`, `artifacts` and `runs` under it, there are no other
-entries and none of them is a symlink. It then deletes each tree with GNU
-`rm -rf --one-file-system` (no recursion limit, never follows symlinks planted
-inside, never crosses into another mount) and recreates it empty, owned by the
+entries, none of them is a symlink, and no mount point lies at or under it
+(mounts do not survive a reboot, so one there means something is wrong). It
+then deletes each tree with GNU `rm -rf --one-file-system` (no recursion limit,
+never follows symlinks planted inside) and recreates it empty, owned by the
 worker, `0700`.
 
 Deletion is synchronous: about 1.5 s for 200k small files on local disk. A cold
-EBS cache after power-on is slower, within the unit's 180 s start timeout and the
+EBS cache after power-on is slower. systemd's 180 s `TimeoutStartSec` bounds the
+whole `sync` (stale-runner removal, the helper wait, the reset and the credential
+download); a boot that exceeds it fails closed before any lease, within the
 coordinator's 5-minute boot deadline. If it is ever too slow, a dedicated
 volume recreated at boot is the next step; operator recovery would then need its
 backups on that volume, because it moves session caches with a same-filesystem
@@ -193,7 +196,7 @@ place by container preparation.
   under `/usr/local/bin` and the factory source is `/app`.
 - The root app helper bind-mounts `.env` files into workspaces after the runner
   starts; the workspace mount uses `rslave` propagation so they appear inside.
-
+  Only the mount option is unit-tested; confirm it on the real worker.
 - The first lease after each power-on clones and installs from scratch; pnpm's
   store lives in the per-boot HOME. Measure this on the real worker.
 - Chromium is read-only in the image. An agent cannot `playwright install`
