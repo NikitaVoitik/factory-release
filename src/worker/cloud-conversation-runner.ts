@@ -23,7 +23,7 @@ import type {
   CloudConversationRecord,
   CloudConversationStore,
 } from "../persistence/cloud-conversation-store.ts";
-import { SOFTWARE_REPOSITORIES } from "../tasks/repositories.ts";
+import { LAND_ONLY_REPOSITORIES, SOFTWARE_REPOSITORIES } from "../tasks/repositories.ts";
 import {
   loadAgentConfig,
   parseAgentConfigSnapshot,
@@ -448,6 +448,7 @@ function conversationPrompt(instructions: string, message: string, baseBranch?: 
     ...(baseBranch
       ? [
           `Approved repositories: ${SOFTWARE_REPOSITORIES.map((name) => `example-org/${name}`).join(", ")}.`,
+          `Land-only repositories (land skill only, no new work): ${LAND_ONLY_REPOSITORIES.map((name) => `example-org/${name}`).join(", ")}.`,
           `Use ${baseBranch} as the approved source ref for new work, not as an assumed PR integration target.`,
         ]
       : []),
