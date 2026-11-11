@@ -10,6 +10,9 @@ export const SOFTWARE_REPOSITORIES = [
   "viral_scraper",
 ] as const;
 
+// Repositories the software agent may land from Slack but never receives new work in.
+export const LAND_ONLY_REPOSITORIES = ["product-landing"] as const;
+
 export type SoftwareRepositoryName = (typeof SOFTWARE_REPOSITORIES)[number];
 
 export function pullRequestUrlMatchesRepository(

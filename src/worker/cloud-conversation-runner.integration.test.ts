@@ -164,6 +164,14 @@ else if (args[0]==="conversation-create") {
       expect(prompt).not.toContain(guidance);
     }
 
+    // Opening turns state repository authority; land-only repositories get no new work.
+    for (const prompt of prompts.slice(0, 2)) {
+      expect(prompt).toContain(
+        "Land-only repositories (land skill only, no new work): example-org/product-landing.",
+      );
+      expect(prompt).toMatch(/^Approved repositories: (?!.*product-landing).*\.$/mu);
+    }
+
     const oldTurns = turns.filter((args) => args[1] === "thread-1");
     const pinnedTurns = turns.filter((args) => args[1] === "thread-2");
     expect(oldTurns).toHaveLength(2);
