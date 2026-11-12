@@ -31,7 +31,7 @@ const dropNewestMigration =
 
 // A forward migration that fails inside SQLite: the live database must come back unchanged.
 const appendFailingMigration =
-  'USER root\nRUN last="$(ls src/persistence/migrations | sort | tail -1)" && n="$((10#${last%%_*} + 1))" && name="$(printf "%03d_broken.sql" "$n")" && printf "CREATE TABLE tasks (id TEXT);\\n" > "src/persistence/migrations/$name" && sed -i "s|\\(.*filename: \\"$last\\" },\\)|\\1\\n  { version: $n, filename: \\"$name\\" },|" src/persistence/database.ts\nUSER node';
+  'USER root\nRUN last="$(ls src/persistence/migrations | sort | tail -1)" && n="$(expr "${last%%_*}" + 1)" && name="$(printf "%03d_broken.sql" "$n")" && printf "CREATE TABLE tasks (id TEXT);\\n" > "src/persistence/migrations/$name" && sed -i "s|\\(.*filename: \\"$last\\" },\\)|\\1\\n  { version: $n, filename: \\"$name\\" },|" src/persistence/database.ts\nUSER node';
 
 const renameFirstMigration =
   "USER root\nRUN mv src/persistence/migrations/001_initial.sql src/persistence/migrations/001_incompatible.sql && sed -i s/001_initial.sql/001_incompatible.sql/ src/persistence/database.ts\nUSER node";
