@@ -23,7 +23,7 @@ export async function runDeployCli(
       "first-install": { type: "boolean" },
       "restore-host": { type: "boolean" },
       replace: { type: "boolean" },
-      "qa-idle-stop-migration": { type: "boolean" },
+      migrate: { type: "boolean" },
       plan: { type: "boolean" },
       "command-id": { type: "string" },
       "wait-seconds": { type: "string" },
@@ -53,8 +53,8 @@ export async function runDeployCli(
     ? "first-install"
     : values["restore-host"]
       ? "restore-host"
-      : values["qa-idle-stop-migration"]
-        ? "qa-idle-stop-migration"
+      : values.migrate
+        ? "migrate"
         : "replace";
 
   if (action === "coordinator") {
@@ -63,15 +63,14 @@ export async function runDeployCli(
     }
 
     if (
-      [values["first-install"], values["restore-host"], values.replace].filter(Boolean).length !==
-        1 ||
+      [values["first-install"], values["restore-host"], values.replace, values.migrate].filter(
+        Boolean,
+      ).length !== 1 ||
       values["command-id"]
     ) {
-      throw new Error("Choose exactly one of --first-install, --restore-host or --replace");
-    }
-
-    if (values["qa-idle-stop-migration"] && !values.replace) {
-      throw new Error("--qa-idle-stop-migration requires --replace");
+      throw new Error(
+        "Choose exactly one of --first-install, --restore-host, --replace or --migrate",
+      );
     }
   } else if (
     action !== "status" ||
@@ -79,13 +78,13 @@ export async function runDeployCli(
     !commandIdentifier.test(values["command-id"]) ||
     values.image ||
     values.replace ||
-    values["qa-idle-stop-migration"] ||
+    values.migrate ||
     values["first-install"] ||
     values["restore-host"] ||
     values.plan
   ) {
     throw new Error(
-      "Usage: factory deploy coordinator --instance-id <id> --region <region> --image <repository@sha256> (--first-install|--restore-host|--replace) [--plan]; factory deploy status --instance-id <id> --region <region> --command-id <id>",
+      "Usage: factory deploy coordinator --instance-id <id> --region <region> --image <repository@sha256> (--first-install|--restore-host|--replace|--migrate) [--plan]; factory deploy status --instance-id <id> --region <region> --command-id <id>",
     );
   }
 
@@ -105,8 +104,8 @@ export async function runDeployCli(
         controlPanelConfig: "/etc/factory/control-panel.env",
         service: "factory-coordinator.service",
         data: "/var/lib/factory",
-        rollback: values["qa-idle-stop-migration"]
-          ? "private offline backup, v29 to reviewed QA idle-stop v30 only, before resume attempt"
+        rollback: values.migrate
+          ? "forward migrations only, from a private offline backup, before resume attempt"
           : "same-migrations, before admission only",
       }),
     );

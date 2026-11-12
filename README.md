@@ -271,7 +271,13 @@ pnpm factory deploy coordinator --instance-id "$INSTANCE_ID" --region "$REGION" 
   --image "$IMAGE" --replace --plan
 ```
 
-`IMAGE` must identify an immutable `repository@sha256:...` digest. First installation
+`IMAGE` must identify an immutable `repository@sha256:...` digest. `--replace` refuses
+an image whose migration inventory differs from the running one. For an image that only
+adds migrations, use `--migrate` instead: after drain it checks there is no active lease,
+stops the coordinator, takes a private offline SQLite backup under
+`/etc/factory/deployment/migration-backup-*`, applies the new migrations offline, and
+starts the candidate. Any failure before the resume attempt restores the backup and the
+previous image. It refuses anything that is not a strict forward extension. First installation
 uses `--first-install` instead of `--replace`. A replacement host with the retained
 database uses `--restore-host`: it requires existing SQLite data, no installed
 service or selected image, and a successful read-only database compatibility check

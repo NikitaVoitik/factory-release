@@ -226,6 +226,7 @@ jobs:
           pnpm exec playwright test \
             tests/api/coordinator-container.spec.ts \
             tests/api/coordinator-deploy.spec.ts \
+            tests/api/coordinator-migration-deploy.spec.ts \
             tests/api/coordinator-deploy-transport.spec.ts \
             tests/api/worker-https.spec.ts \
             tests/api/work-order-process.spec.ts \
