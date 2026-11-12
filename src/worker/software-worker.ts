@@ -5,6 +5,7 @@ import {
   type SoftwareAgentInput,
   type SoftwareWorkerProcessInput,
 } from "../dispatcher/local-software-process-launcher.ts";
+import { SOFTWARE_REPOSITORIES } from "../tasks/repositories.ts";
 import { SpawnCommandRunner, type OutputCommandRunner } from "./command-runner.ts";
 import type { PublishedSoftware } from "./software-publisher.ts";
 import { fetchWorkOrder, WORK_ORDER_BOOTSTRAP_SCHEMA } from "./work-order-input.ts";
@@ -78,17 +79,7 @@ export class CommandSoftwareAgent implements SoftwareAgent {
         v.object({
           publications: v.array(
             v.object({
-              repository: v.picklist([
-                "client",
-                "server",
-                "parser",
-                "social-data-package",
-                "admin_pannel",
-                "extension",
-                "signaling",
-                "lambdas",
-                "viral_scraper",
-              ]),
+              repository: v.picklist(SOFTWARE_REPOSITORIES),
               branch: v.pipe(v.string(), v.nonEmpty()),
               url: v.pipe(v.string(), v.url()),
             }),

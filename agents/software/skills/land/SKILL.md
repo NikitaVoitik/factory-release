@@ -22,7 +22,7 @@ Use the Notion MCP: search the database for the task, read its Status, and updat
 Only repos approved for this invocation. Anything else: tell the requester to land it from the devbox.
 
 - **Branch flow:** client, server, parser, viral_scraper, signaling, lambdas.
-- **PR flow, merge deploys:** social-data-package, product-landing (land-only: never start new work there).
+- **PR flow, merge deploys:** social-data-package, product-landing.
 - **PR flow, then manual release:** extension, admin_pannel.
 
 Repo notes:

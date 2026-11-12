@@ -340,6 +340,7 @@ export function pullRequestBase(repository: SoftwareRepositoryName): "main" | "s
     admin_pannel: "main",
     extension: "main",
     signaling: "main",
+    "product-landing": "main",
   };
 
   return bases[repository];

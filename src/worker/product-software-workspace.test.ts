@@ -80,6 +80,7 @@ describe("ProductSoftwareWorkspace", () => {
       "/workspace/signaling": ["base", ""],
       "/workspace/lambdas": ["base", ""],
       "/workspace/viral_scraper": ["base", ""],
+      "/workspace/product-landing": ["base", ""],
     });
 
     const workspace = new ProductSoftwareWorkspace("/workspace", repositories, runner);
@@ -142,6 +143,7 @@ function recordingRepositories(): Record<
     signaling: new RecordingRepository("/workspace/signaling"),
     lambdas: new RecordingRepository("/workspace/lambdas"),
     viral_scraper: new RecordingRepository("/workspace/viral_scraper"),
+    "product-landing": new RecordingRepository("/workspace/product-landing"),
   };
 }
 
@@ -159,6 +161,7 @@ function softwareBaselines(): Record<
     signaling: baseline("signaling"),
     lambdas: baseline("lambdas"),
     viral_scraper: baseline("viral_scraper"),
+    "product-landing": baseline("product-landing"),
   };
 }
 
