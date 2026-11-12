@@ -557,7 +557,7 @@ describe("CodexStructuredQaAdapter", () => {
     const skill = await readFile(skillPath, "utf8");
     expect(skill).toContain("Base assertions on documented behaviour");
     expect(runtimePolicy.selections).toEqual([{ client: "local", backend: "staging" }]);
-    expect((await agent.run(qaInput())).repositories).toHaveLength(9);
+    expect((await agent.run(qaInput())).repositories).toHaveLength(10);
   });
 
   it.each([undefined, "/private/qa-secrets.env"])(
@@ -795,6 +795,7 @@ class RecordingWorkspaceResolver implements QaWorkspaceResolver {
           "signaling",
           "lambdas",
           "viral_scraper",
+          "product-landing",
         ].map((repository) => [repository, { branch: "main", path: `/workspaces/${repository}` }]),
       ),
     };

@@ -15,6 +15,7 @@ describe("ProductWorkspaceResolver", () => {
       signaling: new RecordingRepository("signaling"),
       lambdas: new RecordingRepository("lambdas"),
       viral_scraper: new RecordingRepository("viral_scraper"),
+      "product-landing": new RecordingRepository("product-landing"),
     };
 
     const resolver = new ProductWorkspaceResolver(repositories);

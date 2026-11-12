@@ -4,7 +4,7 @@ import {
   type PullRequestBranchSource,
 } from "../github/pull-request-branch-source.ts";
 import { TASK_INPUT_SCHEMA, type TaskInput } from "../tasks/task-input.ts";
-import type { SoftwareRepositoryName } from "../tasks/repositories.ts";
+import { SOFTWARE_REPOSITORIES, type SoftwareRepositoryName } from "../tasks/repositories.ts";
 
 const NOTION_VERSION = "2025-09-03";
 
@@ -171,23 +171,6 @@ type NotionPage = v.InferOutput<typeof PAGE_SCHEMA>;
 type NotionBlock = v.InferOutput<typeof BLOCK_SCHEMA>;
 
 type PageProperty = v.InferOutput<typeof PAGE_PROPERTY_SCHEMA>;
-
-function softwareRepositoryName(value: string): SoftwareRepositoryName {
-  switch (value) {
-    case "client":
-    case "server":
-    case "parser":
-    case "social-data-package":
-    case "admin_pannel":
-    case "extension":
-    case "signaling":
-    case "lambdas":
-    case "viral_scraper":
-      return value;
-    default:
-      throw new Error(`Unsupported product repository: ${value}`);
-  }
-}
 
 export interface NotionTaskSource {
   fetchTask(pageUrl: string): Promise<TaskInput>;
@@ -557,17 +540,18 @@ export class NotionApiTaskSource implements NotionTaskSource {
       pages.map(async (page) => {
         const url = requiredUrl(page, "_external_object_url");
 
-        const match =
-          /^https:\/\/github\.com\/example-org\/(client|server|parser|social-data-package|admin_pannel|extension|signaling|lambdas|viral_scraper)\/pull\/[1-9]\d*\/?$/u.exec(
-            url,
-          );
+        const name = /^https:\/\/github\.com\/example-org\/([\w.-]+)\/pull\/[1-9]\d*\/?$/u.exec(
+          url,
+        )?.[1];
 
-        if (!match?.[1]) {
+        const repository = SOFTWARE_REPOSITORIES.find((candidate) => candidate === name);
+
+        if (!repository) {
           throw new Error(`Unsupported product pull request URL: ${url}`);
         }
 
         return {
-          repository: softwareRepositoryName(match[1]),
+          repository,
           branch: await this.pullRequestBranchSource.branchFor(url),
           url,
         };

@@ -1032,6 +1032,20 @@ describe("TaskStore", () => {
     }
   });
 
+  it("stores product-landing pull requests like any other software repository", () => {
+    withStore(["software-queue-1"], ({ store }) => {
+      const pullRequest = {
+        repository: "product-landing",
+        branch: "fix/round-pricing",
+        url: "https://github.com/example-org/product-landing/pull/19",
+      } as const;
+
+      store.createTask(TASK_ID, { ...taskInput("M"), pullRequests: [pullRequest] });
+
+      expect(store.getTask(TASK_ID)?.pullRequests).toEqual([{ ...pullRequest, published: false }]);
+    });
+  });
+
   it("enforces enum and single-active-work constraints in SQLite", () => {
     withStore(["software-queue-1"], ({ database, store }) => {
       store.createTask(TASK_ID, taskInput("M"));

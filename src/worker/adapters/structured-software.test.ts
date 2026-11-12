@@ -253,6 +253,7 @@ function preparedWorkspace(path = "/workspaces/task") {
       signaling: baseline("signaling"),
       lambdas: baseline("lambdas"),
       viral_scraper: baseline("viral_scraper"),
+      "product-landing": baseline("product-landing"),
     },
   };
 }

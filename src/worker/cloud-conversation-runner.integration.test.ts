@@ -164,12 +164,10 @@ else if (args[0]==="conversation-create") {
       expect(prompt).not.toContain(guidance);
     }
 
-    // Opening turns state repository authority; land-only repositories get no new work.
+    // Opening turns state repository authority; product-landing is a regular work repository.
     for (const prompt of prompts.slice(0, 2)) {
-      expect(prompt).toContain(
-        "Land-only repositories (land skill only, no new work): example-org/product-landing.",
-      );
-      expect(prompt).toMatch(/^Approved repositories: (?!.*product-landing).*\.$/mu);
+      expect(prompt).toMatch(/^Approved repositories: .*example-org\/product-landing.*\.$/mu);
+      expect(prompt).not.toContain("Land-only");
     }
 
     const oldTurns = turns.filter((args) => args[1] === "thread-1");
