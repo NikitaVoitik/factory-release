@@ -54,7 +54,15 @@ function validate(database: Database.Database, version: number): void {
 
 function noLeases(database: Database.Database): void {
   if (
-    database.prepare("SELECT 1 FROM attempts WHERE status = 'running'").get() ||
+    // Same as the deployment drain: a quarantined work order is fenced for recovery,
+    // not live work, and a new coordinator observes it exactly as the old one left it.
+    database
+      .prepare(
+        `SELECT 1 FROM attempts WHERE status = 'running' AND NOT EXISTS (
+           SELECT 1 FROM work_orders
+           WHERE work_orders.attempt_id = attempts.id AND work_orders.status = 'quarantined')`,
+      )
+      .get() ||
     database.prepare("SELECT 1 FROM conversation_sessions WHERE status = 'running'").get() ||
     database
       .prepare("SELECT 1 FROM cloud_conversation_turns WHERE status IN ('submitting', 'accepted')")
