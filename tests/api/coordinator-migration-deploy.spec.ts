@@ -279,7 +279,7 @@ test("factory host command applies forward migrations from a backup and restores
     const backups = await host(
       "sh",
       "-c",
-      'for d in /etc/factory/deployment/migration-backup-*; do stat -c "%u %a" "$d" "$d/factory.sqlite"; done',
+      'for d in /etc/factory/deployment/migration-backup-*/; do stat -c "%u %a" "$d" "${d}factory.sqlite"; done',
     );
 
     expect(backups.split("\n")).toEqual(["0 700", "0 600", "0 700", "0 600"]);
