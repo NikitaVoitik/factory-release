@@ -11,9 +11,10 @@ installed=/usr/local/lib/factory/deploy-host.sh
 previous=''
 switched=0
 admission=0
-qa_backup=''
-qa_backup_ready=0
-qa_phase=preflight
+migration_from=''
+migration_backup=''
+migration_backup_ready=0
+migration_phase=preflight
 # Optional operator console: same image digest, its own private env file, behind Caddy.
 panel_env=/etc/factory/control-panel.env
 panel_github_file=/etc/factory/github-app.json
@@ -410,27 +411,27 @@ resume() {
   # This is the single admission owner for deploy, restoration, and supervisor restart.
   stage resume-uncertain && control DELETE resumed && stage healthy
 }
-qa_helper() {
+migration_helper() {
   local mode="$1" access="${2-readonly}"
   local -a backup_mount=()
-  [[ -z "$qa_backup" ]] || backup_mount=(--mount "type=bind,source=$qa_backup,target=/factory-backup${access:+,readonly}")
-  docker run --rm --name factory-qa-idle-stop-migration --network none --platform linux/amd64 --user 0:0 \
+  [[ -z "$migration_backup" ]] || backup_mount=(--mount "type=bind,source=$migration_backup,target=/factory-backup${access:+,readonly}")
+  docker run --rm --name factory-migration --network none --platform linux/amd64 --user 0:0 \
     --mount "type=bind,source=/var/lib/factory,target=/var/lib/factory${access:+,readonly}" \
-    "${backup_mount[@]}" "$image" node src/deployment/qa-idle-stop-migration.ts "$mode" >/dev/null
+    "${backup_mount[@]}" "$image" node src/deployment/forward-migration.ts "$mode" "$migration_from" >/dev/null
 }
-qa_helper_stopped() {
+migration_helper_stopped() {
   local helper_state
   # A failed/lost docker-run response is not proof that its SQLite writer exited.
   # Query the daemon successfully; an absent or exited exact-name helper is safe.
-  helper_state="$(docker container ls -a --filter name=^/factory-qa-idle-stop-migration$ --format '{{.State}}')" &&
+  helper_state="$(docker container ls -a --filter name=^/factory-migration$ --format '{{.State}}')" &&
     [[ -z "$helper_state" || "$helper_state" == exited ]]
 }
-qa_stopped() {
+migration_stopped() {
   ! systemctl is-active --quiet "$service" &&
     [[ "$(docker inspect --format '{{.State.Running}}' "$container")" == false ]] &&
-    qa_helper_stopped
+    migration_helper_stopped
 }
-qa_database_files() {
+migration_database_files() {
   local path
   for path in /var/lib/factory/factory.sqlite{,-wal,-shm,-journal}; do
     [[ ! -L "$path" && ( ! -e "$path" || -f "$path" ) ]] || return 1
@@ -439,35 +440,35 @@ qa_database_files() {
      ! -e /var/lib/factory/factory.sqlite.restore &&
      ! -L /var/lib/factory/factory.sqlite.restore ]]
 }
-qa_recover() {
+migration_recover() {
   # This path never guesses after a resume attempt or an unverified backup.
-  receipt "qa-migration-failed-$qa_phase"
+  receipt "migration-failed-$migration_phase"
   if [[ "$admission" != 0 ]]; then
-    receipt qa-migration-resume-uncertain
+    receipt migration-resume-uncertain
     exit 1
   fi
-  stage migration-held || { receipt qa-migration-hold-uncertain; exit 1; }
-  systemctl stop "$service" && qa_stopped ||
-    { receipt qa-migration-stop-uncertain; exit 1; }
-  [[ "$qa_backup_ready" == 1 ]] ||
-    { receipt qa-migration-backup-unverified-held; exit 1; }
+  stage migration-held || { receipt migration-hold-uncertain; exit 1; }
+  systemctl stop "$service" && migration_stopped ||
+    { receipt migration-stop-uncertain; exit 1; }
+  [[ "$migration_backup_ready" == 1 ]] ||
+    { receipt migration-backup-unverified-held; exit 1; }
   # Runtime configuration was not changed by this slice. An external change
   # invalidates automatic restoration rather than overwriting the operator's work.
-  cmp -s /etc/factory/runtime.env "$qa_backup/runtime.env" &&
-    cmp -s /etc/factory/mounts.conf "$qa_backup/mounts.conf" &&
-    cmp -s /etc/systemd/system/"$service" "$qa_backup/service" &&
-    qa_database_files ||
-    { receipt qa-migration-restore-precondition-held; exit 1; }
+  cmp -s /etc/factory/runtime.env "$migration_backup/runtime.env" &&
+    cmp -s /etc/factory/mounts.conf "$migration_backup/mounts.conf" &&
+    cmp -s /etc/systemd/system/"$service" "$migration_backup/service" &&
+    migration_database_files ||
+    { receipt migration-restore-precondition-held; exit 1; }
   # Never attach the candidate WAL to the old standalone backup. Stop proof above
   # is mandatory; remove sidecars only after a replacement file is durably staged.
-  install -o 1000 -g 1000 -m 600 "$qa_backup/factory.sqlite" /var/lib/factory/factory.sqlite.restore &&
+  install -o 1000 -g 1000 -m 600 "$migration_backup/factory.sqlite" /var/lib/factory/factory.sqlite.restore &&
     sync -f /var/lib/factory/factory.sqlite.restore &&
     rm -f /var/lib/factory/factory.sqlite-wal /var/lib/factory/factory.sqlite-shm /var/lib/factory/factory.sqlite-journal &&
     mv /var/lib/factory/factory.sqlite.restore /var/lib/factory/factory.sqlite &&
     sync -f /var/lib/factory &&
-    qa_helper restored &&
+    migration_helper restored &&
     database_check "$previous" &&
-    install -m 700 "$qa_backup/deploy-host.sh" "$installed" &&
+    install -m 700 "$migration_backup/deploy-host.sh" "$installed" &&
     sync -f "$installed" &&
     select_image "$previous" &&
     stage verify &&
@@ -475,79 +476,79 @@ qa_recover() {
     systemctl start "$service" &&
     wait_health ||
     {
-      stage migration-held || { receipt qa-migration-hold-uncertain; exit 1; }
-      systemctl stop "$service" && qa_stopped ||
-        { receipt qa-migration-stop-uncertain; exit 1; }
-      receipt qa-migration-restore-unverified-held
+      stage migration-held || { receipt migration-hold-uncertain; exit 1; }
+      systemctl stop "$service" && migration_stopped ||
+        { receipt migration-stop-uncertain; exit 1; }
+      receipt migration-restore-unverified-held
       exit 1
     }
   admission=1
-  resume || { receipt qa-migration-rollback-resume-uncertain; exit 1; }
+  resume || { receipt migration-rollback-resume-uncertain; exit 1; }
   start_panel "$previous" || true
-  receipt qa-migration-restored-previous-pre-resume
+  receipt migration-restored-previous-pre-resume
   exit 1
 }
-qa_deploy() {
+migration_deploy() {
   # Snapshot private selection/configuration before changing any deployment file.
   private_file "$state/selected" && private_file "$state/stage" &&
     [[ -f "$installed" && ! -L "$installed" &&
      "$(stat -c %u:%a "$installed")" == 0:700 &&
      -f /etc/systemd/system/"$service" && ! -L /etc/systemd/system/"$service" ]] ||
-    fail qa-migration-deployment-files
-  qa_backup="$(mktemp -d "$state/qa-idle-stop-backup-XXXXXXXX")"
-  chmod 700 "$qa_backup"
-  install -m 600 /etc/factory/runtime.env "$qa_backup/runtime.env"
-  install -m 600 /etc/factory/mounts.conf "$qa_backup/mounts.conf"
-  install -m 600 /etc/systemd/system/"$service" "$qa_backup/service"
-  install -m 600 "$installed" "$qa_backup/deploy-host.sh"
-  install -m 600 "$state/selected" "$qa_backup/selected"
-  install -m 600 "$state/stage" "$qa_backup/stage"
-  sync -f "$qa_backup"
-  persist_state qa-idle-stop-backup "$qa_backup"
+    fail migration-deployment-files
+  migration_backup="$(mktemp -d "$state/migration-backup-XXXXXXXX")"
+  chmod 700 "$migration_backup"
+  install -m 600 /etc/factory/runtime.env "$migration_backup/runtime.env"
+  install -m 600 /etc/factory/mounts.conf "$migration_backup/mounts.conf"
+  install -m 600 /etc/systemd/system/"$service" "$migration_backup/service"
+  install -m 600 "$installed" "$migration_backup/deploy-host.sh"
+  install -m 600 "$state/selected" "$migration_backup/selected"
+  install -m 600 "$state/stage" "$migration_backup/stage"
+  sync -f "$migration_backup"
+  persist_state migration-backup "$migration_backup"
   trap recover ERR
   stage migration-held
   systemctl stop "$service"
-  qa_stopped
-  qa_database_files
-  qa_phase=backup
-  qa_helper backup ''
-  sync -f "$qa_backup"
-  qa_backup_ready=1
-  persist_state qa-idle-stop-backup-ready "$qa_backup"
-  qa_phase=migrate
-  qa_helper migrate ''
+  migration_stopped
+  migration_database_files
+  migration_phase=backup
+  migration_helper backup ''
+  sync -f "$migration_backup"
+  migration_backup_ready=1
+  persist_state migration-backup-ready "$migration_backup"
+  migration_phase=migrate
+  migration_helper migrate ''
   # The private backup requires a root helper. Preserve the application's access
   # if SQLite leaves root-owned WAL/SHM sidecars after this isolated open.
-  qa_database_files
+  migration_database_files
   for path in /var/lib/factory/factory.sqlite{,-wal,-shm,-journal}; do
     [[ ! -e "$path" ]] || chown 1000:1000 "$path"
   done
   sync -f /var/lib/factory
-  qa_phase=candidate-database
+  migration_phase=candidate-database
   database_check "$image"
-  qa_phase=install-helper
+  migration_phase=install-helper
   install -m 700 "$0" "$installed"
   sync -f "$installed"
   select_image "$image"
   stage verify
-  qa_phase=start
+  migration_phase=start
   systemctl reset-failed "$service"
   systemctl start "$service"
-  qa_phase=health
+  migration_phase=health
   wait_health
-  qa_phase=post-start-database
+  migration_phase=post-start-database
   database_check "$image"
   # Set the boundary before even attempting resume, including a failed intent flush.
   admission=1
-  qa_phase=resume
+  migration_phase=resume
   resume
   start_panel "$image" || { receipt healthy-control-panel-start-failed; exit 1; }
   receipt healthy
 }
 recover() {
   trap - ERR
-  if [[ "${mode:-}" == qa-idle-stop-migration ]]; then
-    qa_recover
+  if [[ "${mode:-}" == migrate ]]; then
+    migration_recover
   fi
   if [[ "$switched" == 1 && "$admission" == 0 && -n "$previous" ]]; then
     systemctl stop "$service" || { receipt rollback-stop-failed; exit 1; }
@@ -638,7 +639,7 @@ case "${1:-}" in
     [[ "$#" == 4 ]] || fail arguments
     image="$2"; mode="$3"; region="$4"
     immutable "$image" || fail immutable-image
-    [[ "$mode" == first-install || "$mode" == restore-host || "$mode" == replace || "$mode" == qa-idle-stop-migration ]] || fail install-mode
+    [[ "$mode" == first-install || "$mode" == restore-host || "$mode" == replace || "$mode" == migrate ]] || fail install-mode
     [[ "$region" =~ ^[a-z]{2}(-gov)?-[a-z]+-[0-9]+$ ]] || fail region
     exec 9>/run/lock/factory-deployment.lock
     flock -n 9 || fail deployment-locked
@@ -692,15 +693,17 @@ case "${1:-}" in
       database_check "$image" || fail restore-database-mismatch
     fi
     if [[ -n "$previous" ]]; then
-      if [[ "$mode" == qa-idle-stop-migration ]]; then
-        # The candidate helper requires exactly versions 1..30 and the named 030
-        # only. Matching the old full digest to its 1..29 prefix proves the old
-        # inventory and all SQL bytes are unchanged, not just their filenames.
-        prefix="$(docker run --rm --network none --platform linux/amd64 "$image" \
-          node src/deployment/qa-idle-stop-migration.ts prefix)"
-        [[ "$prefix" =~ ^[0-9a-f]{64}$ && "$(image_check "$previous")" == "$prefix" ]] ||
-          fail qa-migration-scope-mismatch
-        database_check "$previous" || fail qa-migration-old-database-mismatch
+      if [[ "$mode" == migrate ]]; then
+        # The candidate names the applied version whose inventory digest equals the
+        # running image's full digest: every earlier SQL byte is unchanged, and the
+        # candidate adds at least one migration after it. Anything else is refused.
+        previous_migrations="$(image_check "$previous")"
+        [[ "$previous_migrations" =~ ^[0-9a-f]{64}$ ]] || fail image-migrations
+        migration_from="$(docker run --rm --network none --platform linux/amd64 "$image" \
+          node src/deployment/forward-migration.ts forward-from "$previous_migrations")" ||
+          fail migration-not-forward
+        [[ "$migration_from" =~ ^[1-9][0-9]*$ ]] || fail migration-not-forward
+        database_check "$previous" || fail migration-old-database-mismatch
       else
         [[ "$(image_check "$previous")" == "$candidate_migrations" ]] || fail migration-mismatch
         database_check "$image" || fail database-mismatch
@@ -712,10 +715,11 @@ case "${1:-}" in
         sleep 1
       done
     fi
-    if [[ "$mode" == qa-idle-stop-migration ]]; then
-      qa_helper_stopped || fail qa-migration-helper-uncertain
-      qa_helper preflight || fail qa-migration-active-or-invalid-held-running
-      qa_deploy
+    if [[ "$mode" == migrate ]]; then
+      migration_helper_stopped || fail migration-helper-uncertain
+      # Nothing has changed yet: hand admission back rather than leaving Factory drained.
+      migration_helper preflight || { resume || fail migration-refused-resume-uncertain; fail migration-active-or-invalid-resumed; }
+      migration_deploy
       exit 0
     fi
     # The DB directory remains owned by the runtime; selection metadata is separately root-only.
