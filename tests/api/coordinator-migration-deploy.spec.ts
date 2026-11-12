@@ -268,7 +268,7 @@ test("factory host command applies forward migrations from a backup and restores
     // Regression: a running attempt whose work order is quarantined is recovery history,
     // not live work. The drain ignores it, so the offline lease check must too.
     await coordinatorNode(
-      `import Database from "better-sqlite3"; const d = new Database("/var/lib/factory/factory.sqlite"); const q = d.prepare("SELECT id FROM queue_entries WHERE task_id = ?").get("${task.id}"); const now = new Date().toISOString(); d.prepare("INSERT INTO attempts (id, task_id, queue_entry_id, work_type, status, credential_digest, started_at) VALUES ('quarantined-attempt', ?, ?, 'software', 'running', ?, ?)").run("${task.id}", q.id, "0".repeat(64), now); d.prepare("INSERT INTO work_orders (attempt_id, task_id, snapshot_json, status, reserved_at, quarantined_at) VALUES ('quarantined-attempt', ?, '{}', 'quarantined', ?, ?)").run("${task.id}", now, now); d.close();`,
+      `import Database from "better-sqlite3"; const d = new Database("/var/lib/factory/factory.sqlite"); const q = d.prepare("SELECT id FROM queue_entries WHERE task_id = ?").get("${task.id}"); const now = new Date().toISOString(); d.prepare("INSERT INTO attempts (id, task_id, queue_entry_id, work_type, status, credential_digest, started_at) VALUES ('quarantined-attempt', ?, ?, 'software', 'running', ?, ?)").run("${task.id}", q.id, "a".repeat(64), now); d.prepare("INSERT INTO work_orders (attempt_id, task_id, snapshot_json, status, reserved_at, quarantined_at) VALUES ('quarantined-attempt', ?, '{}', 'quarantined', ?, ?)").run("${task.id}", now, now); d.close();`,
     );
 
     await deploy(candidate.reference, "migrate");
