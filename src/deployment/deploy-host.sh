@@ -426,10 +426,17 @@ migration_helper_stopped() {
   helper_state="$(docker container ls -a --filter name=^/factory-migration$ --format '{{.State}}')" &&
     [[ -z "$helper_state" || "$helper_state" == exited ]]
 }
+coordinator_stopped() {
+  local running
+  if running="$(docker inspect --format '{{.State.Running}}' "$container")"; then
+    [[ "$running" == false ]]
+  else
+    # An absent container is stopped, but only when the daemon itself answered.
+    docker info >/dev/null
+  fi
+}
 migration_stopped() {
-  ! systemctl is-active --quiet "$service" &&
-    [[ "$(docker inspect --format '{{.State.Running}}' "$container")" == false ]] &&
-    migration_helper_stopped
+  ! systemctl is-active --quiet "$service" && coordinator_stopped && migration_helper_stopped
 }
 migration_database_files() {
   local path

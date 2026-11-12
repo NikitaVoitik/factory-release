@@ -160,11 +160,17 @@ try {
   } else if (mode === "backup") {
     const version = previousVersion(argument);
 
-    await withReadonly(livePath, async (database) => {
-      validate(database, version);
-      noLeases(database);
-      await database.backup(backupPath);
-    });
+    const live = openReadonly(livePath);
+
+    try {
+      validate(live, version);
+      noLeases(live);
+      // Await the backup before closing its source.
+      await live.backup(backupPath);
+    } finally {
+      live.close();
+    }
+
     chmodSync(backupPath, 0o600);
     const backup = new Database(backupPath, { fileMustExist: true });
 
