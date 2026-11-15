@@ -22,7 +22,7 @@ Use the Notion MCP: search the database for the task, read its Status, and updat
 Only repos approved for this invocation. Anything else: tell the requester to land it from the devbox.
 
 - **Branch flow:** client, server, parser, viral_scraper, signaling, lambdas.
-- **PR flow, merge deploys:** social-data-package.
+- **PR flow, merge deploys:** social-data-package, product-landing.
 - **PR flow, then manual release:** extension, admin_pannel.
 
 Repo notes:
@@ -30,6 +30,7 @@ Repo notes:
 - **signaling:** has no `prod` yet; the first land creates it. Confirm with the requester that hosting deploys from `prod` first.
 - **lambdas:** pushing `main` deploys the prod Lambdas, pushing `staging` the staging ones.
 - **extension, admin_pannel:** no deploy automation; tell the requester it needs a manual release.
+- **product-landing:** `main` is production. After the merge, merge `main` into `staging` as in branch flow step 3.
 - **social-data-package:** needs a `package.json` version bump; after merging, fast-forward `release` to `main` to publish. server and parser pin the exact version: tell the requester they need a bump and their own land to pick it up.
 
 ## Targets

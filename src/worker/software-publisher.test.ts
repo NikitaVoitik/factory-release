@@ -175,6 +175,7 @@ describe("GitHubSoftwarePublisher", () => {
 it("selects PR bases from repository policy", () => {
   expect(pullRequestBase("viral_scraper")).toBe("staging");
   expect(pullRequestBase("extension")).toBe("main");
+  expect(pullRequestBase("product-landing")).toBe("main");
 });
 
 it("recognizes supported GitHub remote forms", () => {

@@ -73,6 +73,7 @@ export function createProductWorkspaceResolver(
     signaling: repository("signaling"),
     lambdas: repository("lambdas"),
     viral_scraper: repository("viral_scraper"),
+    "product-landing": repository("product-landing"),
   };
 
   return new ProductWorkspaceResolver(repositories);

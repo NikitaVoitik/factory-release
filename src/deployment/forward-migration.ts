@@ -4,27 +4,18 @@ import { serialize } from "node:v8";
 import Database from "better-sqlite3";
 import { MIGRATIONS, openFactoryDatabase } from "../persistence/database.ts";
 
-// One reviewed transition, not an alternate migration framework. No runtime env,
-// network, worker bootstrap, coordinator startup, or model turns are involved.
+// Offline forward migration for the host deployment protocol. Runs in a network-none
+// container of the candidate image while the coordinator is stopped. No runtime env,
+// network, worker bootstrap, coordinator startup or model turns are involved.
 const livePath = "/var/lib/factory/factory.sqlite";
 
 const backupPath = "/factory-backup/factory.sqlite";
-
-const migrationName = "030_qa_idle_stop.sql";
-
-// Reviewed SQL bytes: changing a filename alone cannot opt another migration in.
-const migrationSha256 = "a10c9808515d4e4192f6807dfa7638fb2acefdb1ea347bb2f06d5e218e579c57";
 
 const migrations: readonly { version: number; filename: string }[] = MIGRATIONS;
 
 function inventory(): void {
   if (
-    migrations.length !== 30 ||
     migrations.some((migration, index) => migration.version !== index + 1) ||
-    migrations[29]?.filename !== migrationName ||
-    createHash("sha256")
-      .update(readFileSync(new URL(`../persistence/migrations/${migrationName}`, import.meta.url)))
-      .digest("hex") !== migrationSha256 ||
     JSON.stringify(
       readdirSync(new URL("../persistence/migrations", import.meta.url)).toSorted(),
     ) !== JSON.stringify(migrations.map((migration) => migration.filename).toSorted())
@@ -33,13 +24,27 @@ function inventory(): void {
   }
 }
 
-function validate(database: Database.Database, version: 29 | 30): void {
+// Same digest as image-check.ts `fingerprint`, over only the first `count` migrations.
+function fingerprint(count: number): string {
+  const digest = createHash("sha256");
+
+  for (const migration of migrations.slice(0, count)) {
+    digest.update(JSON.stringify(migration));
+    digest.update(
+      readFileSync(new URL(`../persistence/migrations/${migration.filename}`, import.meta.url)),
+    );
+  }
+
+  return digest.digest("hex");
+}
+
+function validate(database: Database.Database, version: number): void {
   const rows = database
     .prepare("SELECT version, filename FROM schema_migrations ORDER BY version")
     .all();
 
   if (
-    JSON.stringify(rows) !== JSON.stringify(MIGRATIONS.slice(0, version)) ||
+    JSON.stringify(rows) !== JSON.stringify(migrations.slice(0, version)) ||
     database.pragma("integrity_check", { simple: true }) !== "ok" ||
     database.prepare("PRAGMA foreign_key_check").get()
   ) {
@@ -49,7 +54,15 @@ function validate(database: Database.Database, version: 29 | 30): void {
 
 function noLeases(database: Database.Database): void {
   if (
-    database.prepare("SELECT 1 FROM attempts WHERE status = 'running'").get() ||
+    // Same as the deployment drain: a quarantined work order is fenced for recovery,
+    // not live work, and a new coordinator observes it exactly as the old one left it.
+    database
+      .prepare(
+        `SELECT 1 FROM attempts WHERE status = 'running' AND NOT EXISTS (
+           SELECT 1 FROM work_orders
+           WHERE work_orders.attempt_id = attempts.id AND work_orders.status = 'quarantined')`,
+      )
+      .get() ||
     database.prepare("SELECT 1 FROM conversation_sessions WHERE status = 'running'").get() ||
     database
       .prepare("SELECT 1 FROM cloud_conversation_turns WHERE status IN ('submitting', 'accepted')")
@@ -72,9 +85,9 @@ function noLeases(database: Database.Database): void {
   }
 }
 
-// Compare every stored value, including private config snapshots and old history
+// Compare every stored value, including private config snapshots and history
 // timestamps, without writing them to artifacts or diagnostic output.
-function contents(database: Database.Database): string {
+function contents(database: Database.Database, version: number): string {
   const digest = createHash("sha256");
 
   const tables = database
@@ -94,7 +107,7 @@ function contents(database: Database.Database): string {
 
     const statement = database
       .prepare(
-        `SELECT * FROM ${quoted}${name === "schema_migrations" ? " WHERE version <= 29" : ""} ORDER BY ${order}`,
+        `SELECT * FROM ${quoted}${name === "schema_migrations" ? ` WHERE version <= ${version}` : ""} ORDER BY ${order}`,
       )
       .safeIntegers();
 
@@ -115,39 +128,55 @@ function openReadonly(path: string): Database.Database {
   return new Database(path, { readonly: true, fileMustExist: true });
 }
 
+function withReadonly<Result>(path: string, run: (database: Database.Database) => Result): Result {
+  const database = openReadonly(path);
+
+  try {
+    return run(database);
+  } finally {
+    database.close();
+  }
+}
+
+// The running image's inventory must be a strict prefix of this candidate's.
+function previousVersion(argument: string | undefined): number {
+  const version = Number(argument);
+
+  if (!Number.isInteger(version) || version < 1 || version >= migrations.length) {
+    throw new Error("Not a forward migration");
+  }
+
+  return version;
+}
+
 try {
   inventory();
-  const mode = process.argv[2];
+  const [mode, argument] = process.argv.slice(2);
 
-  if (mode === "prefix") {
-    const digest = createHash("sha256");
+  if (mode === "forward-from") {
+    // Print the applied version whose inventory matches the running image's fingerprint.
+    const version = migrations.findIndex((_, index) => fingerprint(index + 1) === argument) + 1;
 
-    for (const migration of MIGRATIONS.slice(0, 29)) {
-      digest.update(JSON.stringify(migration));
-      digest.update(
-        readFileSync(new URL(`../persistence/migrations/${migration.filename}`, import.meta.url)),
-      );
-    }
-
-    process.stdout.write(`${digest.digest("hex")}\n`);
+    process.stdout.write(`${previousVersion(String(version))}\n`);
   } else if (mode === "preflight") {
-    const database = openReadonly(livePath);
+    const version = previousVersion(argument);
 
-    try {
-      validate(database, 29);
+    withReadonly(livePath, (database) => {
+      validate(database, version);
       noLeases(database);
-    } finally {
-      database.close();
-    }
+    });
   } else if (mode === "backup") {
-    const database = openReadonly(livePath);
+    const version = previousVersion(argument);
+
+    const live = openReadonly(livePath);
 
     try {
-      validate(database, 29);
-      noLeases(database);
-      await database.backup(backupPath);
+      validate(live, version);
+      noLeases(live);
+      // Await the backup before closing its source.
+      await live.backup(backupPath);
     } finally {
-      database.close();
+      live.close();
     }
 
     chmodSync(backupPath, 0o600);
@@ -156,46 +185,35 @@ try {
     try {
       // A standalone backup, not a DB-file-only copy of a possibly WAL-backed DB.
       backup.pragma("journal_mode = DELETE");
-      validate(backup, 29);
+      validate(backup, version);
       noLeases(backup);
     } finally {
       backup.close();
     }
   } else if (mode === "migrate") {
-    const backup = openReadonly(backupPath);
-    let expected: string;
+    const version = previousVersion(argument);
 
-    try {
-      validate(backup, 29);
+    const expected = withReadonly(backupPath, (backup) => {
+      validate(backup, version);
       noLeases(backup);
-      expected = contents(backup);
-    } finally {
-      backup.close();
-    }
 
-    const before = openReadonly(livePath);
+      return contents(backup, version);
+    });
 
-    try {
-      validate(before, 29);
+    withReadonly(livePath, (before) => {
+      validate(before, version);
       noLeases(before);
 
-      if (contents(before) !== expected) {
+      if (contents(before, version) !== expected) {
         throw new Error("Changed database");
       }
-    } finally {
-      before.close();
-    }
+    });
 
     const database = openFactoryDatabase(livePath).$client;
 
     try {
-      validate(database, 30);
+      validate(database, migrations.length);
       noLeases(database);
-
-      if (contents(database) !== expected) {
-        throw new Error("Changed rows");
-      }
-
       database.pragma("wal_checkpoint(TRUNCATE)");
       // The next gate mounts this offline DB read-only. A WAL-mode DB without
       // sidecars cannot be opened there: SQLite would need to create WAL/SHM.
@@ -205,25 +223,23 @@ try {
       database.close();
     }
   } else if (mode === "restored") {
-    const backup = openReadonly(backupPath);
-    const database = openReadonly(livePath);
+    const version = previousVersion(argument);
 
-    try {
-      validate(backup, 29);
-      validate(database, 29);
-      noLeases(database);
+    withReadonly(backupPath, (backup) =>
+      withReadonly(livePath, (database) => {
+        validate(backup, version);
+        validate(database, version);
+        noLeases(database);
 
-      if (contents(database) !== contents(backup)) {
-        throw new Error("Restore mismatch");
-      }
-    } finally {
-      database.close();
-      backup.close();
-    }
+        if (contents(database, version) !== contents(backup, version)) {
+          throw new Error("Restore mismatch");
+        }
+      }),
+    );
   } else {
     throw new Error("Unsupported mode");
   }
 } catch {
-  process.stderr.write("Factory QA idle-stop migration refused\n");
+  process.stderr.write("Factory forward migration refused\n");
   process.exitCode = 1;
 }

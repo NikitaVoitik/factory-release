@@ -158,5 +158,6 @@ function repositoryRecord<Value>(
     signaling: value("signaling"),
     lambdas: value("lambdas"),
     viral_scraper: value("viral_scraper"),
+    "product-landing": value("product-landing"),
   };
 }

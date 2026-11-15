@@ -448,6 +448,34 @@ describe("NotionApiTaskSource", () => {
     ).rejects.toThrow("rate limited until 2026-05-01T10:00:30.000Z");
   });
 
+  it("accepts a linked product-landing pull request", async () => {
+    const url = "https://github.com/example-org/product-landing/pull/19";
+
+    const source = new NotionApiTaskSource(
+      "secret-token",
+      async (input) => {
+        const requested = new Request(input).url;
+
+        if (requested.endsWith(`/v1/pages/${PAGE_ID}`)) {
+          return jsonResponse(taskPage([{ id: "landing-pull-request" }]));
+        }
+
+        if (requested.endsWith("/v1/pages/landing-pull-request")) {
+          return jsonResponse(
+            pullRequestPage("landing-pull-request", "2026-02-03T04:05:06.000Z", url),
+          );
+        }
+
+        return jsonResponse({ results: [], has_more: false, next_cursor: null });
+      },
+      new RecordingPullRequestBranchSource("fix/round-pricing"),
+    );
+
+    await expect(source.fetchTask(PAGE_URL)).resolves.toMatchObject({
+      pullRequests: [{ repository: "product-landing", branch: "fix/round-pricing", url }],
+    });
+  });
+
   it("continues from the latest linked pull request branch without inspecting its state", async () => {
     const branchSource = new RecordingPullRequestBranchSource("fix/latest");
 

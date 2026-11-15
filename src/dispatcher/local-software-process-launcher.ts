@@ -41,17 +41,7 @@ export const WORKER_LAUNCH_REQUEST_SCHEMA = v.object({
     ),
     pullRequests: v.array(
       v.object({
-        repository: v.picklist([
-          "client",
-          "server",
-          "parser",
-          "social-data-package",
-          "admin_pannel",
-          "extension",
-          "signaling",
-          "lambdas",
-          "viral_scraper",
-        ]),
+        repository: v.picklist(SOFTWARE_REPOSITORIES),
         branch: v.string(),
         url: v.string(),
         published: v.optional(v.boolean()),

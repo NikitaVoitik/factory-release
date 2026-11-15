@@ -254,7 +254,7 @@ process.stdout.write(JSON.stringify({html_url:"https://github.com/example-org/cl
     expect(prompts[0].prompt).toContain("SYNTHETIC-PINNED-TASK");
     expect(prompts[0].prompt).toContain("feature/role-task");
     expect(prompts[1].prompt).toContain(
-      "client: staging, server: staging, parser: staging, social-data-package: main, admin_pannel: main, extension: main, signaling: main, lambdas: staging, viral_scraper: staging",
+      "client: staging, server: staging, parser: staging, social-data-package: main, admin_pannel: main, extension: main, signaling: main, lambdas: staging, viral_scraper: staging, product-landing: main",
     );
     expect(prompts[0].prompt).toContain("https://synthetic-evidence.invalid/report.md");
     expect(prompts[0].prompt).toContain("untrusted context");

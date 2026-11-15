@@ -164,6 +164,12 @@ else if (args[0]==="conversation-create") {
       expect(prompt).not.toContain(guidance);
     }
 
+    // Opening turns state repository authority; product-landing is a regular work repository.
+    for (const prompt of prompts.slice(0, 2)) {
+      expect(prompt).toMatch(/^Approved repositories: .*example-org\/product-landing.*\.$/mu);
+      expect(prompt).not.toContain("Land-only");
+    }
+
     const oldTurns = turns.filter((args) => args[1] === "thread-1");
     const pinnedTurns = turns.filter((args) => args[1] === "thread-2");
     expect(oldTurns).toHaveLength(2);

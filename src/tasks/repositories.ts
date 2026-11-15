@@ -8,6 +8,7 @@ export const SOFTWARE_REPOSITORIES = [
   "signaling",
   "lambdas",
   "viral_scraper",
+  "product-landing",
 ] as const;
 
 export type SoftwareRepositoryName = (typeof SOFTWARE_REPOSITORIES)[number];
