@@ -7,6 +7,11 @@ a signaling secret that differs from the server's or reaches logs, an
 unreachable signaling port, a client still pointed at staging signaling,
 missing/editable/leaked GitHub Packages npm auth, interrupted commands left
 running in app containers, or dependencies left behind after release/crash.
+The agent owns the workspace tree, so after validation it can swap any
+directory for a symlink. Failure cases: a root app container that sees or
+writes a host directory the agent swapped in for its workspace; release that
+chowns, unmounts or follows a swapped-in host path; release that leaves an
+env mount behind after the agent moved its checkout.
 Existing credential-copy
 tests cannot exercise these application and container lifecycle contracts.
 """
@@ -531,6 +536,58 @@ try {
                                 self.workspace / "client/.next")
         self.assertEqual(removed.returncode, 0, "Next QA must be able to clean generated caches")
         self.assertEqual(private.stat().st_uid, 0, "Cleanup must not follow workspace symlinks")
+        self.contract_passed = True
+
+    def host_directory(self):
+        """A root-only host directory the agent must never reach through an app container."""
+        host = self.root / "host-only"
+        (host / "client").mkdir(parents=True, mode=0o700)
+        (host / "client/secret").write_text("host-secret-" + self.run_id)
+        (host / "client/secret").chmod(0o600)
+        return host
+
+    def swap_workspace(self, target):
+        """As the agent: move the validated checkout aside and put a symlink in its place."""
+        moved = self.workspaces / "moved"
+        swap = self.as_agent("import os,sys; os.rename(sys.argv[1], sys.argv[2]); os.symlink(sys.argv[3], sys.argv[1])",
+                             self.workspace, moved, target)
+        self.assertEqual(swap.returncode, 0, swap.stderr)
+        return moved
+
+    def run_mounts(self):
+        with open("/proc/self/mountinfo") as mounts:
+            return [line for line in mounts if str(self.root) in line]
+
+    def test_app_containers_keep_the_validated_workspace_after_a_symlink_swap(self):
+        self.prepare("staging")
+        host = self.host_directory()
+        moved = self.swap_workspace(host)
+        result = self.request(action="run", runId=self.run_id, repository="client", command=[
+            "sh", "-c", "cat /workspace/client/secret; echo planted > /workspace/client/planted; ls /workspace/client",
+        ])
+        output = json.dumps(result)
+        self.assertNotIn("host-secret-" + self.run_id, output, "App containers must not read a swapped-in host directory")
+        self.assertFalse((host / "client/planted").exists(), "App containers must not write a swapped-in host directory")
+        self.assertTrue(self.request(action="release", runId=self.run_id)["ok"])
+        self.assertEqual((host / "client").stat().st_uid, 0, "Release must not chown a swapped-in host directory")
+        self.assertEqual((host / "client/secret").stat().st_uid, 0)
+        self.assertEqual(self.run_mounts(), [], "Release must remove every mount it created")
+        self.assertFalse((moved / "client/.env").exists(), "Release must remove env placeholders it created")
+        self.contract_passed = True
+
+    def test_release_finds_env_mounts_after_the_agent_moves_its_checkout(self):
+        self.prepare("staging")
+        self.assertTrue(self.run_mounts(), "Preparation should mount the client profile")
+        moved = self.workspace.parent / "relocated"
+        swap = self.as_agent("import os,sys; os.rename(sys.argv[1], sys.argv[2]); os.mkdir(sys.argv[1]); "
+                             "os.mkdir(sys.argv[1] + '/client'); os.symlink('/etc/hostname', sys.argv[1] + '/client/.env')",
+                             self.workspace, moved)
+        self.assertEqual(swap.returncode, 0, swap.stderr)
+        before = Path("/etc/hostname").read_text()
+        self.request(action="release", runId=self.run_id)
+        self.assertEqual(Path("/etc/hostname").read_text(), before)
+        self.assertEqual(self.run_mounts(), [], "Release must not leave env mounts in a moved checkout")
+        self.assertTrue(Path("/etc/hostname").exists())
         self.contract_passed = True
 
     def test_client_compilation_can_use_more_than_three_gibibytes(self):

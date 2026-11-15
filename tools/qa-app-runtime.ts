@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Root-owned service. Only this process reads S3 env snapshots or talks to Docker.
 import fs from "node:fs/promises";
+import { constants } from "node:fs";
 import path from "node:path";
 import net from "node:net";
 import http from "node:http";
@@ -99,6 +100,8 @@ const CLEANUP_SCHEMA = v.strictObject({
   directory: v.string(),
   mounts: v.array(v.string()),
   workspace: v.optional(v.string()),
+  // Root-only bind of the validated checkout; app containers and cleanup use it, never the agent path.
+  staging: v.optional(v.string()),
 });
 
 type Repository = (typeof REPOSITORIES)[number];
@@ -170,6 +173,8 @@ type RuntimeResult =
 
 type ActiveState = CleanupState & {
   workspace: string;
+  // The validated checkout, held open so later operations cannot be redirected by a rename.
+  handle: fs.FileHandle;
   ownerPid: number;
   startTime: string;
   created: number;
@@ -317,6 +322,51 @@ async function owner(pid: number): Promise<string> {
   const value = await fs.readFile(`/proc/${pid}/stat`, "utf8");
 
   return value.slice(value.lastIndexOf(")") + 2).split(" ")[19];
+}
+
+const DIRECTORY = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+
+// The agent owns everything below the workspace root and may rename or replace any
+// entry at any time. Resolve one component at a time from an open descriptor, so no
+// path the agent controls is ever re-resolved by name after it was checked.
+async function entry(parent: fs.FileHandle, name: string, flags: number, mode?: number) {
+  assert(name !== "" && name !== "." && name !== ".." && !name.includes("/"));
+
+  return await fs.open(`/proc/self/fd/${parent.fd}/${name}`, flags | constants.O_NOFOLLOW, mode);
+}
+
+async function agentDirectory(opened: fs.FileHandle): Promise<void> {
+  const info = await opened.stat();
+  assert(info.isDirectory() && info.uid === config.uid && !(info.mode & 0o022));
+}
+
+async function openWorkspace(value: string): Promise<fs.FileHandle> {
+  assert(value.startsWith(config.workspaceRoot + "/"));
+  let opened = await fs.open(config.workspaceRoot, DIRECTORY);
+
+  try {
+    await agentDirectory(opened);
+
+    for (const name of path.relative(config.workspaceRoot, value).split("/")) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- each step opens from the previous descriptor
+      const next = await entry(opened, name, DIRECTORY);
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      await opened.close();
+      opened = next;
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      await agentDirectory(opened);
+    }
+
+    return opened;
+  } catch (error) {
+    await opened.close().catch(() => {});
+    throw error;
+  }
+}
+
+// util-linux must not canonicalize: /proc/<pid>/fd/<n> names the opened inode itself.
+function descriptor(opened: fs.FileHandle): string {
+  return `/proc/${process.pid}/fd/${opened.fd}`;
 }
 
 async function workspace(value: string): Promise<string> {
@@ -505,9 +555,31 @@ async function persist() {
       directory: current().directory,
       mounts: current().mounts,
       workspace: current().workspace,
+      staging: current().staging,
     }),
     { mode: 0o600 },
   );
+}
+
+// Bind the opened checkout (not its name) into the root-only run directory. Docker
+// resolves bind sources by path, so it must never see a path the agent can swap.
+async function stage(): Promise<void> {
+  const staging = path.join(current().directory, "workspace");
+  await fs.mkdir(staging, { mode: 0o700 });
+  current().staging = staging;
+  await persist();
+  // Left shared like its parent: unmounting it must also reach propagated copies.
+  // Cleanup removes env mounts (and their propagated copies) before chowning it.
+  await checked(["mount", "--no-canonicalize", "--bind", descriptor(current().handle), staging]);
+  const [opened, bound] = await Promise.all([current().handle.stat(), fs.stat(staging)]);
+  assert(opened.dev === bound.dev && opened.ino === bound.ino);
+}
+
+function stagedCheckout(): string {
+  const staging = current().staging;
+  assert(staging !== undefined);
+
+  return staging;
 }
 
 async function mountedProfile(repo: Repository, values: Env): Promise<void> {
@@ -532,9 +604,32 @@ async function mountedFile(repo: Repository, source: string): Promise<void> {
   // Record the target before allocation, including empty mountpoint placeholders.
   current().mounts.push(target);
   await persist();
-  await fs.writeFile(target, "", { mode: 0o600, flag: "wx" });
-  await checked(["mount", "--bind", source, target]);
-  await checked(["mount", "-o", "remount,bind,ro", target]);
+  // A read-only bind in the root-only run directory; binding it again keeps it read-only,
+  // so the agent-visible mount never needs a remount by an agent-controlled path.
+  const readonly = path.join(current().directory, `mount-${repo}.env`);
+  await fs.writeFile(readonly, "", { mode: 0o600, flag: "wx" });
+  await checked(["mount", "--bind", source, readonly]);
+  await checked(["mount", "-o", "remount,bind,ro", readonly]);
+  const directory = await entry(current().handle, repo, DIRECTORY);
+
+  try {
+    await agentDirectory(directory);
+
+    const placeholder = await entry(
+      directory,
+      ".env",
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
+      0o600,
+    );
+
+    try {
+      await checked(["mount", "--no-canonicalize", "--bind", readonly, descriptor(placeholder)]);
+    } finally {
+      await placeholder.close();
+    }
+  } finally {
+    await directory.close();
+  }
 }
 
 async function create(
@@ -574,6 +669,95 @@ async function ready(name: string, args: string[]): Promise<void> {
 
 // oxlint-enable eslint/no-await-in-loop
 
+// /proc/self/mountinfo field 5 is the mount point, with octal escapes for whitespace and "\\".
+async function mountPoints(): Promise<string[]> {
+  const table = await fs.readFile("/proc/self/mountinfo", "utf8");
+
+  return table
+    .split("\n")
+    .filter(Boolean)
+    .map((line) =>
+      line
+        .split(" ")[4]
+        .replace(/\\([0-7]{3})/gu, (_, octal: string) => String.fromCharCode(parseInt(octal, 8))),
+    );
+}
+
+// Bind mounts expose their source inode, so these identify this run's env mounts.
+async function runFiles(directory: string): Promise<Set<string>> {
+  const identities = new Set<string>();
+  let names: string[] = [];
+
+  try {
+    names = await fs.readdir(directory);
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+      throw error;
+    }
+  }
+
+  for (const name of names) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- a short, root-only directory
+    const info = await fs.stat(path.join(directory, name));
+
+    if (info.isFile()) {
+      identities.add(`${info.dev}:${info.ino}`);
+    }
+  }
+
+  return identities;
+}
+
+async function releaseEnv(parent: string, identities: Set<string>): Promise<void> {
+  const directory = await openWorkspace(parent);
+
+  try {
+    const env = await entry(directory, ".env", constants.O_RDONLY);
+
+    try {
+      const info = await env.stat();
+
+      if (!identities.has(`${info.dev}:${info.ino}`)) {
+        return;
+      }
+
+      // Lazy: the descriptor that names the mount keeps it busy until closed.
+      await checked(["umount", "--no-canonicalize", "-l", descriptor(env)]);
+    } finally {
+      await env.close();
+    }
+  } finally {
+    await directory.close();
+  }
+
+  await removePlaceholder(parent);
+}
+
+// Only the empty root-owned file this service created, reached without following links.
+async function removePlaceholder(parent: string): Promise<void> {
+  const directory = await openWorkspace(parent);
+
+  try {
+    const placeholder = `/proc/self/fd/${directory.fd}/.env`;
+    const info = await fs.lstat(placeholder).catch(() => undefined);
+
+    if (info?.isFile() && info.uid === 0 && info.size === 0) {
+      await fs.unlink(placeholder);
+    }
+  } finally {
+    await directory.close();
+  }
+}
+
+// Before staging (or after a reboot dropped it) no app container ever ran with
+// root on this checkout; validate its path as before and fail closed on a swap.
+async function unstagedRoot(state: CleanupState): Promise<string | undefined> {
+  const root =
+    state.workspace ?? (state.mounts[0] ? path.dirname(path.dirname(state.mounts[0])) : undefined);
+
+  return root === undefined ? undefined : await workspace(root);
+}
+
 // oxlint-disable eslint/no-await-in-loop -- remove containers before networks/volumes, then unmount envs
 async function cleanup(state: CleanupState): Promise<void> {
   // Inspect labels independently, so partial preparation or a killed service is recoverable.
@@ -589,29 +773,32 @@ async function cleanup(state: CleanupState): Promise<void> {
     }
   }
 
-  for (const target of state.mounts) {
-    assert(
-      target.startsWith(config.workspaceRoot + "/") &&
-        REPOSITORIES.some((repo) => target.endsWith(`/${repo}/.env`)),
-    );
-    const mounted = await command(["mountpoint", "-q", target]);
+  assert(state.directory.startsWith(config.stateRoot + "/"));
+  // The agent may have moved or replaced its checkout, so recorded paths are only
+  // hints. Find this run's env mounts by the files they expose instead.
+  const identities = await runFiles(state.directory);
 
-    if (mounted.exitCode === 0) {
-      await checked(["umount", target]);
+  for (const target of await mountPoints()) {
+    if (target.startsWith(config.workspaceRoot + "/") && path.basename(target) === ".env") {
+      await releaseEnv(path.dirname(target), identities);
     }
+  }
 
-    await fs.unlink(target).catch((error) => {
-      if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
-        throw error;
-      }
-    });
+  // Placeholders whose mount never happened (a crash between the two steps).
+  for (const target of state.mounts) {
+    await removePlaceholder(path.dirname(target)).catch(() => {});
   }
 
   // App containers write as root so private backend envs remain outside the
   // native agent's UID. Return generated files to that UID before acknowledging
-  // cleanup, including crash recovery. Never follow checkout symlinks.
+  // cleanup, including crash recovery. Never follow checkout symlinks. The staged
+  // bind is the validated checkout itself, wherever the agent has moved it.
+  const { staging } = state;
+
   const root =
-    state.workspace ?? (state.mounts[0] ? path.dirname(path.dirname(state.mounts[0])) : undefined);
+    staging !== undefined && (await command(["mountpoint", "-q", staging])).exitCode === 0
+      ? staging
+      : await unstagedRoot(state);
 
   if (root) {
     await checked([
@@ -622,15 +809,22 @@ async function cleanup(state: CleanupState): Promise<void> {
       "--preserve-root",
       "--",
       `${config.uid}:${config.gid}`,
-      await workspace(root),
+      root,
     ]);
   }
 
-  assert(state.directory.startsWith(config.stateRoot + "/"));
+  // Root-only mounts in the run directory: the staged checkout and read-only env sources.
+  for (const target of (await mountPoints()).toSorted((a, b) => b.length - a.length)) {
+    if (target.startsWith(state.directory + "/")) {
+      await checked(["umount", target]);
+    }
+  }
+
   await fs.rm(state.directory, { recursive: true, force: true });
   await fs.rm(path.join(config.stateRoot, "active.json"), { force: true });
 
   if (active?.id === state.id) {
+    await active.handle.close().catch(() => {});
     active = undefined;
   }
 }
@@ -671,9 +865,11 @@ async function prepare(request: PrepareRequest): Promise<RuntimeResult> {
   };
 
   const id = request.runId;
+  const checkout = await openWorkspace(root);
   active = {
     id,
     workspace: root,
+    handle: checkout,
     directory: path.join(config.stateRoot, id),
     ownerPid: request.ownerPid,
     startTime,
@@ -705,6 +901,7 @@ async function prepare(request: PrepareRequest): Promise<RuntimeResult> {
 
   try {
     await fs.mkdir(current().directory, { mode: 0o700 });
+    await stage();
     await fs.writeFile(path.join(current().directory, "empty.env"), "", { mode: 0o600 });
     // Root-only like backend profiles (app containers run as root); removed with this directory.
     await fs.writeFile(
@@ -882,7 +1079,7 @@ async function app(repo: Repository): Promise<string> {
 
   const host: DockerHost = {
     Mounts: [
-      { Type: "bind", Source: current().workspace, Target: "/workspace" },
+      { Type: "bind", Source: stagedCheckout(), Target: "/workspace" },
       ...REPOSITORIES.map((repository) => ({
         Type: "bind" as const,
         Source: repository === repo ? profile.source : path.join(current().directory, "empty.env"),
