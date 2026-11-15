@@ -351,12 +351,18 @@ LINUX_ROOT = os.geteuid() == 0 and sys.platform == "linux"
 
 @unittest.skipUnless(LINUX_ROOT, "requires root on Linux")
 class RootFixture(unittest.TestCase):
-    """A root-managed tree under /opt, matching the production ancestry checks."""
+    """A root-managed tree, matching the production ancestry checks."""
 
     def setUp(self):
         previous = os.umask(0o022)
         self.addCleanup(os.umask, previous)
-        self.temp = tempfile.TemporaryDirectory(prefix="qa-runner-", dir="/opt")
+        # Hosted CI runners make /opt writable by their user, which the production
+        # ancestry check rightly rejects. Use a parent this test owns instead.
+        parent = Path("/var/lib/factory-qa-runner-tests")
+        parent.mkdir(mode=0o755, exist_ok=True)
+        parent.chmod(0o755)
+        self.addCleanup(lambda: parent.rmdir() if not any(parent.iterdir()) else None)
+        self.temp = tempfile.TemporaryDirectory(prefix="qa-runner-", dir=parent)
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
         self.base.chmod(0o755)
