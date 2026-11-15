@@ -1,17 +1,19 @@
 [Unit]
-Description=Factory native QA supervisor (one supervisor per boot)
+Description=Factory QA supervisor (one supervisor per boot)
 Wants=network-online.target
 After=network-online.target
 @APP_DEPENDENCY@
+@RUNNER_DEPENDENCY@
 
 [Service]
 Type=exec
 User=@USER@
 Group=@GROUP@
-WorkingDirectory=@FACTORY_ROOT@
+WorkingDirectory=@WORKING_DIRECTORY@
 UMask=0077
 ExecStartPre=+/usr/bin/python3 -I @RUNNER@ sync --config @CONFIG@
-ExecStart=/usr/bin/python3 -I @RUNNER@ run --config @CONFIG@
+ExecStart=@START@
+@STOP_POST@
 Restart=no
 # Coordinator stops EC2 after its configured idle window; never restart a lease.
 RemainAfterExit=no
@@ -21,8 +23,10 @@ TimeoutStopSec=30
 LimitCORE=0
 StandardOutput=null
 StandardError=journal
-# Native host networking: IMDSv2 works with hop=1. Do not use PrivateNetwork,
-# a container for the QA agent, or restrictions that break Chromium sandboxing.
+# Host networking: IMDSv2 works with hop=1. Do not use PrivateNetwork or
+# restrictions that break Codex's bwrap or Chromium sandboxing. Container mode
+# runs a fresh runner from the installed image each boot (root launches it; the
+# runner itself is the nonroot User above) and always removes it on stop.
 
 [Install]
 WantedBy=multi-user.target

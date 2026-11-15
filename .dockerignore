@@ -19,6 +19,10 @@ client/*.tsbuildinfo
 !src/**
 !agents/
 !agents/**
+# QA runner inputs; the rest of tools/ stays host-side.
+!tools/playwright-mcp.json
+!tools/qa-microphone.wav
+!tools/qa-runner-check.ts
 **/*.test.ts
 **/.env
 **/.env.*

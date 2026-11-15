@@ -194,6 +194,8 @@ requires the EC2 session worker. See [startup validation](src/api/main.ts),
   with a pre-existing nonroot user and checkout; it installs pinned tools/browser
   prerequisites. [Service installation](tools/install-qa-worker-service.py) is a
   separate operator step. Preparation does not provide credentials or start jobs.
+  [Container mode](docs/qa-runner-container.md) instead runs the agent in a fresh
+  container from the coordinator image on every boot and resets all runtime roots.
   Worker-side runtime settings include `FACTORY_REUSABLE_WORKER_ID`,
   `FACTORY_WORKER_HTTPS_ORIGIN`, `AWS_REGION`, private TLS trust, Codex/MCP setup,
   repository read access and a private artifact root.

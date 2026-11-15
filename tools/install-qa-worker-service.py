@@ -3,6 +3,7 @@
 
 import argparse
 import grp
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -96,6 +97,17 @@ Credential sync installs the curated Codex config.toml and playwright-secrets.en
 PLAYWRIGHT_MCP_SECRETS_FILE is pinned to private-root/playwright-secrets.env;
 runtime.env cannot redirect it. All auth/config/login secrets must remain outside
 checkout/workspaces/evidence.
+
+Container mode (--runner-image sha256:..., docs/qa-runner-container.md): the unit
+runs one fresh runner container per boot from that loaded image ID, as USER with
+no capabilities, no-new-privileges and qa-runner-seccomp.json (place it beside
+this installer). Omit --factory-root/--workspace-root/--artifact-root/
+--agent-run-root: HOME, workspaces, artifacts and runs are derived from
+--scratch-root, which sync empties at every boot. The installer creates the
+scratch root with a root-owned marker and refuses to adopt a nonempty one.
+Prepare the host with prepare-qa-runner-host.sh; it supplies --tool-bin
+/opt/product-factory-qa/host/bin and the app packages for the root app helper.
+After installing, run: run-qa-worker.py check --config /etc/product-factory-qa/service.json
 """
 
 
@@ -183,13 +195,110 @@ def publish(module, artifacts, marker, activate):
                 temporary.unlink(missing_ok=True)
 
 
+SCRATCH_LAYOUT = {
+    "home": "home", "workspace_root": "workspaces",
+    "artifact_root": "artifacts", "agent_run_root": "runs",
+}
+DOCKER_SOCKET = Path("/var/run/docker.sock")
+CONTAINER_ONLY_ROOTS = ("factory_root", "workspace_root", "artifact_root", "agent_run_root")
+
+
+def container_layout(scratch_root):
+    """Container mode derives every runtime root from one resettable scratch root."""
+    return {key: scratch_root + "/" + name for key, name in SCRATCH_LAYOUT.items()}
+
+
+def render_unit(template, *, user, group, runner, config, factory_root, container,
+                app_dependency):
+    command = "/usr/bin/python3 -I " + runner + " {} --config " + config
+    values = {
+        "USER": user, "GROUP": group, "APP_DEPENDENCY": app_dependency,
+        "RUNNER": runner, "CONFIG": config,
+    }
+    if container:
+        # Root starts and always removes the runner; the runner is the nonroot user.
+        values.update({
+            "WORKING_DIRECTORY": "/",
+            "RUNNER_DEPENDENCY": "Requires=docker.service\nAfter=docker.service",
+            "START": "+" + command.format("launch"),
+            "STOP_POST": "ExecStopPost=+" + command.format("teardown"),
+        })
+    else:
+        values.update({
+            "WORKING_DIRECTORY": factory_root, "RUNNER_DEPENDENCY": "",
+            "START": command.format("run"), "STOP_POST": "",
+        })
+    # Replace composite placeholders first: they contain @RUNNER@ and @CONFIG@.
+    for key in ("START", "STOP_POST", "APP_DEPENDENCY", "RUNNER_DEPENDENCY",
+                "WORKING_DIRECTORY", "USER", "GROUP", "RUNNER", "CONFIG"):
+        template = template.replace("@" + key + "@", values[key])
+    lines = template.splitlines()
+    # Drop lines left empty by optional placeholders inside sections.
+    unit = "\n".join(line for index, line in enumerate(lines)
+                     if line or (index + 1 < len(lines) and lines[index + 1].startswith("["))) + "\n"
+    if "@" in "".join(line for line in unit.splitlines() if not line.startswith("#")):
+        raise ValueError("Unresolved unit placeholder")
+    return unit
+
+
+def require_private_docker(args, identity):
+    subprocess.run(["/usr/bin/docker", "info"], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Agents must never receive Docker daemon access, natively or in the runner.
+    docker_socket = DOCKER_SOCKET.stat()
+    if not stat.S_ISSOCK(docker_socket.st_mode) or docker_socket.st_uid != 0 or (
+        docker_socket.st_mode & 0o006
+    ) or identity.pw_gid == docker_socket.st_gid or (
+        docker_socket.st_gid in os.getgrouplist(args.user, identity.pw_gid)
+    ):
+        raise ValueError("Worker identity must not have Docker socket access")
+
+
+def container_checks(module, args, identity):
+    """Docker, the installed image and a dedicated, marked scratch root."""
+    require_private_docker(args, identity)
+    module.require_runner_image({"runner_image": args.runner_image,
+                                 "uid": identity.pw_uid, "gid": identity.pw_gid})
+    scratch = Path(module.canonical(args.scratch_root))
+    for protected in (Path("/var/lib/product-factory-qa/recovery"), Path("/var/lib/product-factory-qa-apps"),
+                      Path("/opt/product-factory-qa"), Path("/etc"), Path(identity.pw_dir)):
+        if scratch == protected or scratch in protected.parents or protected in scratch.parents:
+            raise ValueError("Scratch root must be a dedicated directory")
+    if not scratch.exists():
+        module.root_path(scratch.parent)
+        scratch.mkdir(mode=0o755)
+    module.root_path(scratch)
+    if not scratch.is_dir():
+        raise ValueError("Scratch root must be a directory")
+    marker = scratch / module.SCRATCH_MARKER
+    if marker.is_symlink() or (marker.exists() and not marker.is_file()):
+        raise ValueError("Scratch marker must be a regular file")
+    if not marker.exists():
+        entries = [entry.name for entry in scratch.iterdir()]
+        if entries:
+            raise ValueError("Refusing to adopt a nonempty scratch root")
+        marker.write_text("Reset at every QA runner boot. Never store data here.\n")
+    module.root_file(marker)
+    if args.qa_app_runtime:
+        # The root app helper runs on the host with Node copied from the image.
+        node = module.root_file(Path(args.tool_bin) / "node")
+        if not os.access(node, os.X_OK):
+            raise ValueError("Host app helper Node is required")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog=HELP,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    for name in ("user", "factory-root", "workspace-root", "artifact-root",
-                 "agent-run-root", "private-root", "credential-tool", "account-id",
+    for name in ("user", "private-root", "credential-tool", "account-id",
                  "region", "worker-id"):
         parser.add_argument("--" + name, required=True)
+    # Native mode only; container mode derives these from --scratch-root.
+    for name in ("factory-root", "workspace-root", "artifact-root", "agent-run-root"):
+        parser.add_argument("--" + name)
+    parser.add_argument("--runner-image", help="Container mode: the loaded image ID (sha256:...) "
+                        "to run as a fresh container each boot. See docs/qa-runner-container.md.")
+    parser.add_argument("--scratch-root", default="/var/lib/product-factory-qa/scratch",
+                        help="Container mode: root-owned directory reset at every boot.")
     parser.add_argument("--tool-bin", default="/opt/product-factory-qa/bin")
     parser.add_argument("--browser-env", default="/opt/product-factory-qa/qa-browser.env")
     parser.add_argument("--tls-dir", default="/etc/factory/tls")
@@ -198,8 +307,26 @@ def main():
     parser.add_argument("--download-qa-envs", dest="qa_envs_download", action="store_true")
     parser.add_argument("--qa-app-runtime", action="store_true")
     parser.add_argument("--qa-deployments", action="store_true", help="Install private read-only staging deployment lookup through the root app helper; requires --qa-app-runtime and a private worker/deployments.json S3 object.")
-    parser.add_argument("--qa-app-packages", default="/opt/product-factory-qa/app-packages/node_modules")
+    parser.add_argument("--qa-app-packages")
     args = parser.parse_args()
+    container = args.runner_image is not None
+    if container:
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", args.runner_image):
+            raise ValueError("Use the loaded image ID, not a tag")
+        if any(getattr(args, key) is not None for key in CONTAINER_ONLY_ROOTS):
+            raise ValueError("Container mode derives its roots from --scratch-root")
+        for key, value in container_layout(args.scratch_root).items():
+            if key != "home":
+                setattr(args, key, value)
+        # Host Node and app packages are copied from the image by prepare-qa-runner-host.sh.
+        args.factory_root = "/app"
+        if args.tool_bin == parser.get_default("tool_bin"):
+            args.tool_bin = "/opt/product-factory-qa/host/bin"
+        args.qa_app_packages = args.qa_app_packages or "/opt/product-factory-qa/host/app-packages/node_modules"
+    else:
+        if any(getattr(args, key) is None for key in CONTAINER_ONLY_ROOTS):
+            raise ValueError("Native mode requires factory, workspace, artifact and run roots")
+        args.qa_app_packages = args.qa_app_packages or "/opt/product-factory-qa/app-packages/node_modules"
     if os.geteuid() != 0:
         raise ValueError("Service installation requires root")
     release = {}
@@ -227,6 +354,9 @@ def main():
     config = vars(args).copy()
     config.pop("enable")
     config.pop("qa_app_packages")
+    for key in ("runner_image", "scratch_root"):
+        if not container:
+            config.pop(key)
     if args.qa_deployments and not args.qa_app_runtime:
         raise ValueError("Deployment metadata requires the root app runtime")
     if args.qa_deployments:
@@ -249,26 +379,39 @@ def main():
         private.stat().st_mode & 0o777
     ) != 0o750:
         raise ValueError("Private root must already be root:runtime-group0750")
-    for protected in (args.factory_root, args.workspace_root, args.artifact_root,
-                      args.agent_run_root, identity.pw_dir):
+    protected_roots = [args.workspace_root, args.artifact_root, args.agent_run_root,
+                       identity.pw_dir]
+    if container:
+        protected_roots.append(args.scratch_root)
+    else:
+        protected_roots.append(args.factory_root)
+    for protected in protected_roots:
         a, b = private.resolve(), Path(protected).resolve()
         if a == b or a in b.parents or b in a.parents:
             raise ValueError("Private credentials must be separate from runtime roots")
     agent_root = Path(args.agent_run_root)
-    for exposed in (args.factory_root, args.workspace_root, args.artifact_root):
+    for exposed in ((args.workspace_root, args.artifact_root) if container else
+                    (args.factory_root, args.workspace_root, args.artifact_root)):
         other = Path(exposed)
         if agent_root == other or agent_root in other.parents or other in agent_root.parents:
             raise ValueError("Agent run configuration must be outside checkout/workspaces/evidence")
-    for required in (args.credential_tool, args.browser_env,
-                     Path(args.credential_tool).with_name("private_tls.py")):
+    for required in (args.credential_tool, Path(args.credential_tool).with_name("private_tls.py")):
         module.root_file(required)
-    if not (Path(args.factory_root) / "src/worker/reusable-worker-main.ts").is_file():
-        raise ValueError("Prepared factory checkout is required")
-    module.runtime_tools(args.tool_bin)
+    if container:
+        seccomp_source = trusted_source(source.with_name("qa-runner-seccomp.json"))
+        if hashlib.sha256(seccomp_source.read_bytes()).hexdigest() != module.SECCOMP_SHA256:
+            raise ValueError("Runner seccomp profile is not the reviewed profile")
+    else:
+        module.root_file(args.browser_env)
+        if not (Path(args.factory_root) / "src/worker/reusable-worker-main.ts").is_file():
+            raise ValueError("Prepared factory checkout is required")
+        module.runtime_tools(args.tool_bin)
     result = subprocess.run(["/usr/bin/systemctl", "is-active", "product-factory-qa.service"],
                             capture_output=True, text=True)
     if result.stdout.strip() not in ("inactive", "failed", "unknown"):
         raise ValueError("Refusing to replace an active worker service")
+    if container:
+        container_checks(module, args, identity)
     prefix = Path("/opt/product-factory-qa/service")
     directory = Path("/etc/product-factory-qa")
     for target in (prefix, directory):
@@ -284,37 +427,32 @@ def main():
         "ca": str(Path(args.tls_dir) / "ca.cert.pem"),
         "state": "/run/product-factory-qa",
     })
+    if container:
+        config.update(container_layout(args.scratch_root))
+        config.update({
+            "factory_root": module.CONTAINER_FACTORY_ROOT,
+            "tool_bin": module.CONTAINER_TOOL_BIN,
+            "browser_env": module.CONTAINER_BROWSER_ENV,
+            "seccomp_profile": str(directory / "qa-runner-seccomp.json"),
+        })
     runner = prefix / "run-qa-worker.py"
     config_path = directory / "service.json"
     unit_path = Path("/etc/systemd/system/product-factory-qa.service")
     module.root_path(unit_path.parent)
-    unit = unit_source.read_text()
-    for key, value in {
-        "USER": args.user, "GROUP": group.gr_name,
-        "FACTORY_ROOT": args.factory_root, "RUNNER": str(runner), "CONFIG": str(config_path),
-    }.items():
-        unit = unit.replace("@" + key + "@", value)
-    artifacts = (
-        (runner, source.read_text(), 0o755),
-        (config_path, json.dumps(config, indent=2) + "\n", 0o644),
-        (unit_path, unit, 0o644),
-    )
+    def unit_text(app_dependency):
+        return render_unit(unit_source.read_text(), user=args.user, group=group.gr_name,
+                           runner=str(runner), config=str(config_path),
+                           factory_root=args.factory_root, container=container,
+                           app_dependency=app_dependency)
+
+    seccomp = ((Path(config["seccomp_profile"]), seccomp_source.read_text(), 0o644),) if container else ()
     app_unit = Path("/etc/systemd/system/product-factory-qa-apps.service")
     result = subprocess.run(["/usr/bin/systemctl", "is-active", app_unit.name],
                             capture_output=True, text=True)
     if result.stdout.strip() not in ("inactive", "failed", "unknown"):
         raise ValueError("Refusing to replace an active app runtime")
     if args.qa_app_runtime:
-        subprocess.run(["/usr/bin/docker", "info"], check=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        # Native agents must never receive Docker daemon access.
-        docker_socket = Path("/var/run/docker.sock").stat()
-        if not stat.S_ISSOCK(docker_socket.st_mode) or docker_socket.st_uid != 0 or (
-            docker_socket.st_mode & 0o006
-        ) or identity.pw_gid == docker_socket.st_gid or (
-            docker_socket.st_gid in os.getgrouplist(args.user, identity.pw_gid)
-        ):
-            raise ValueError("Worker identity must not have Docker socket access")
+        require_private_docker(args, identity)
         app_source = trusted_source(source.with_name("qa-app-runtime.ts"))
         deployment_source = trusted_source(source.with_name("qa-deployments.ts"))
         command_source = trusted_source(source.with_name("qa-app-command.ts"))
@@ -358,11 +496,11 @@ def main():
                            "APP_RUNTIME": str(prefix / "qa-app-runtime.ts"),
                            "APP_CONFIG": str(app_config_path)}.items():
             app_text = app_text.replace("@" + key + "@", value)
-        unit = unit.replace("@APP_DEPENDENCY@", "Requires=" + app_unit.name + "\nAfter=" + app_unit.name)
         artifacts = (
             (runner, source.read_text(), 0o755),
             (config_path, json.dumps(config, indent=2) + "\n", 0o644),
-            (unit_path, unit, 0o644),
+            (unit_path, unit_text("Requires=" + app_unit.name + "\nAfter=" + app_unit.name), 0o644),
+            *seccomp,
             (prefix / "qa-app-runtime.ts", app_source.read_text(), 0o644),
             (prefix / "qa-deployments.ts", deployment_source.read_text(), 0o644),
             (prefix / "qa-app-command.ts", command_source.read_text(), 0o644),
@@ -371,8 +509,12 @@ def main():
             *package_artifacts,
         )
     else:
-        unit = unit.replace("@APP_DEPENDENCY@", "")
-        artifacts = (artifacts[0], artifacts[1], (unit_path, unit, 0o644))
+        artifacts = (
+            (runner, source.read_text(), 0o755),
+            (config_path, json.dumps(config, indent=2) + "\n", 0o644),
+            (unit_path, unit_text(""), 0o644),
+            *seccomp,
+        )
     def activate():
         subprocess.run(["/usr/bin/systemctl", "daemon-reload"], check=True)
         if args.enable:
