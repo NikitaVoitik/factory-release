@@ -534,6 +534,8 @@ describe("CodexStructuredQaAdapter", () => {
           'mcp_servers.qa_checks.default_tools_approval_mode="approve"',
           "--config",
           `mcp_servers.qa_checks.env.FACTORY_QA_ARTIFACT_DIR=${JSON.stringify(qaInput().artifactDirectory)}`,
+          "--config",
+          'apps.asdk_app_699caef2d680819188727b0ddbb349dd.default_tools_approval_mode="approve"',
           "-",
         ],
       }),
@@ -554,6 +556,9 @@ describe("CodexStructuredQaAdapter", () => {
     expect(prompt).toContain("A 401 before sign-in is not an auth failure");
     expect(prompt).toContain("record it with `retryOf` set to the earlier check's number");
     expect(prompt).toContain("no staging credentials are configured");
+    expect(prompt).toContain(
+      "PostHog: the PostHog app's exec tool is pre-approved. Use it only to read analytics",
+    );
     const skill = await readFile(skillPath, "utf8");
     expect(skill).toContain("Base assertions on documented behaviour");
     expect(runtimePolicy.selections).toEqual([{ client: "local", backend: "staging" }]);

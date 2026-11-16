@@ -75,6 +75,14 @@ const DEPLOYMENT_INSTRUCTIONS = [
   "Lookups are recorded in diagnostics/deployment-lookups.jsonl; do not edit it. These tools cannot deploy, restart or change staging.",
 ].join("\n");
 
+// The PostHog ChatGPT app linked to Factory's Codex account. Its single `exec`
+// tool reads and writes, so Codex would ask for approval, and QA runs never
+// approve. The owner chose to pre-approve it; only the prompt limits it to reads.
+const POSTHOG_APP_ID = "asdk_app_699caef2d680819188727b0ddbb349dd";
+
+const POSTHOG_INSTRUCTIONS =
+  "PostHog: the PostHog app's exec tool is pre-approved. Use it only to read analytics (events, persons, insights, queries). Never create, change or delete anything in PostHog.";
+
 export class CodexStructuredQaAdapter implements QaAgent {
   private readonly workspaceResolver: QaWorkspaceResolver;
   private readonly runtimePolicy: RuntimePolicy;
@@ -196,6 +204,7 @@ export class CodexStructuredQaAdapter implements QaAgent {
             instructions,
             appInstructions,
             accountInstructions,
+            POSTHOG_INSTRUCTIONS,
             ...(deploymentSocket ? [DEPLOYMENT_INSTRUCTIONS] : []),
             ...(playwrightConfigPath
               ? [
@@ -215,6 +224,7 @@ export class CodexStructuredQaAdapter implements QaAgent {
           `mcp_servers.qa_checks.args=${JSON.stringify([QA_CHECKS_MCP_PATH])}`,
           'mcp_servers.qa_checks.default_tools_approval_mode="approve"',
           `mcp_servers.qa_checks.env.FACTORY_QA_ARTIFACT_DIR=${JSON.stringify(input.artifactDirectory)}`,
+          `apps.${POSTHOG_APP_ID}.default_tools_approval_mode="approve"`,
           ...(deploymentSocket
             ? [
                 "mcp_servers.deployments.enabled=true",
