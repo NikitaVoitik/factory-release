@@ -14,6 +14,10 @@
  * - The image's browser settings are incomplete or point outside the image.
  * - ps (QA process-group cleanup), git, gh, pnpm or codex are missing.
  * - /dev/shm is too small for Chromium.
+ * - A Factory MCP server the QA agent is given (qa_checks, qa_accounts,
+ *   deployments) cannot start from the image, for example because a module it
+ *   imports was not copied. Codex then drops that server and the agent runs
+ *   without its tools (deployments, 2026-11-15).
  *
  * Prints one JSON receipt of check names only, never environment or tool output.
  */
@@ -30,6 +34,15 @@ const BROWSER_ENV = "/usr/local/share/product-factory-qa/qa-browser.env";
 const FACTORY_ROOT = "/app";
 
 const MIN_SHM_BYTES = 1024 ** 3;
+
+// The stdio MCP servers structured-qa.ts starts with `node <path>` inside the runner.
+const QA_MCP_SERVERS = ["qa-checks-mcp.ts", "qa-accounts-mcp.ts", "deployments-mcp.ts"];
+
+const MCP_TOOLS_REPLY = v.object({
+  jsonrpc: v.literal("2.0"),
+  id: v.literal(2),
+  result: v.object({ tools: v.pipe(v.array(v.unknown()), v.minLength(1)) }),
+});
 
 // The MCP's own lockfile-pinned Playwright, not the factory test runner's.
 const PLAYWRIGHT = v.object({
@@ -208,6 +221,49 @@ async function main(): Promise<void> {
       ensure(result.status === 0);
       ensure((await readFile(join(workspace, "journal"), "utf8")) === "sandbox-ready\n");
       ensure((await readFile(outside, "utf8")) === "unchanged\n");
+    });
+
+    await step("qa-mcp-servers-start", async () => {
+      const requests = [
+        { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+        { jsonrpc: "2.0", method: "notifications/initialized" },
+        { jsonrpc: "2.0", id: 2, method: "tools/list" },
+      ];
+
+      for (const server of QA_MCP_SERVERS) {
+        const evidence = join(scratch, "mcp", server);
+        // eslint-disable-next-line no-await-in-loop -- Servers are checked one at a time.
+        await mkdir(evidence, { recursive: true, mode: 0o700 });
+
+        // Configuration is read per call; listing tools needs no backend or helper.
+        const result = spawnSync(process.execPath, [join(FACTORY_ROOT, "src/worker", server)], {
+          input: requests.map((request) => JSON.stringify(request) + "\n").join(""),
+          stdio: ["pipe", "pipe", "pipe"],
+          timeout: 60_000,
+          encoding: "utf8",
+          env: {
+            HOME: scratch,
+            PATH: process.env.PATH,
+            FACTORY_QA_ARTIFACT_DIR: evidence,
+            FACTORY_QA_APP_RUNTIME_SOCKET: join(scratch, "absent-app-runtime.sock"),
+          },
+        });
+
+        const replies = result.stdout
+          .split("\n")
+          .filter(Boolean)
+          .flatMap((line) => {
+            try {
+              const reply: unknown = JSON.parse(line);
+
+              return [reply];
+            } catch {
+              return [];
+            }
+          });
+
+        ensure(replies.some((reply) => v.is(MCP_TOOLS_REPLY, reply)));
+      }
     });
 
     await step("sandboxed-chromium-video", async () => {

@@ -23,6 +23,8 @@ client/*.tsbuildinfo
 !tools/playwright-mcp.json
 !tools/qa-microphone.wav
 !tools/qa-runner-check.ts
+# Imported by src/worker/deployments-mcp.ts and src/worker/qa-deployments.ts.
+!tools/qa-deployments.ts
 **/*.test.ts
 **/.env
 **/.env.*
