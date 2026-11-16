@@ -31,6 +31,7 @@ const ALL_CHECKS = [
   "dev-shm",
   "browser-settings",
   "codex-workspace-sandbox",
+  "qa-mcp-servers-start",
   "sandboxed-chromium-video",
 ];
 
