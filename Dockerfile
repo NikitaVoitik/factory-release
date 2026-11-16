@@ -113,7 +113,7 @@ RUN node -e ' \
 COPY package.json ./
 COPY src ./src
 COPY agents ./agents
-COPY tools/playwright-mcp.json tools/qa-microphone.wav tools/qa-runner-check.ts ./tools/
+COPY tools/playwright-mcp.json tools/qa-microphone.wav tools/qa-runner-check.ts tools/qa-deployments.ts ./tools/
 # Same digest, separate container: deploy-host.sh runs the panel from here, never /app.
 COPY --from=control-panel --chown=0:0 /build/client/.next/standalone /opt/factory-control-panel
 
