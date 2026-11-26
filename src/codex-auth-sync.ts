@@ -382,6 +382,69 @@ async function renewOnce(codexHome: string, environment: NodeJS.ProcessEnv): Pro
   }
 }
 
+type CodexAuthAdoption = "adopted" | "current" | "local-invalid" | "account-changed" | "failed";
+
+/** Install the stored login if it is a same-account login newer than the local one. */
+async function adoptNewer(target: CredentialObject, codexHome: string): Promise<CodexAuthAdoption> {
+  const current = parseCodexLogin(await readOwned(join(codexHome, "auth.json")));
+
+  if (!current) {
+    return "local-invalid";
+  }
+
+  const remote = await readRemote(target);
+
+  // An unrecognized or different-account object is an operator publication;
+  // replacing the local login with it is the operator's decision.
+  if (!remote.login || remote.login.accountId !== current.accountId) {
+    return "account-changed";
+  }
+
+  if (remote.login.expiresAt <= current.expiresAt) {
+    return "current";
+  }
+
+  return (await installLogin(codexHome, remote.bytes, remote.login)) ? "adopted" : "current";
+}
+
+/**
+ * Coordinator side, around a Codex CLI run that uses the installed login in
+ * place. Other consumers renew the shared login and rotate its refresh token, so
+ * the local copy can be superseded before it expires: first adopt a newer
+ * same-account S3 login, then publish whatever Codex renewed during the run.
+ * Both steps are advisory; the run proceeds on the local login and its own
+ * result or error is returned unchanged.
+ */
+export async function withSharedCodexLogin<Result>(
+  environment: NodeJS.ProcessEnv,
+  run: () => Promise<Result>,
+  client?: S3Client,
+): Promise<Result> {
+  const home =
+    environment.CODEX_HOME ?? (environment.HOME ? join(environment.HOME, ".codex") : undefined);
+
+  const target = credentialObject(environment, client);
+
+  if (home && target) {
+    const outcome = await adoptNewer(target, home).catch(() => "failed" as const);
+
+    if (!client) {
+      target.client.destroy();
+    }
+
+    // Fixed vocabulary only: journal-visible, never a token, path or S3 message.
+    console.error(`Codex auth adoption: ${outcome}`);
+  }
+
+  const writeBack = await CodexAuthWriteBack.start(environment, client);
+
+  try {
+    return await run();
+  } finally {
+    await writeBack.sync();
+  }
+}
+
 /**
  * Coordinator side, for a local login that is expired or renews before
  * `renewBefore`. First adopt a newer same-account S3 login. If that is still not
