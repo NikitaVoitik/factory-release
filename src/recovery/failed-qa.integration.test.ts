@@ -90,7 +90,6 @@ function fixture() {
       source: "cli",
       title: "Fixture",
       description: "fixture",
-      complexity: "S",
       taskTypes: [],
       state: "qa_queued",
       version: 6,

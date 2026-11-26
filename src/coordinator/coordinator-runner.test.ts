@@ -39,7 +39,6 @@ describe("CoordinatorRunner", () => {
       sourceId: "notion-page-1",
       title: "Repair board loading",
       description: "Make the board load, then verify the fix.",
-      complexity: "S" as const,
       taskTypes: ["Bug" as const],
     };
 
@@ -210,7 +209,6 @@ describe("CoordinatorRunner", () => {
         sourceId: "notion-page-1",
         title: "Retry status synchronization",
         description: "Do not lose the status when Notion is unavailable.",
-        complexity: "S",
         taskTypes: [],
       });
       await runner.runOnce();
@@ -284,7 +282,6 @@ describe("CoordinatorRunner", () => {
         sourceId: "page",
         title: "Task",
         description: "Description",
-        complexity: "S",
         taskTypes: [],
       });
       const claim = store.claimNext();
@@ -375,7 +372,6 @@ describe("CoordinatorRunner", () => {
             sourceId: "valid-page",
             title: "Valid",
             description: "Valid snapshot",
-            complexity: "S" as const,
             taskTypes: [],
           };
         },
@@ -575,7 +571,6 @@ function createPollingRunner(
           sourceId: pageId,
           title: pageId,
           description: "Snapshot",
-          complexity: "S",
           taskTypes: [],
         };
       },

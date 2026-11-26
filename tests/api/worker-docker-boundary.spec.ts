@@ -390,7 +390,7 @@ test("Docker bridge publishes only the CA-verified worker callback on the privat
        const db=openFactoryDatabase("/var/lib/factory/factory.sqlite");
        const store=new TaskStore(db);
        store.createTask("synthetic-task", {source:"cli",title:"Synthetic Docker callback",
-         description:"No user data",complexity:"S",taskTypes:[]});
+         description:"No user data",taskTypes:[]});
        const claim=store.claimNext();
        if (!claim || !store.startClaim(claim.id,claim.claimId,"synthetic-attempt",
           claim.taskVersion,digestAttemptCredential("synthetic-secret")).accepted)

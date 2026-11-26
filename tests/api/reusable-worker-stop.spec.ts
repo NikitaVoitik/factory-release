@@ -222,7 +222,6 @@ async function withFixture(
       source: "cli",
       title: "Synthetic work",
       description: "No live resource",
-      complexity: "S",
       taskTypes: [],
     });
     expect(

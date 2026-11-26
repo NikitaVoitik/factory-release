@@ -16,7 +16,6 @@ describe("work-order persistence across coordinator connections", () => {
         source: "cli",
         title: "Original title",
         description: "Original instructions",
-        complexity: "S",
         taskTypes: [],
       });
 
@@ -78,7 +77,6 @@ describe("work-order persistence across coordinator connections", () => {
         sourceId: "page-qa",
         title: "Independent QA",
         description: "Synthetic task",
-        complexity: "S" as const,
         taskTypes: [],
       };
 
@@ -147,7 +145,6 @@ describe("work-order persistence across coordinator connections", () => {
         sourceId: "page-retry",
         title: "Retry after QA",
         description: "Synthetic retry",
-        complexity: "S" as const,
         taskTypes: [],
       };
 
@@ -232,7 +229,6 @@ describe("work-order persistence across coordinator connections", () => {
         source: "cli",
         title: "Existing local worker",
         description: "No remote transport",
-        complexity: "S",
         taskTypes: [],
       });
       const claim = primary.claimNext();
@@ -266,7 +262,6 @@ describe("work-order persistence across coordinator connections", () => {
         source: "cli",
         title: "First",
         description: "First work order",
-        complexity: "S",
         taskTypes: [],
       });
       expect(
@@ -277,7 +272,6 @@ describe("work-order persistence across coordinator connections", () => {
         source: "cli",
         title: "Second",
         description: "Second work order",
-        complexity: "S",
         taskTypes: [],
       });
 

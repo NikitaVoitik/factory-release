@@ -61,7 +61,6 @@ test("an older exact QA callback with limitations survives an evidence outage af
     sourceId: "synthetic-replay-page",
     title: "Synthetic QA replay",
     description: "No external services or user data",
-    complexity: "S",
     taskTypes: [],
   };
 

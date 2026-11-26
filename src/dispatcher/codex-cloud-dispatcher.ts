@@ -434,7 +434,6 @@ function cloudPrompt(
         title: request.task.title,
         description: request.task.description,
         summary: request.task.summary,
-        complexity: request.task.complexity,
         taskTypes: request.task.taskTypes,
         pullRequests: request.task.pullRequests,
       },

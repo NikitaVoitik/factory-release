@@ -105,7 +105,6 @@ console.log(JSON.stringify([s.pr && repo === "client" ? [{html_url:"https://gith
     externalId: "ECM-3200",
     title: "Synthetic native task",
     description: "Pinned context",
-    complexity: "S",
     taskTypes: [],
   });
   const started = await new CodexCloudDispatcher(store, options).dispatchNext();

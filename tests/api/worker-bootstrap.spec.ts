@@ -68,7 +68,6 @@ test("a fixed encrypted mailbox bootstraps one leased attempt and must be cleare
         source: "cli",
         title: "Synthetic work",
         description: "A snapshot must be fetched over HTTPS, not from the mailbox",
-        complexity: "S",
         taskTypes: [],
       });
       store.reserveNextReusableWorkOrder("worker-1", "attempt-1", digestAttemptCredential(token));

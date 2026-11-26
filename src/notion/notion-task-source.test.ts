@@ -76,7 +76,6 @@ describe("NotionApiTaskSource", () => {
       summary: "Board requests fail",
       description:
         "## Expected behavior\n\nCards load.\n> Preserve board order\n\n# Context\n\n### Checks\n\n- No console errors\n\n1. Open the board\n\n```bash\npnpm test\n```",
-      complexity: "S+",
       taskTypes: ["Bug", "Improvement"],
       pullRequests: [],
       manualQa: false,
@@ -728,8 +727,6 @@ describe("NotionApiTaskSource", () => {
     ["Task", { type: "title" }, "must be a title"],
     ["Summary", { type: "title", rich_text: [] }, "must be rich text"],
     ["Summary", { type: "rich_text" }, "must be rich text"],
-    ["Complexity", { type: "select", select: null }, "must be selected"],
-    ["Complexity", { type: "title", select: { name: "S" } }, "must be a select"],
     ["Type of task ", { type: "title", multi_select: [] }, "must be a multi-select"],
     ["GitHub Pull Requests", { type: "title", relation: [] }, "must be a relation"],
   ])("rejects invalid %s property data", async (name, replacement, expected) => {
@@ -884,7 +881,6 @@ function taskPageWithoutTask(): JsonFixture {
     properties: {
       "Task ID": page.properties["Task ID"],
       Summary: page.properties.Summary,
-      Complexity: page.properties.Complexity,
       "Type of task ": page.properties["Type of task "],
       "GitHub Pull Requests": page.properties["GitHub Pull Requests"],
     },

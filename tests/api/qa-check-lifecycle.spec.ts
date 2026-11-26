@@ -334,7 +334,6 @@ function packagingInput(artifactDirectory: string): QaWorkerProcessInput {
         source: "notion",
         sourceId: "synthetic-unused-source",
         externalId: null,
-        complexity: "S",
         taskTypes: [],
         pullRequests: [],
         state: "in_qa",

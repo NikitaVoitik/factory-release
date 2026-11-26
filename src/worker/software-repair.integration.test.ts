@@ -294,7 +294,6 @@ function repairRequest(): LaunchRequest {
       title: "QA fix",
       summary: null,
       description: "Fix failed QA",
-      complexity: "S",
       taskTypes: [],
       pullRequests: [
         {

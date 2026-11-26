@@ -343,7 +343,7 @@ test("factory host command switches SQLite safely and restores only a pre-admiss
           coordinator,
           "node",
           "-e",
-          'const r=await fetch("http://127.0.0.1:3210/tasks",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({title:"Synthetic deploy task",description:"Persist across actual factory host command",complexity:"S"})});if(r.status!==201)process.exit(1);console.log(JSON.stringify((await r.json()).task));',
+          'const r=await fetch("http://127.0.0.1:3210/tasks",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({title:"Synthetic deploy task",description:"Persist across actual factory host command"})});if(r.status!==201)process.exit(1);console.log(JSON.stringify((await r.json()).task));',
         ),
       ),
     );

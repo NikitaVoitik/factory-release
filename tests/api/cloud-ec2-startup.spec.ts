@@ -293,7 +293,6 @@ process.stdout.write("[]");
         source: "cli",
         title: "Synthetic software",
         description: "Offline",
-        complexity: "S",
         taskTypes: [],
       });
       store.acceptNotionTrigger(
@@ -302,7 +301,6 @@ process.stdout.write("[]");
           sourceId: "qa-page",
           title: "Synthetic QA",
           description: "Offline",
-          complexity: "S",
           taskTypes: [],
         },
         "In QA",

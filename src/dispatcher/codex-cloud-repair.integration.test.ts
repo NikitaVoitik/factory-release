@@ -149,7 +149,6 @@ process.stdout.write(JSON.stringify(endpoint.includes("?") ? [pr && pr.state ===
     sourceId: "synthetic-repair",
     title: "Readable repair task",
     description: "Offline contract",
-    complexity: "S" as const,
     taskTypes: [],
   };
 
@@ -566,7 +565,6 @@ test.each(["", "self-review", "provider-error", "oversized"])(
             sourceId: "synthetic-repair",
             title: "Readable repair task",
             description: "Offline contract",
-            complexity: "S",
             taskTypes: [],
           },
           "Prepped",

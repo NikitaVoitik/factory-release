@@ -308,7 +308,6 @@ function task(): Task {
     title: "Repair board",
     summary: null,
     description: "Repair it.",
-    complexity: "S",
     taskTypes: [],
     pullRequests: [],
     state: "implementing",

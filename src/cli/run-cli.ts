@@ -129,20 +129,18 @@ async function addTask(args: readonly string[], dependencies: CliDependencies): 
     options: {
       title: { type: "string" },
       "description-file": { type: "string" },
-      complexity: { type: "string" },
     },
     strict: true,
   });
 
-  if (!values.title || !values["description-file"] || !values.complexity) {
-    throw new Error("task add requires --title, --description-file, and --complexity");
+  if (!values.title || !values["description-file"]) {
+    throw new Error("task add requires --title and --description-file");
   }
 
   const input = v.parse(TASK_INPUT_SCHEMA, {
     source: "cli",
     title: values.title,
     description: dependencies.readFile(values["description-file"]),
-    complexity: values.complexity,
   });
 
   await requestAndWrite(
@@ -174,7 +172,7 @@ async function requestAndWrite(
 function usage(): string {
   return [
     "Usage:",
-    "  factory task add --title <title> --description-file <path> --complexity <size>",
+    "  factory task add --title <title> --description-file <path>",
     "  factory task add-notion <page-url>",
     "  factory task show <task-id>",
     "  factory task qa-report <task-id>",

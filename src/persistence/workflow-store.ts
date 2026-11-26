@@ -257,7 +257,6 @@ export class TaskStore {
             title: created.task.title,
             summary: created.task.summary,
             description: created.task.description,
-            complexity: created.task.complexity,
             taskTypes: created.task.taskTypes,
             state: created.task.state,
             version: created.task.version,
@@ -345,7 +344,6 @@ export class TaskStore {
             title: input.title,
             summary: input.summary ?? null,
             description: input.description,
-            complexity: input.complexity,
             taskTypes: input.taskTypes,
             updatedAt: now,
           })
@@ -479,7 +477,6 @@ export class TaskStore {
               title: input.title,
               summary: input.summary ?? null,
               description: input.description,
-              complexity: input.complexity,
               taskTypes: input.taskTypes,
               state: "received",
               version: 1,
@@ -496,7 +493,6 @@ export class TaskStore {
               externalId: input.externalId ?? null,
               summary: input.summary ?? null,
               description: input.description,
-              complexity: input.complexity,
               taskTypes: input.taskTypes,
               updatedAt: now,
             })
@@ -525,36 +521,6 @@ export class TaskStore {
 
         const before = this.requireTask(taskId);
         const softwareRepair = status === "QA Failed";
-
-        if (softwareRepair && ["L", "XL"].includes(before.complexity)) {
-          if (before.state !== "qa_failed") {
-            const version = before.version + 1;
-            this.updateTask(taskId, "qa_failed", version);
-            this.insertTransition(
-              taskId,
-              version,
-              "notion.qa_failed",
-              before.state,
-              "qa_failed",
-              null,
-              null,
-            );
-          }
-
-          this.database
-            .insert(notionTriggerEvents)
-            .values({
-              pageId,
-              status,
-              editedAt,
-              taskId,
-              outcome: "accepted",
-              createdAt: now,
-            })
-            .run();
-
-          return { outcome: "accepted", task: this.requireTask(taskId) };
-        }
 
         const queueEntryId = this.createId();
         const version = before.version + 1;
@@ -2178,7 +2144,6 @@ export class TaskStore {
       title: taskRow.title,
       summary: taskRow.summary,
       description: taskRow.description,
-      complexity: taskRow.complexity,
       taskTypes: taskRow.taskTypes,
       pullRequests: taskPullRequests,
       state: taskRow.state,

@@ -40,7 +40,6 @@ test("the worker HTTPS lifecycle fences boots and requires same-boot cleanup aft
       source: "cli",
       title: "Synthetic lifecycle work",
       description: "No user data or real agent execution",
-      complexity: "S",
       taskTypes: [],
     });
     expect(
@@ -57,7 +56,6 @@ test("the worker HTTPS lifecycle fences boots and requires same-boot cleanup aft
       source: "cli",
       title: "Synthetic stale mailbox",
       description: "No user data or real agent execution",
-      complexity: "S",
       taskTypes: [],
     });
     expect(

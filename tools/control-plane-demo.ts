@@ -182,11 +182,10 @@ for (const [index, sample] of samples.entries()) {
 
   database.$client
     .prepare(
-      "INSERT INTO tasks(id,complexity,state,version,created_at,updated_at,source,source_id,title,task_types,external_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+      "INSERT INTO tasks(id,state,version,created_at,updated_at,source,source_id,title,task_types,external_id) VALUES(?,?,?,?,?,?,?,?,?,?)",
     )
     .run(
       id,
-      "S",
       sample.status,
       3,
       time,
@@ -402,7 +401,6 @@ const handler = createControlPlaneHandler({
       sourceId: url.split("/").at(-1),
       title: "Imported preview task",
       description: "This is an isolated preview fixture.",
-      complexity: "S",
       taskTypes: ["Improvement"],
     }),
   },

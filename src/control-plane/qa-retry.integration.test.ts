@@ -11,7 +11,6 @@ import { qaRuntimeSelection } from "../dispatcher/local-qa-process-launcher.ts";
 for (const scenario of [
   { source: "notion", trigger: "Prepped", outcome: "blocked" },
   { source: "notion", trigger: "In QA", outcome: "passed" },
-  { source: "notion", trigger: "Prepped", outcome: "failed" },
   { source: "agent", trigger: null, outcome: "blocked" },
 ] as const) {
   test(`QA retry replays ${scenario.source} ${scenario.trigger ?? "request"} after ${scenario.outcome}`, async () => {
@@ -23,7 +22,6 @@ for (const scenario of [
       sourceId: "retry-source",
       title: "Replay original QA trigger",
       description: "Check the original task inputs",
-      complexity: "L" as const,
       taskTypes: ["Bug" as const],
       pullRequests: [
         {

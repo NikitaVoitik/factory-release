@@ -140,7 +140,6 @@ function launchRequest(): LaunchRequest {
       title: "Test task",
       summary: null,
       description: "Do the work",
-      complexity: "S",
       taskTypes: [],
       pullRequests: [],
       state: "software_queued",

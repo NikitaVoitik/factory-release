@@ -45,7 +45,6 @@ test("a software worker fetched over HTTPS posts its result to the coordinator r
       source: "cli",
       title: "Synthetic callback root",
       description: "No user data",
-      complexity: "S",
       taskTypes: [],
     });
 

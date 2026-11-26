@@ -297,7 +297,6 @@ function workerInput(): SoftwareWorkerProcessInput {
         title: "Repair",
         summary: null,
         description: "Repair it",
-        complexity: "S",
         taskTypes: [],
         pullRequests: [
           {

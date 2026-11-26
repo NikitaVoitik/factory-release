@@ -222,11 +222,11 @@ describe("Notion workflow triggers", () => {
     expect(store.getTaskQueueEntries("task-1")).toHaveLength(2);
   });
 
-  it("queues software when an XS through M task is moved to QA Failed", () => {
+  it("queues software when a task is moved to QA Failed", () => {
     const store = createStore(["task-1", "qa-queue-1", "qa-claim-1", "software-queue-1"]);
 
     const initial = store.acceptNotionTrigger(
-      { ...notionInput("Initial"), complexity: "S+" },
+      notionInput("Initial"),
       "In QA",
       "2026-05-01T10:00:00.000Z",
     );
@@ -249,7 +249,7 @@ describe("Notion workflow triggers", () => {
 
     expect(
       store.acceptNotionTrigger(
-        { ...notionInput("Corrected externally"), complexity: "S+" },
+        notionInput("Corrected externally"),
         "QA Failed",
         "2026-05-01T11:00:00.000Z",
       ),
@@ -260,22 +260,6 @@ describe("Notion workflow triggers", () => {
     expect(store.getQueuedEntries()).toMatchObject([
       { taskId: "task-1", workType: "software", notionTriggerStatus: null },
     ]);
-  });
-
-  it("records L and XL QA Failed triggers without automatically queueing software", () => {
-    const store = createStore(["task-1"]);
-
-    expect(
-      store.acceptNotionTrigger(
-        { ...notionInput("Large task"), complexity: "L" },
-        "QA Failed",
-        "2026-05-01T10:00:00.000Z",
-      ),
-    ).toMatchObject({
-      outcome: "accepted",
-      task: { state: "qa_failed", complexity: "L" },
-    });
-    expect(store.getQueuedEntries()).toEqual([]);
   });
 
   it("does not duplicate software already queued by the factory QA failure", () => {
@@ -421,7 +405,6 @@ function notionInput(description: string) {
     externalId: "ECM-42",
     title: "Verify board",
     description,
-    complexity: "S" as const,
     taskTypes: ["Bug" as const],
   };
 }

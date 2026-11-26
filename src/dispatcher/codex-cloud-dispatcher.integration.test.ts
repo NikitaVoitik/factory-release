@@ -89,7 +89,6 @@ process.stdin.on("end", () => {
       sourceId: "synthetic-page",
       title: "Synthetic role-boundary repair",
       description: "SYNTHETIC-PINNED-TASK",
-      complexity: "S" as const,
       taskTypes: [],
     };
 
@@ -340,7 +339,6 @@ process.stdout.write(JSON.stringify([entries[endpoint.split("/")[2]] ?? []]));
       source: "cli",
       title: "First synthetic task",
       description: "PRIVATE-SENTINEL-one",
-      complexity: "S",
       taskTypes: [],
     });
     const started = await new CodexCloudDispatcher(store, options).dispatchNext();
@@ -383,7 +381,6 @@ process.stdout.write(JSON.stringify([entries[endpoint.split("/")[2]] ?? []]));
       source: "cli",
       title: "Cross-repo synthetic task",
       description: "PRIVATE-SENTINEL-two",
-      complexity: "S",
       taskTypes: [],
     });
     await writeFile(
@@ -526,7 +523,6 @@ require("node:http").get("http://127.0.0.1:${address.port}/submission-barrier", 
       source: "cli",
       title: "Concurrent synthetic task",
       description: "Synthetic submission",
-      complexity: "S",
       taskTypes: [],
     });
 
@@ -610,7 +606,6 @@ test("QA-only EC2 reservation cannot consume a queued software task", async () =
       source: "cli",
       title: "Software, not EC2 QA",
       description: "Synthetic",
-      complexity: "S",
       taskTypes: [],
     });
     expect(

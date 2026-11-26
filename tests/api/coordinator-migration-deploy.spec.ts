@@ -24,14 +24,19 @@ const docker = async (...args: string[]) =>
     )
   ).stdout.trim();
 
-// The newest migration is removed from a copy of the candidate image, so the candidate
-// is always exactly one forward migration ahead of "older", whatever that migration is.
-const dropNewestMigration =
-  'USER root\nRUN last="$(ls src/persistence/migrations | sort | tail -1)" && rm "src/persistence/migrations/$last" && sed -i "/filename: \\"$last\\"/d" src/persistence/database.ts\nUSER node';
+// Appends one migration after the image's newest, so the result is exactly one forward
+// migration ahead of the image it is built from. The probe adds an unused table, so the
+// application code in both images matches its schema whatever the newest real migration is.
+const appendMigration = (suffix: string, sql: string) =>
+  `USER root\nRUN last="$(ls src/persistence/migrations | sort | tail -1)" && n="$(expr "\${last%%_*}" + 1)" && name="$(printf "%03d_${suffix}.sql" "$n")" && printf "${sql}\\n" > "src/persistence/migrations/$name" && sed -i "s|\\(.*filename: \\"$last\\" },\\)|\\1\\n  { version: $n, filename: \\"$name\\" },|" src/persistence/database.ts\nUSER node`;
+
+const appendForwardMigration = appendMigration(
+  "forward_probe",
+  "CREATE TABLE migration_probe (id INTEGER PRIMARY KEY) STRICT;",
+);
 
 // A forward migration that fails inside SQLite: the live database must come back unchanged.
-const appendFailingMigration =
-  'USER root\nRUN last="$(ls src/persistence/migrations | sort | tail -1)" && n="$(expr "${last%%_*}" + 1)" && name="$(printf "%03d_broken.sql" "$n")" && printf "CREATE TABLE tasks (id TEXT);\\n" > "src/persistence/migrations/$name" && sed -i "s|\\(.*filename: \\"$last\\" },\\)|\\1\\n  { version: $n, filename: \\"$name\\" },|" src/persistence/database.ts\nUSER node';
+const appendFailingMigration = appendMigration("broken", "CREATE TABLE tasks (id TEXT);");
 
 const renameFirstMigration =
   "USER root\nRUN mv src/persistence/migrations/001_initial.sql src/persistence/migrations/001_incompatible.sql && sed -i s/001_initial.sql/001_incompatible.sql/ src/persistence/database.ts\nUSER node";
@@ -127,8 +132,8 @@ test("factory host command applies forward migrations from a backup and restores
       return { tag, reference };
     };
 
-    const candidate = await publish("candidate", base);
-    const older = await publish("older", base, dropNewestMigration);
+    const older = await publish("older", base);
+    const candidate = await publish("candidate", base, appendForwardMigration);
     const broken = await publish("broken", older.tag, appendFailingMigration);
     const incompatible = await publish("incompatible", base, renameFirstMigration);
 
@@ -222,7 +227,7 @@ test("factory host command applies forward migrations from a backup and restores
       v.object({ id: v.pipe(v.string(), v.uuid()) }),
       JSON.parse(
         await coordinatorNode(
-          'const r=await fetch("http://127.0.0.1:3210/tasks",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({title:"Synthetic migration task",description:"Survives a forward migration",complexity:"S"})});if(r.status!==201)process.exit(1);console.log(JSON.stringify((await r.json()).task));',
+          'const r=await fetch("http://127.0.0.1:3210/tasks",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({title:"Synthetic migration task",description:"Survives a forward migration"})});if(r.status!==201)process.exit(1);console.log(JSON.stringify((await r.json()).task));',
         ),
       ),
     );
