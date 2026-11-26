@@ -68,7 +68,6 @@ test("opt-in work-order process pins authenticated input and quarantines uncerta
         source: "cli",
         title: "Pinned synthetic work",
         description: "Synthetic snapshot before reservation",
-        complexity: "S",
         taskTypes: [],
       });
     } finally {

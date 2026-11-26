@@ -101,7 +101,6 @@ process.stdout.write(JSON.stringify([entries[endpoint.split("/")[2]] ?? []]));
     source: "cli",
     title: "Synthetic delayed publication",
     description: "Offline process boundary",
-    complexity: "S",
     taskTypes: [],
   });
   const started = await new CodexCloudDispatcher(store, options).dispatchNext();

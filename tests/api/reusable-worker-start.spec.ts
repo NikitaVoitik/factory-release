@@ -247,7 +247,6 @@ function createTask(store: TaskStore, id: string): void {
     source: "cli",
     title: `Synthetic ${id}`,
     description: "Synthetic remote work",
-    complexity: "S",
     taskTypes: [],
   });
 }

@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   initializeTask,
   transitionTask,
-  type Complexity,
   type Task,
   type TaskEvent,
   type TransitionResult,
@@ -22,12 +21,11 @@ const NOW = "2026-04-20T10:00:00.000Z";
 
 describe("task progress", () => {
   it("completes the successful software and QA flow", () => {
-    const received = initialTask("M");
+    const received = initialTask();
 
     expect(received).toMatchObject({
       id: TASK_ID,
       title: "Test task",
-      complexity: "M",
       state: "received",
       version: 1,
       queueEntry: null,
@@ -103,49 +101,31 @@ describe("task progress", () => {
     });
   });
 
-  it.each(["XS", "S", "S+", "M"] as const)(
-    "queues automatic repair when QA fails for complexity %s",
-    (complexity) => {
-      const failed = apply(buildInQaTask(complexity), {
-        type: "qa.failed",
-        attemptId: QA_ATTEMPT_ID,
-      });
+  it("queues automatic repair when QA fails", () => {
+    const failed = apply(buildInQaTask(), {
+      type: "qa.failed",
+      attemptId: QA_ATTEMPT_ID,
+    });
 
-      expect(failed).toMatchObject({
-        task: { state: "qa_failed", activeAttempt: null },
-        nextAction: { type: "enqueue", workType: "software" },
-      });
+    expect(failed).toMatchObject({
+      task: { state: "qa_failed", activeAttempt: null },
+      nextAction: { type: "enqueue", workType: "software" },
+    });
 
-      expect(
-        apply(failed.task, {
-          type: "software.queued",
-          queueEntryId: "queue-software-2",
-        }).task,
-      ).toMatchObject({
-        state: "software_queued",
-        queueEntry: { id: "queue-software-2", workType: "software" },
-      });
-    },
-  );
-
-  it.each(["L", "XL"] as const)(
-    "waits for a human when QA fails for complexity %s",
-    (complexity) => {
-      expect(
-        apply(buildInQaTask(complexity), {
-          type: "qa.failed",
-          attemptId: QA_ATTEMPT_ID,
-        }),
-      ).toMatchObject({
-        task: { state: "qa_failed", activeAttempt: null },
-        nextAction: { type: "wait_for_human" },
-      });
-    },
-  );
+    expect(
+      apply(failed.task, {
+        type: "software.queued",
+        queueEntryId: "queue-software-2",
+      }).task,
+    ).toMatchObject({
+      state: "software_queued",
+      queueEntry: { id: "queue-software-2", workType: "software" },
+    });
+  });
 
   it("blocks the task when software fails", () => {
     expect(
-      apply(buildImplementingTask("M"), {
+      apply(buildImplementingTask(), {
         type: "software.failed",
         attemptId: SOFTWARE_ATTEMPT_ID,
       }),
@@ -156,7 +136,7 @@ describe("task progress", () => {
   });
 
   it("allows a blocked software task to be retried", () => {
-    const blocked = apply(buildImplementingTask("M"), {
+    const blocked = apply(buildImplementingTask(), {
       type: "software.failed",
       attemptId: SOFTWARE_ATTEMPT_ID,
     }).task;
@@ -177,7 +157,7 @@ describe("task progress", () => {
 
   it("blocks the task when QA cannot conclude", () => {
     expect(
-      apply(buildInQaTask("M"), {
+      apply(buildInQaTask(), {
         type: "qa.blocked",
         attemptId: QA_ATTEMPT_ID,
       }),
@@ -189,7 +169,7 @@ describe("task progress", () => {
 
   it("rejects a worker claiming the wrong queue entry", () => {
     expect(
-      transitionTask(queueInitialSoftware("M"), {
+      transitionTask(queueInitialSoftware(), {
         type: "software.started",
         queueEntryId: "stale-queue-entry",
         attemptId: SOFTWARE_ATTEMPT_ID,
@@ -201,7 +181,7 @@ describe("task progress", () => {
     { queueEntry: null },
     { queueEntry: { id: SOFTWARE_QUEUE_ID, workType: "qa" } },
   ] as const)("rejects an inconsistent queued task: $queueEntry", ({ queueEntry }) => {
-    const task = { ...queueInitialSoftware("M"), queueEntry };
+    const task = { ...queueInitialSoftware(), queueEntry };
 
     expect(
       transitionTask(task, {
@@ -213,7 +193,7 @@ describe("task progress", () => {
   });
 
   it("rejects a queue entry attached to the wrong task state", () => {
-    const task = { ...queueInitialSoftware("M"), state: "received" } as const;
+    const task = { ...queueInitialSoftware(), state: "received" } as const;
 
     expect(
       transitionTask(task, {
@@ -226,7 +206,7 @@ describe("task progress", () => {
 
   it("rejects a completion from the wrong attempt", () => {
     expect(
-      transitionTask(buildImplementingTask("M"), {
+      transitionTask(buildImplementingTask(), {
         type: "software.prepped",
         attemptId: "stale-attempt",
       }),
@@ -243,7 +223,7 @@ describe("task progress", () => {
       },
     },
   ] as const)("rejects an inconsistent active task: $activeAttempt", ({ activeAttempt }) => {
-    const task = { ...buildImplementingTask("M"), activeAttempt };
+    const task = { ...buildImplementingTask(), activeAttempt };
 
     expect(
       transitionTask(task, {
@@ -254,7 +234,7 @@ describe("task progress", () => {
   });
 
   it("rejects an active attempt attached to the wrong task state", () => {
-    const task = { ...buildImplementingTask("M"), state: "prepped" } as const;
+    const task = { ...buildImplementingTask(), state: "prepped" } as const;
 
     expect(
       transitionTask(task, {
@@ -265,7 +245,7 @@ describe("task progress", () => {
   });
 
   it("rejects invalid transitions", () => {
-    const passed = apply(buildInQaTask("M"), {
+    const passed = apply(buildInQaTask(), {
       type: "qa.passed",
       attemptId: QA_ATTEMPT_ID,
     }).task;
@@ -295,7 +275,7 @@ describe("task progress", () => {
   });
 
   it("does not mutate the input task", () => {
-    const task = queueInitialSoftware("M");
+    const task = queueInitialSoftware();
     const before = structuredClone(task);
 
     apply(task, {
@@ -308,7 +288,7 @@ describe("task progress", () => {
   });
 });
 
-function initialTask(complexity: Complexity): Task {
+function initialTask(): Task {
   return expectAccepted(
     initializeTask(
       TASK_ID,
@@ -316,7 +296,6 @@ function initialTask(complexity: Complexity): Task {
         source: "cli",
         title: "Test task",
         description: "Test description",
-        complexity,
         taskTypes: [],
       },
       NOW,
@@ -324,23 +303,23 @@ function initialTask(complexity: Complexity): Task {
   ).task;
 }
 
-function queueInitialSoftware(complexity: Complexity): Task {
-  return apply(initialTask(complexity), {
+function queueInitialSoftware(): Task {
+  return apply(initialTask(), {
     type: "software.queued",
     queueEntryId: SOFTWARE_QUEUE_ID,
   }).task;
 }
 
-function buildImplementingTask(complexity: Complexity): Task {
-  return apply(queueInitialSoftware(complexity), {
+function buildImplementingTask(): Task {
+  return apply(queueInitialSoftware(), {
     type: "software.started",
     queueEntryId: SOFTWARE_QUEUE_ID,
     attemptId: SOFTWARE_ATTEMPT_ID,
   }).task;
 }
 
-function buildInQaTask(complexity: Complexity): Task {
-  const prepped = apply(buildImplementingTask(complexity), {
+function buildInQaTask(): Task {
+  const prepped = apply(buildImplementingTask(), {
     type: "software.prepped",
     attemptId: SOFTWARE_ATTEMPT_ID,
   }).task;

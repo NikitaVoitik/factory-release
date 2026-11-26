@@ -8,14 +8,12 @@ import {
   uniqueIndex,
   type AnySQLiteColumn,
 } from "drizzle-orm/sqlite-core";
-import type { Complexity, TaskState, WorkType } from "../task.ts";
-import { TASK_COMPLEXITIES, TASK_SOURCES, type TaskType } from "../tasks/task-input.ts";
+import type { TaskState, WorkType } from "../task.ts";
+import { TASK_SOURCES, type TaskType } from "../tasks/task-input.ts";
 import type { AttemptStatus, QueueEntryStatus } from "./types.ts";
 import type { QaReport } from "../worker/qa-report.ts";
 import { SOFTWARE_REPOSITORIES, type SoftwareRepositoryName } from "../tasks/repositories.ts";
 import type { NotionQaTriggerStatus, NotionTriggerStatus } from "../notion/notion-task-source.ts";
-
-const COMPLEXITIES = TASK_COMPLEXITIES satisfies readonly Complexity[];
 
 export const cloudConversations = sqliteTable(
   "cloud_conversations",
@@ -157,7 +155,6 @@ export const tasks = sqliteTable(
     title: text().notNull(),
     summary: text(),
     description: text().notNull(),
-    complexity: text({ enum: COMPLEXITIES }).notNull(),
     taskTypes: text("task_types", { mode: "json" }).$type<readonly TaskType[]>().notNull(),
     state: text({ enum: TASK_STATES }).notNull(),
     version: integer().notNull(),

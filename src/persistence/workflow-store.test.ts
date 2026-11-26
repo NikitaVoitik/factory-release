@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { digestAttemptCredential } from "../attempt-credential.ts";
 import type { TaskInput } from "../tasks/task-input.ts";
-import type { Complexity } from "../task.ts";
 import type { QaReport } from "../worker/qa-report.ts";
 import { openFactoryDatabase, type FactoryDatabase } from "./database.ts";
 import { TaskStore } from "./task-store.ts";
@@ -21,11 +20,10 @@ const CREDENTIAL_DIGEST = digestAttemptCredential(CREDENTIAL);
 describe("TaskStore", () => {
   it("receives a task and durably queues software work", () => {
     withStore(["software-queue-1"], ({ store }) => {
-      const stored = store.createTask(TASK_ID, taskInput("M")).task;
+      const stored = store.createTask(TASK_ID, taskInput()).task;
 
       expect(stored).toMatchObject({
         id: TASK_ID,
-        complexity: "M",
         state: "software_queued",
         queueEntry: { id: "software-queue-1", workType: "software" },
         activeAttempt: null,
@@ -70,7 +68,6 @@ describe("TaskStore", () => {
         title: "Repair board loading",
         summary: "The board remains blank",
         description: "## Expected\n\nThe board loads its cards.",
-        complexity: "S+",
         taskTypes: ["Bug", "Improvement"],
         pullRequests: [
           {
@@ -117,7 +114,7 @@ describe("TaskStore", () => {
     withStore(
       ["software-queue-1", "claim-1", "qa-queue-1", "claim-2", "software-queue-2"],
       ({ store }) => {
-        const input = notionTaskInput("M");
+        const input = notionTaskInput();
         store.createTask(TASK_ID, input);
 
         const implementing = startNext(store, 2, "software-attempt-1");
@@ -227,37 +224,6 @@ describe("TaskStore", () => {
     );
   });
 
-  it("leaves large failed tasks waiting without creating repair work", () => {
-    withStore(["software-queue-1", "claim-1", "qa-queue-1", "claim-2"], ({ store }) => {
-      const input = notionTaskInput("L");
-      store.createTask(TASK_ID, input);
-      startNext(store, 2, "software-attempt-1");
-      expectStored(
-        store.handleEvent(TASK_ID, 3, {
-          type: "software.prepped",
-          attemptId: "software-attempt-1",
-        }),
-      );
-      expect(store.acceptNotionTrigger(input, "Prepped", NOW).outcome).toBe("accepted");
-      startNext(store, 5, "qa-attempt-1");
-
-      const failed = expectStored(
-        store.handleEvent(TASK_ID, 6, {
-          type: "qa.failed",
-          attemptId: "qa-attempt-1",
-        }),
-      );
-
-      expect(failed).toMatchObject({
-        version: 7,
-        state: "qa_failed",
-        queueEntry: null,
-        activeAttempt: null,
-      });
-      expect(store.getQueuedEntries()).toEqual([]);
-    });
-  });
-
   it("recognizes a software result after the task advances and the database reopens", () => {
     withDatabase(({ database, databasePath }) => {
       const store = new TaskStore(
@@ -266,7 +232,7 @@ describe("TaskStore", () => {
         () => NOW,
       );
 
-      const input = notionTaskInput("S");
+      const input = notionTaskInput();
       store.createTask(TASK_ID, input);
       startNext(store, 2, "software-attempt-1");
 
@@ -338,7 +304,7 @@ describe("TaskStore", () => {
     withStore(
       ["software-queue-1", "claim-1", "qa-queue-1", "claim-2", "repair-queue-1"],
       ({ store }) => {
-        const input = notionTaskInput("S");
+        const input = notionTaskInput();
         store.createTask(TASK_ID, input);
         startNext(store, 2, "software-attempt-1");
         expectStored(
@@ -381,7 +347,7 @@ describe("TaskStore", () => {
 
   it("does not acknowledge failure callbacks for attempts failed by the coordinator", () => {
     withStore(["software-queue-1", "claim-1"], ({ store }) => {
-      store.createTask(TASK_ID, taskInput("S"));
+      store.createTask(TASK_ID, taskInput());
       startNext(store, 2, "software-attempt-1");
 
       expect(store.failAttempt(TASK_ID, "software-attempt-1", "software").accepted).toBe(true);
@@ -393,7 +359,7 @@ describe("TaskStore", () => {
 
   it("records software failures as blocked attempts", () => {
     withStore(["software-queue-1", "claim-1"], ({ store }) => {
-      store.createTask(TASK_ID, taskInput("S"));
+      store.createTask(TASK_ID, taskInput());
       startNext(store, 2, "software-attempt-1");
 
       const blocked = expectStored(
@@ -416,7 +382,7 @@ describe("TaskStore", () => {
 
   it("queues a new software attempt when a blocked task is retried", () => {
     withStore(["software-queue-1", "claim-1", "software-retry-queue"], ({ store }) => {
-      store.createTask(TASK_ID, taskInput("S"));
+      store.createTask(TASK_ID, taskInput());
       startNext(store, 2, "software-attempt-1");
       expectStored(
         store.handleEvent(TASK_ID, 3, {
@@ -451,7 +417,7 @@ describe("TaskStore", () => {
     "records $eventType as a finished QA attempt",
     ({ eventType, expectedState, attemptStatus }) => {
       withStore(["software-queue-1", "claim-1", "qa-queue-1", "claim-2"], ({ store }) => {
-        const input = notionTaskInput("M");
+        const input = notionTaskInput();
         store.createTask(TASK_ID, input);
         startNext(store, 2, "software-attempt-1");
         expectStored(
@@ -494,7 +460,7 @@ describe("TaskStore", () => {
         }),
       ).toEqual({ accepted: false, reason: "task_not_found" });
 
-      store.createTask(TASK_ID, taskInput("S"));
+      store.createTask(TASK_ID, taskInput());
       const historyLength = store.getTaskHistory(TASK_ID).length;
 
       expect(
@@ -515,7 +481,7 @@ describe("TaskStore", () => {
 
   it("claims, releases, reclaims, and starts queued work", () => {
     withStore(["software-queue-1", "claim-1", "claim-2"], ({ store }) => {
-      store.createTask(TASK_ID, taskInput("M"));
+      store.createTask(TASK_ID, taskInput());
 
       const firstClaim = expectClaim(store.claimNext());
 
@@ -588,8 +554,8 @@ describe("TaskStore", () => {
 
   it("authenticates a credential only for its own task, attempt, and work type", () => {
     withStore(["software-queue-1", "software-queue-2", "claim-1", "claim-2"], ({ store }) => {
-      store.createTask("task-1", taskInput("S"));
-      store.createTask("task-2", taskInput("S"));
+      store.createTask("task-1", taskInput());
+      store.createTask("task-2", taskInput());
 
       const firstClaim = expectClaim(store.claimNext());
       expectStored(
@@ -624,8 +590,8 @@ describe("TaskStore", () => {
 
   it("claims queued entries in stable FIFO order", () => {
     withStore(["queue-b", "queue-a", "claim-1"], ({ store }) => {
-      store.createTask("task-b", taskInput("S"));
-      store.createTask("task-a", taskInput("S"));
+      store.createTask("task-b", taskInput());
+      store.createTask("task-a", taskInput());
 
       expect(store.claimNext()).toMatchObject({
         id: "queue-a",
@@ -639,7 +605,7 @@ describe("TaskStore", () => {
     withStore(
       ["duplicate-queue", "claim-1", "qa-queue", "qa-claim", "duplicate-queue"],
       ({ store }) => {
-        const input = notionTaskInput("S");
+        const input = notionTaskInput();
         store.createTask(TASK_ID, input);
         startNext(store, 2, "software-attempt-1");
         expectStored(
@@ -673,7 +639,7 @@ describe("TaskStore", () => {
   it("reopens a database without reapplying migrations", () => {
     withDatabase(({ database, databasePath }) => {
       const store = new TaskStore(database, createIdSequence(["software-queue-1"]), () => NOW);
-      store.createTask(TASK_ID, taskInput("XS"));
+      store.createTask(TASK_ID, taskInput());
       expect(journalMode(database)).toBe("wal");
 
       const applied = database.$client
@@ -979,7 +945,7 @@ describe("TaskStore", () => {
         () => NOW,
       );
 
-      store.createTask(TASK_ID, taskInput("M"));
+      store.createTask(TASK_ID, taskInput());
       const claim = expectClaim(store.claimNext());
 
       expectStored(
@@ -1015,7 +981,7 @@ describe("TaskStore", () => {
     const database = openFactoryDatabase(":memory:");
 
     try {
-      const stored = new TaskStore(database).createTask(TASK_ID, taskInput("XS")).task;
+      const stored = new TaskStore(database).createTask(TASK_ID, taskInput()).task;
 
       expect(stored).toMatchObject({
         version: 2,
@@ -1040,7 +1006,7 @@ describe("TaskStore", () => {
         url: "https://github.com/example-org/product-landing/pull/19",
       } as const;
 
-      store.createTask(TASK_ID, { ...taskInput("M"), pullRequests: [pullRequest] });
+      store.createTask(TASK_ID, { ...taskInput(), pullRequests: [pullRequest] });
 
       expect(store.getTask(TASK_ID)?.pullRequests).toEqual([{ ...pullRequest, published: false }]);
     });
@@ -1048,7 +1014,7 @@ describe("TaskStore", () => {
 
   it("enforces enum and single-active-work constraints in SQLite", () => {
     withStore(["software-queue-1"], ({ database, store }) => {
-      store.createTask(TASK_ID, taskInput("M"));
+      store.createTask(TASK_ID, taskInput());
 
       expect(() =>
         database.$client
@@ -1255,18 +1221,17 @@ function createIdSequence(ids: readonly string[]): () => string {
   };
 }
 
-function taskInput(complexity: Complexity): TaskInput {
+function taskInput(): TaskInput {
   return {
     source: "cli",
     title: "Test task",
     description: "Test task description",
-    complexity,
     taskTypes: [],
   };
 }
 
-function notionTaskInput(complexity: Complexity): TaskInput {
-  return { ...taskInput(complexity), source: "notion", sourceId: "notion-page-1" };
+function notionTaskInput(): TaskInput {
+  return { ...taskInput(), source: "notion", sourceId: "notion-page-1" };
 }
 
 function qaReport(outcome: "passed" | "failed" | "blocked"): QaReport {

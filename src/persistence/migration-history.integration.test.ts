@@ -106,6 +106,11 @@ describe("migration history reconciliation", () => {
           ).toEqual({ state: "blocked", version: 3 });
           expect(
             client
+              .prepare("SELECT name FROM pragma_table_info('tasks') WHERE name = 'complexity'")
+              .all(),
+          ).toEqual([]);
+          expect(
+            client
               .prepare(
                 "SELECT status, claim_id, credential_digest, snapshot_bytes FROM conversation_sessions",
               )
@@ -120,8 +125,8 @@ describe("migration history reconciliation", () => {
             client.prepare("SELECT auth_actor FROM codex_cloud_attempts").all(),
           ).not.toThrow();
           client.exec(`
-            INSERT INTO tasks (id, complexity, state, version, created_at, updated_at, source)
-              VALUES ('new-slack-task', 'XS', 'blocked', 1, '${APPLIED_AT}', '${APPLIED_AT}', 'slack');
+            INSERT INTO tasks (id, state, version, created_at, updated_at, source)
+              VALUES ('new-slack-task', 'blocked', 1, '${APPLIED_AT}', '${APPLIED_AT}', 'slack');
           `);
           expect(client.prepare("SELECT text FROM slack_messages").all()).toEqual(
             history === "Slack" ? [{ text: "saved message" }] : [],
@@ -142,6 +147,7 @@ describe("migration history reconciliation", () => {
             { version: 29, filename: "029_warm_qa_sessions.sql" },
             { version: 30, filename: "030_qa_idle_stop.sql" },
             { version: 31, filename: "031_product_landing_repository.sql" },
+            { version: 32, filename: "032_drop_task_complexity.sql" },
           ]);
 
           const newTimestamp: unknown = expect.any(String);

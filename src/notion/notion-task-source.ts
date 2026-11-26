@@ -275,7 +275,6 @@ export class NotionApiTaskSource implements NotionTaskSource {
       title: pageTitle,
       summary,
       description,
-      complexity: selected(page, "Complexity"),
       taskTypes: multiSelected(page, "Type of task "),
       pullRequests,
       manualQa:
@@ -802,26 +801,6 @@ function optionalRichText(page: NotionPage, name: string): string | undefined {
   }
 
   return text(value.rich_text) || undefined;
-}
-
-function selected(page: NotionPage, name: string): string {
-  const value = optionalSelected(page, name);
-
-  if (!value) {
-    throw new Error(`Notion ${name} property must be selected`);
-  }
-
-  return value;
-}
-
-function optionalSelected(page: NotionPage, name: string): string | undefined {
-  const value = property(page, name);
-
-  if (value.type !== "select" || value.select === undefined) {
-    throw new Error(`Notion ${name} property must be a select`);
-  }
-
-  return value.select?.name;
 }
 
 function multiSelected(page: NotionPage, name: string): readonly string[] {

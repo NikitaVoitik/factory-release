@@ -6,7 +6,6 @@ import { digestAttemptCredential } from "../attempt-credential.ts";
 import { openFactoryDatabase, type FactoryDatabase } from "../persistence/database.ts";
 import { TaskStore } from "../persistence/task-store.ts";
 import type { TaskInput } from "../tasks/task-input.ts";
-import type { Complexity } from "../task.ts";
 import type { QaReport } from "../worker/qa-report.ts";
 import {
   failActiveAttemptOnWorkerExit,
@@ -39,7 +38,7 @@ describe("LocalDispatcher", () => {
     await withFixture(
       ["software-queue-1", "claim-1"],
       async ({ database, qaLauncher, softwareLauncher, store }) => {
-        store.createTask("task-1", taskInput("M"));
+        store.createTask("task-1", taskInput());
 
         const dispatcher = new LocalDispatcher(
           store,
@@ -98,7 +97,7 @@ describe("LocalDispatcher", () => {
     await withFixture(
       ["software-queue-1", "claim-1"],
       async ({ qaLauncher, softwareLauncher, store }) => {
-        store.createTask("task-1", taskInput("S"));
+        store.createTask("task-1", taskInput());
 
         const dispatcher = new LocalDispatcher(
           store,
@@ -128,7 +127,7 @@ describe("LocalDispatcher", () => {
     await withFixture(
       ["software-queue-1", "software-claim-1", "qa-queue-1", "qa-claim-1"],
       async ({ qaLauncher, softwareLauncher, store }) => {
-        const input = { ...taskInput("M"), source: "notion" as const, sourceId: "page-1" };
+        const input = { ...taskInput(), source: "notion" as const, sourceId: "page-1" };
         store.createTask("task-1", input);
         const softwareClaim = expectClaim(store.claimNext());
         expectStarted(
@@ -188,7 +187,7 @@ describe("LocalDispatcher", () => {
         "repair-claim-1",
       ],
       async ({ qaLauncher, softwareLauncher, store }) => {
-        const input = { ...taskInput("S"), source: "notion" as const, sourceId: "page-1" };
+        const input = { ...taskInput(), source: "notion" as const, sourceId: "page-1" };
         store.createTask("task-1", input);
         const softwareClaim = expectClaim(store.claimNext());
 
@@ -250,7 +249,7 @@ describe("LocalDispatcher", () => {
     await withFixture(
       ["software-queue-1", "claim-1"],
       async ({ qaLauncher, softwareLauncher, store }) => {
-        store.createTask("task-1", taskInput("S"));
+        store.createTask("task-1", taskInput());
         const launchFailure = new Error("launch failed");
         softwareLauncher.failure = launchFailure;
 
@@ -279,7 +278,7 @@ describe("LocalDispatcher", () => {
     await withFixture(
       ["software-queue-1", "claim-1"],
       async ({ qaLauncher, softwareLauncher, store }) => {
-        store.createTask("task-1", taskInput("S"));
+        store.createTask("task-1", taskInput());
         const launchFailure = new Error("launch failed");
         softwareLauncher.beforeFailure = (request) => {
           store.releaseClaim(request.claim.id, request.claim.claimId);
@@ -306,7 +305,7 @@ describe("LocalDispatcher", () => {
     await withFixture(
       ["software-queue-1", "claim-1"],
       async ({ qaLauncher, softwareLauncher, store }) => {
-        store.createTask("task-1", taskInput("S"));
+        store.createTask("task-1", taskInput());
         softwareLauncher.afterLaunch = (request) => {
           store.releaseClaim(request.claim.id, request.claim.claimId);
         };
@@ -330,7 +329,7 @@ describe("LocalDispatcher", () => {
     await withFixture(
       ["software-queue-1", "claim-1"],
       async ({ qaLauncher, softwareLauncher, store }) => {
-        store.createTask("task-1", taskInput("S"));
+        store.createTask("task-1", taskInput());
         const startFailure = new Error("could not send task to worker");
         softwareLauncher.startFailure = startFailure;
 
@@ -358,7 +357,7 @@ describe("LocalDispatcher", () => {
     await withFixture(
       ["software-queue-1", "claim-1"],
       async ({ qaLauncher, softwareLauncher, store }) => {
-        store.createTask("task-1", taskInput("S"));
+        store.createTask("task-1", taskInput());
         expectClaim(store.claimNext());
 
         const dispatcher = new LocalDispatcher(
@@ -455,12 +454,11 @@ function createIdSequence(ids: readonly string[]): () => string {
   };
 }
 
-function taskInput(complexity: Complexity): TaskInput {
+function taskInput(): TaskInput {
   return {
     source: "cli",
     title: "Test task",
     description: "Test task description",
-    complexity,
     taskTypes: [],
   };
 }

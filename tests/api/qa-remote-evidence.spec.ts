@@ -73,7 +73,6 @@ test("worker HTTPS accepts remote QA only after independent evidence verificatio
           sourceId: "synthetic-qa-page",
           title: "Synthetic remote QA",
           description: "Verify private evidence before QA passes",
-          complexity: "S",
           taskTypes: ["Bug"],
         },
         "In QA",

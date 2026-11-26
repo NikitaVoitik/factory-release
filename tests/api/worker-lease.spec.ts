@@ -44,12 +44,12 @@ test("one worker's start intent and quarantine survive separate coordinator proc
 store.registerReusableWorker("worker-1", "i-synthetic-1");
 store.createTask("first", {
   source: "cli", title: "Synthetic first", description: "No user data",
-  complexity: "S", taskTypes: [],
+  taskTypes: [],
 });
 store.reserveNextReusableWorkOrder("worker-1", "attempt-1", digestAttemptCredential("synthetic-token"));
 store.createTask("second", {
   source: "cli", title: "Synthetic second", description: "No user data",
-  complexity: "S", taskTypes: [],
+  taskTypes: [],
 });
 const worker = store.getReusableWorker("worker-1");
 console.log(JSON.stringify({

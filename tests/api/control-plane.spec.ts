@@ -16,7 +16,6 @@ test("management requires its own credential and only returns safe operator data
     source: "cli",
     title: "Inspect board resize",
     description: "Synthetic task",
-    complexity: "S",
     taskTypes: ["Bug"],
   });
   store.reserveNextWorkOrder(
@@ -136,7 +135,6 @@ test("management requires its own credential and only returns safe operator data
         sourceId: "held-qa-source",
         title: "Held QA task",
         description: "Synthetic native lease",
-        complexity: "S",
         taskTypes: ["Improvement"],
       },
       "In QA",

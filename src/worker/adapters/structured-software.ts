@@ -132,7 +132,6 @@ export function createSoftwarePrompt(input: SoftwareAgentInput, instructions: st
     `Factory task ID: ${task.id}`,
     `Title: ${task.title}`,
     `Summary: ${summary}`,
-    `Complexity: ${task.complexity}`,
     `Task types: ${taskTypes}`,
     `Existing pull requests: ${
       task.pullRequests.length > 0

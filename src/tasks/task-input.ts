@@ -12,8 +12,6 @@ export const TASK_TYPES = [
   "Design System",
 ] as const;
 
-export const TASK_COMPLEXITIES = ["XS", "S", "S+", "M", "L", "XL"] as const;
-
 const REQUIRED_TEXT = v.pipe(v.string(), v.regex(/\S/u, "Must contain non-whitespace text"));
 
 export const PULL_REQUEST_REFERENCE_SCHEMA = v.pipe(
@@ -36,7 +34,6 @@ export const TASK_INPUT_SCHEMA = v.pipe(
     title: REQUIRED_TEXT,
     summary: v.optional(v.string()),
     description: REQUIRED_TEXT,
-    complexity: v.picklist(TASK_COMPLEXITIES),
     taskTypes: v.optional(v.array(v.picklist(TASK_TYPES)), []),
     pullRequests: v.optional(v.array(PULL_REQUEST_REFERENCE_SCHEMA), []),
     manualQa: v.optional(v.boolean()),

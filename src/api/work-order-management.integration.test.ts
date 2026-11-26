@@ -18,7 +18,6 @@ it("exposes a quarantined work order to the operator after the coordinator store
       source: "cli",
       title: "Synthetic recovery",
       description: "No user data",
-      complexity: "S",
       taskTypes: [],
     });
     expect(

@@ -51,7 +51,6 @@ test("Notion QA admission isolates legacy policy context and reuses the current 
     sourceId: "synthetic-policy-page",
     title: "Synthetic policy rerun",
     description: "Task-driven API-key QA",
-    complexity: "S" as const,
     taskTypes: [],
   };
 
@@ -504,7 +503,6 @@ test.each(["finished", "still running"] as const)(
       sourceId: "synthetic-release-page",
       title: "Synthetic timed-out QA",
       description: "Task-driven QA",
-      complexity: "S" as const,
       taskTypes: [],
     };
 

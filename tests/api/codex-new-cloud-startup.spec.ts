@@ -84,7 +84,6 @@ else process.exit(2);
       source: "cli",
       title: "Synthetic startup",
       description: "offline",
-      complexity: "S",
       taskTypes: [],
     });
     child = spawn(

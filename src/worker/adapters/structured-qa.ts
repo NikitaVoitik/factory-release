@@ -498,7 +498,6 @@ export function createQaPrompt(
     `Factory task ID: ${task.id}`,
     `Title: ${task.title}`,
     `Summary: ${summary}`,
-    `Complexity: ${task.complexity}`,
     `Task types: ${taskTypes}`,
     `QA mode: ${qaMode}`,
     `Client runtime: ${input.runtimeSelection.client}`,

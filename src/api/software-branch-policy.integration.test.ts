@@ -27,7 +27,6 @@ test.each([false, true])(
       source: "cli",
       title: "Pro AI",
       description: "Synthetic",
-      complexity: "S",
       taskTypes: [],
       pullRequests: linked ? [source] : [],
     });

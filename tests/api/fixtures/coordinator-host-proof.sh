@@ -68,8 +68,7 @@ task_id="$(docker exec "$first" node -e '
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       title: "Isolated EC2 host proof",
-      description: "Verify a synthetic task survives container replacement on EBS.",
-      complexity: "S"
+      description: "Verify a synthetic task survives container replacement on EBS."
     })
   });
   if (response.status !== 201) throw new Error(`Unexpected create status ${response.status}`);

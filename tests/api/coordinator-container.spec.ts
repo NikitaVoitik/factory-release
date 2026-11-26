@@ -234,7 +234,6 @@ test("a versioned coordinator image retains SQLite tasks across container replac
       body: JSON.stringify({
         title: "Synthetic task on persistent storage",
         description: "Prove the database survives an image replacement.",
-        complexity: "S",
       }),
     });
 

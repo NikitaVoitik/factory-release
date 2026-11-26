@@ -138,7 +138,6 @@ test("worker-only HTTPS accepts scoped callbacks without exposing management rou
       source: "cli",
       title: "Synthetic HTTPS callback",
       description: "No real work or user data.",
-      complexity: "S",
       taskTypes: [],
     });
     const claim = store.claimNext();
@@ -278,7 +277,6 @@ test("worker-only HTTPS accepts scoped callbacks without exposing management rou
         source: "cli",
         title: "Synthetic uncertain worker",
         description: "No user data.",
-        complexity: "S",
         taskTypes: [],
       });
       expect(

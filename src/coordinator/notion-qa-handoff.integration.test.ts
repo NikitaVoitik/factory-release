@@ -156,7 +156,6 @@ describe("successful QA Notion handoff", () => {
           sourceId: "synthetic-page",
           title: "Handoff",
           description: "Verify handoff",
-          complexity: "S" as const,
           taskTypes: ["Bug" as const],
           pullRequests: noPr ? [] : refs,
         };
@@ -326,7 +325,6 @@ describe("successful QA Notion handoff", () => {
       sourceId: "uncertain-page",
       title: "Pending handoff",
       description: "Synthetic",
-      complexity: "S" as const,
       taskTypes: ["Bug" as const],
       pullRequests: [reference("server", 733)],
     };
@@ -347,7 +345,7 @@ describe("successful QA Notion handoff", () => {
       expect(oldIntent?.status).toBe("QA Passed");
 
       const other = store.acceptNotionTrigger(
-        { ...input, sourceId: "other-page", complexity: "L", pullRequests: [] },
+        { ...input, sourceId: "other-page", pullRequests: [] },
         "In QA",
         "2026-10-05T16:00:00Z",
       );
@@ -358,6 +356,8 @@ describe("successful QA Notion handoff", () => {
 
       startNext(store, "qa-other");
       expect(store.finishQaAttempt(other.task.id, "qa-other", failed).accepted).toBe(true);
+      // The failure queues the other task's automatic repair; take it so later claims are ours.
+      startNext(store, "software-other");
 
       await runner.runOnce();
       expect(patches).toEqual([{ pageId: "other-page", status: "QA Failed" }]);

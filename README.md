@@ -29,8 +29,7 @@ of a particular deployed host.
   accepts the exact attempt's report only through the relevant validation contract;
   remote evidence is independently read back and verified from S3.
 - **Review and repair:** Notion `Prepped` and `In QA` observations admit QA;
-  `QA Failed` admits software repair for sizes below `L`/`XL`, while larger tasks
-  wait for human action. Successful pre-review QA moves toward `In review` until
+  `QA Failed` admits software repair. Successful pre-review QA moves toward `In review` until
   the latest relevant PRs are observed merged; `In QA` is the post-review QA trigger.
   Status updates are durable coordinator operations, not agent-authored claims.
   See [workflow persistence](src/persistence/workflow-store.ts) and
@@ -124,9 +123,8 @@ FACTORY_API_URL=http://127.0.0.1:3210 pnpm factory task qa-report <task-id>
 ```
 
 To admit work intentionally, use `pnpm factory task add --title <title>
---description-file <path> --complexity <size>` or
-`pnpm factory task add-notion <page-url>`. Supported sizes are defined by the
-[task input schema](src/tasks/task-input.ts). Named one-shot invocation is
+--description-file <path>` or `pnpm factory task add-notion <page-url>`. Task
+fields are defined by the [task input schema](src/tasks/task-input.ts). Named one-shot invocation is
 `pnpm factory agent run software --message-file <path>`; conversation commands are
 listed in [the CLI](src/cli/run-cli.ts) and use private session storage.
 The server loads `.env`; the CLI entry point does not, so supply CLI settings through

@@ -231,7 +231,6 @@ process.exit(2);
         source: "cli",
         title: "Synthetic preflight",
         description: "",
-        complexity: "S",
         taskTypes: [],
       });
 

@@ -56,7 +56,6 @@ describe("local software and QA flow", () => {
         sourceId: notionPageId,
         title: "Implement through a child process",
         description: "Prove the local process boundary.",
-        complexity: "S" as const,
         taskTypes: [],
       }),
       pollTriggers: async () =>

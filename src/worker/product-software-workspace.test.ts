@@ -263,7 +263,6 @@ function input(
         title: "Change products",
         summary: null,
         description: "Change all necessary products.",
-        complexity: "S",
         taskTypes: [],
         pullRequests,
         state: "implementing",

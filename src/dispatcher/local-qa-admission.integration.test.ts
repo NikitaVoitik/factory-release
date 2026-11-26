@@ -163,7 +163,6 @@ test.each(["local", "work-order"])(
           sourceId: "synthetic-stale-head",
           title: "Synthetic old QA head",
           description: "",
-          complexity: "S",
           taskTypes: [],
         },
         "In QA",
@@ -173,7 +172,6 @@ test.each(["local", "work-order"])(
         source: "cli",
         title: "Synthetic software head",
         description: "",
-        complexity: "S",
         taskTypes: [],
       });
       expect(store.getQueuedEntries()[0]?.workType).toBe("qa");
@@ -191,7 +189,6 @@ test.each(["local", "work-order"])(
           sourceId: "synthetic-qa",
           title: "Synthetic QA",
           description: "",
-          complexity: "S",
           taskTypes: [],
         },
         "In QA",

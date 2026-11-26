@@ -10,7 +10,6 @@ const baseInput: TaskInput = {
   sourceId: "thread-1",
   title: "Check the reported behavior",
   description: "Verify the supplied environment; block if it is unavailable.",
-  complexity: "S",
   taskTypes: [],
 };
 

@@ -181,7 +181,6 @@ export class AgentTurnRunner {
       ...action.task,
       source: "agent",
       sourceId: result.conversationId,
-      complexity: "M",
       taskTypes: [],
     });
 

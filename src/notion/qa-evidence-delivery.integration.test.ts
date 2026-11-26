@@ -225,7 +225,6 @@ test("verified evidence reaches a page comment and both durable agent snapshots"
     externalId: "ECM-91",
     title: "Synthetic evidence",
     description: "Synthetic report only",
-    complexity: "S" as const,
     taskTypes: [],
     pullRequests: [
       {
@@ -615,7 +614,6 @@ test.each([
           externalId: "ECM-92",
           title: "Synthetic",
           description: "Synthetic",
-          complexity: "S",
           taskTypes: [],
         },
         "In QA",
@@ -794,7 +792,6 @@ test.each([
             externalId: `ECM-${index + 1}`,
             title: "Synthetic",
             description: "Synthetic",
-            complexity: "S",
             taskTypes: [],
           },
           "In QA",

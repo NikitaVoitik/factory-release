@@ -344,7 +344,6 @@ const software = {
   source: "cli" as const,
   title: "Synthetic software",
   description: "Local-only drain regression",
-  complexity: "S" as const,
   taskTypes: [],
 };
 

@@ -1,5 +1,5 @@
 import { validateAttempt } from "./attempt.ts";
-import type { Complexity, Task, TransitionResult } from "./types.ts";
+import type { Task, TransitionResult } from "./types.ts";
 
 export function queueQa(task: Task, queueEntryId: string): TransitionResult {
   if (task.state !== "prepped") {
@@ -52,9 +52,7 @@ export function failQa(task: Task, attemptId: string): TransitionResult {
       version: task.version + 1,
       activeAttempt: null,
     },
-    nextAction: needsAutomaticRepair(task.complexity)
-      ? { type: "enqueue", workType: "software" }
-      : { type: "wait_for_human" },
+    nextAction: { type: "enqueue", workType: "software" },
   };
 }
 
@@ -75,8 +73,4 @@ export function blockQa(task: Task, attemptId: string): TransitionResult {
     },
     nextAction: { type: "wait_for_human" },
   };
-}
-
-function needsAutomaticRepair(complexity: Complexity): boolean {
-  return complexity !== "L" && complexity !== "XL";
 }

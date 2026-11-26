@@ -30,7 +30,6 @@ describe("coordinator task API", () => {
           title: "Repair board loading",
           summary: "The board remains blank",
           description: "## Expected\n\nThe board loads its cards.",
-          complexity: "S+",
           taskTypes: ["Bug", "Improvement"],
           pullRequests: [
             {
@@ -55,7 +54,6 @@ describe("coordinator task API", () => {
             sourceId: "notion-page-1",
             externalId: "ECM-42",
             title: "Repair board loading",
-            complexity: "S+",
             state: "software_queued",
           },
         });
@@ -99,7 +97,6 @@ describe("coordinator task API", () => {
           externalId: "ECM-42",
           title: "Missing page ID",
           description: "Description",
-          complexity: "M",
         }),
       );
 
@@ -108,7 +105,6 @@ describe("coordinator task API", () => {
         jsonRequest({
           title: " ",
           description: "Description",
-          complexity: "M",
         }),
       );
 
@@ -168,7 +164,6 @@ describe("coordinator task API", () => {
         jsonRequest({
           title: "Valid task without an available generated ID",
           description: "Description",
-          complexity: "M",
         }),
       );
 
@@ -222,24 +217,21 @@ describe("coordinator task API", () => {
       await expect(runCli(["worker"], dependencies)).rejects.toThrow(
         [
           "Usage:",
-          "  factory task add --title <title> --description-file <path> --complexity <size>",
+          "  factory task add --title <title> --description-file <path>",
           "  factory task add-notion <page-url>",
           "  factory task show <task-id>",
           "  factory task qa-report <task-id>",
         ].join("\n"),
       );
       await expect(runCli(["task", "add"], dependencies)).rejects.toThrow(
-        "task add requires --title, --description-file, and --complexity",
+        "task add requires --title and --description-file",
       );
       await expect(
-        runCli(["task", "add", "--description-file", "task.md", "--complexity", "M"], dependencies),
+        runCli(["task", "add", "--description-file", "task.md"], dependencies),
       ).rejects.toThrow("task add requires");
-      await expect(
-        runCli(["task", "add", "--title", "Title", "--complexity", "M"], dependencies),
-      ).rejects.toThrow("task add requires");
-      await expect(
-        runCli(["task", "add", "--title", "Title", "--description-file", "task.md"], dependencies),
-      ).rejects.toThrow("task add requires");
+      await expect(runCli(["task", "add", "--title", "Title"], dependencies)).rejects.toThrow(
+        "task add requires",
+      );
       await expect(
         runCli(
           [
@@ -249,8 +241,6 @@ describe("coordinator task API", () => {
             "Title",
             "--description-file",
             "task.md",
-            "--complexity",
-            "M",
             "--unexpected",
             "value",
           ],
@@ -277,28 +267,16 @@ describe("coordinator task API", () => {
       const output: string[] = [];
       const readPaths: string[] = [];
 
-      await runCli(
-        [
-          "task",
-          "add",
-          "--title",
-          "CLI task",
-          "--description-file",
-          "task.md",
-          "--complexity",
-          "XS",
-        ],
-        {
-          apiUrl,
-          fetch,
-          readFile: (path) => {
-            readPaths.push(path);
+      await runCli(["task", "add", "--title", "CLI task", "--description-file", "task.md"], {
+        apiUrl,
+        fetch,
+        readFile: (path) => {
+          readPaths.push(path);
 
-            return "Task body from a file";
-          },
-          write: (value) => output.push(value),
+          return "Task body from a file";
         },
-      );
+        write: (value) => output.push(value),
+      });
       await runCli(["task", "show", "task-1"], {
         apiUrl,
         fetch,
@@ -320,7 +298,6 @@ describe("coordinator task API", () => {
       sourceId: "notion-page-1",
       title: "Notion task",
       description: "Implement this task.",
-      complexity: "XS",
       taskTypes: [],
     });
 
@@ -374,7 +351,6 @@ describe("coordinator task API", () => {
       sourceId: "unused",
       title: "Unused",
       description: "Unused",
-      complexity: "XS",
       taskTypes: [],
     });
 
@@ -402,7 +378,6 @@ describe("coordinator task API", () => {
           jsonRequest({
             title: "Implement a task",
             description: "Make the requested change.",
-            complexity: "S",
           }),
         );
 
@@ -682,7 +657,6 @@ describe("coordinator task API", () => {
           sourceId: "page-1",
           title: "QA callback replay",
           description: "Check the result contract.",
-          complexity: "L" as const,
           taskTypes: [],
         };
 
@@ -758,7 +732,6 @@ describe("coordinator task API", () => {
           jsonRequest({
             title: "Fail a task",
             description: "This worker will fail.",
-            complexity: "L",
           }),
         );
         await fetch(`${apiUrl}/dispatch`, { method: "POST" });

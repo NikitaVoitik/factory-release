@@ -664,7 +664,6 @@ function workerInput(artifactDirectory: string): QaWorkerProcessInput {
         title: "Task",
         summary: "Summary",
         description: "Description",
-        complexity: "S",
         taskTypes: ["Bug"],
         pullRequests: [],
         state: "qa_queued",

@@ -95,7 +95,7 @@ test("draining preserves an active worker result and leaves queued work untouche
     const response = await fetch(`${api}/tasks`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ title, description: "Synthetic deployment drain.", complexity: "S" }),
+      body: JSON.stringify({ title, description: "Synthetic deployment drain." }),
     });
 
     expect(response.status).toBe(201);

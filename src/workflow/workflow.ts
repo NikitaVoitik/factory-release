@@ -6,7 +6,6 @@ import type { TaskEvent, TransitionResult } from "./types.ts";
 
 export type {
   ActiveAttempt,
-  Complexity,
   NextAction,
   QueueEntry,
   Task,
@@ -32,7 +31,6 @@ export function initializeTask(
       title: input.title,
       summary: input.summary ?? null,
       description: input.description,
-      complexity: input.complexity,
       taskTypes: input.taskTypes,
       pullRequests: (input.pullRequests ?? []).map((pullRequest) => ({
         ...pullRequest,

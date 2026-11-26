@@ -80,7 +80,6 @@ function workerInput(
         title,
         summary: null,
         description: "Exercise workspace isolation without a model or GitHub.",
-        complexity: "S",
         taskTypes: [],
         pullRequests: [],
         state: "implementing",
