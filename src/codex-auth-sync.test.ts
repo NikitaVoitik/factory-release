@@ -1,11 +1,11 @@
 import { S3Client } from "@aws-sdk/client-s3";
 import { createHash, randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CodexAuthWriteBack } from "./codex-auth-sync.ts";
+import { CodexAuthWriteBack, withSharedCodexLogin } from "./codex-auth-sync.ts";
 
 // Primary owner: worker write-back at the managed CODEX_HOME file and S3 HTTP
 // boundary. Failure inventory: an unchanged boot login is re-uploaded; a renewed
@@ -13,6 +13,16 @@ import { CodexAuthWriteBack } from "./codex-auth-sync.ts";
 // write is unconditional; a torn, API-key, mismatched, foreign-account, expired or
 // near-expiry login is uploaded; the upload lacks SSE/owner pins; a denied S3
 // request throws into the QA result; or diagnostics contain token material.
+//
+// Coordinator side (withSharedCodexLogin around a Codex CLI run on the installed
+// login). Failure inventory, written before the code: Codex starts from an
+// expired local login whose refresh token another consumer already rotated
+// although S3 holds a newer one (the 2026-11-26 Jev outage); a still-valid but
+// superseded local login is kept; an older, equal, foreign-account or
+// unparseable S3 object replaces the local login; adoption writes through a
+// symlinked auth.json; an S3 failure or missing configuration aborts or fails the
+// run; a renewal Codex made during the run is not published, or is published only
+// when the run succeeds; a run error is replaced; or logs contain token material.
 const account = "123456789012";
 
 const key = `/factory-credentials-${account}-us-east-2/codex/auth.json`;
@@ -38,7 +48,7 @@ function login(exp: number, accountId = "account-a", tokenAccount = accountId) {
   });
 }
 
-describe("CodexAuthWriteBack at the managed Codex file and S3 HTTP boundary", () => {
+describe("Codex login sync at the managed Codex file and S3 HTTP boundary", () => {
   let directory: string;
   let server: Server;
   let client: S3Client;
@@ -60,6 +70,8 @@ describe("CodexAuthWriteBack at the managed Codex file and S3 HTTP boundary", ()
   });
 
   const renew = (body: string) => writeFile(join(directory, "auth.json"), body, { mode: 0o600 });
+
+  const installed = () => readFile(join(directory, "auth.json"), "utf8");
 
   beforeEach(async () => {
     directory = await mkdtemp(join(tmpdir(), "factory-codex-auth-"));
@@ -253,6 +265,112 @@ describe("CodexAuthWriteBack at the managed Codex file and S3 HTTP boundary", ()
       expect(object?.body).toBe(downloaded);
       expect(requests).toHaveLength({ GET: 1, PUT: 2, unconfigured: 0 }[mode]);
       expect(logs.join("\n")).toMatch(/^Codex auth write-back: (failed|disabled)$/mu);
+      expect(logs.join("\n")).not.toMatch(/test-only|e30\.|AccessDenied/u);
+    },
+  );
+
+  // A superseded local refresh token is unusable whether or not its access token
+  // has expired yet; Codex may renew proactively before expiry.
+  it.each([
+    ["expired local login", -86_400],
+    ["valid but superseded local login", 3600],
+  ])("runs Codex on the newer S3 login: %s", async (_name, localOffset) => {
+    const local = login(now() + localOffset);
+    const shared = login(now() + 10 * 86_400);
+    await renew(local);
+    store(shared);
+
+    await expect(
+      withSharedCodexLogin(environment(), async () => installed(), client),
+    ).resolves.toBe(shared);
+    expect((await lstat(join(directory, "auth.json"))).mode & 0o777).toBe(0o600);
+    // Nothing newer than S3 exists, so nothing is written back.
+    expect(requests.map(({ method }) => method)).toEqual(["GET"]);
+    expect(requests[0]?.headers.owner).toBe(account);
+    expect(logs.join("\n")).not.toMatch(/test-only|e30\./u);
+  });
+
+  const local = login(now() + 86_400);
+
+  it.each([
+    ["older", () => login(now() + 3600)],
+    ["equal", () => local],
+    ["foreign account", () => login(now() + 10 * 86_400, "account-b")],
+    ["unparseable", () => login(now() + 10 * 86_400).slice(0, 80)],
+  ])("keeps the local login when S3 is %s", async (_name, remote) => {
+    await renew(local);
+    store(remote());
+
+    await expect(
+      withSharedCodexLogin(environment(), async () => installed(), client),
+    ).resolves.toBe(local);
+    expect(requests.filter(({ method }) => method === "PUT")).toEqual([]);
+  });
+
+  it("never adopts through a symlinked auth.json", async () => {
+    const target = join(directory, "elsewhere.json");
+    await writeFile(target, local, { mode: 0o600 });
+    await symlink(target, join(directory, "auth.json"));
+    store(login(now() + 10 * 86_400));
+
+    await expect(withSharedCodexLogin(environment(), async () => "ran", client)).resolves.toBe(
+      "ran",
+    );
+    expect((await lstat(join(directory, "auth.json"))).isSymbolicLink()).toBe(true);
+    expect(await readFile(target, "utf8")).toBe(local);
+  });
+
+  it.each(["succeeds", "fails"] as const)(
+    "publishes a renewal Codex made during a run that %s",
+    async (mode) => {
+      const shared = login(now() + 3600);
+      const renewed = login(now() + 10 * 86_400);
+      await renew(shared);
+      store(shared);
+      const failure = new Error("synthetic Codex failure");
+
+      const run = withSharedCodexLogin(
+        environment(),
+        async () => {
+          await renew(renewed);
+
+          if (mode === "fails") {
+            throw failure;
+          }
+
+          return "selected";
+        },
+        client,
+      );
+
+      // The run's own error, not a write-back outcome, reaches the caller.
+      expect(await Promise.allSettled([run])).toEqual([
+        mode === "fails"
+          ? { status: "rejected", reason: failure }
+          : { status: "fulfilled", value: "selected" },
+      ]);
+      expect(object?.body).toBe(renewed);
+      expect(requests.at(-1)).toMatchObject({ method: "PUT", headers: { encryption: "AES256" } });
+      expect(logs).toContain("Codex auth write-back: uploaded");
+    },
+  );
+
+  it.each(["GET", "unconfigured"] as const)(
+    "still runs Codex on the local login when S3 is unavailable: %s",
+    async (mode) => {
+      await renew(local);
+      store(login(now() + 10 * 86_400));
+      denied = mode;
+
+      await expect(
+        withSharedCodexLogin(
+          mode === "unconfigured"
+            ? { CODEX_HOME: directory, AWS_REGION: "us-east-2" }
+            : environment(),
+          async () => installed(),
+          client,
+        ),
+      ).resolves.toBe(local);
       expect(logs.join("\n")).not.toMatch(/test-only|e30\.|AccessDenied/u);
     },
   );

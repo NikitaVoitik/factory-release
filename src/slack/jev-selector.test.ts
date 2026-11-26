@@ -1,8 +1,10 @@
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, writeFile, readFile, realpath, rm, readdir } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as v from "valibot";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { JevSelector } from "./jev-selector.ts";
 
 it("selects only text-capable agents including QA using isolated Codex CLI and strict output", async () => {
@@ -258,6 +260,113 @@ process.stdin.on("end", () => {
     await expect(withoutDiagnostics.select("Research")).resolves.toBe("specialist");
     expect(await readdir(runs)).toEqual(["invocation-diagnostics"]);
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+function chatgptLogin(exp: number): string {
+  const claims = {
+    exp,
+    "https://api.openai.com/auth": { chatgpt_account_id: "account-a", user_id: "user-a" },
+  };
+
+  return JSON.stringify({
+    auth_mode: "chatgpt",
+    tokens: {
+      access_token: `e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.test-only`,
+      refresh_token: `test-only-refresh-${randomUUID()}`,
+      account_id: "account-a",
+    },
+  });
+}
+
+// Escaped defect, 2026-11-26: a QA worker renewed the shared login and wrote it
+// back to S3, rotating the refresh token. Jev then ran Codex on the coordinator's
+// expired local copy, whose refresh token was already used, and every new Slack
+// thread blocked. Selection must start from the newer shared login.
+it("selects with the newer shared Codex login when the local copy is superseded", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "jev-login-test-")));
+  const account = "123456789012";
+  const now = Math.floor(Date.now() / 1000);
+  const shared = chatgptLogin(now + 10 * 86_400);
+
+  const server = createServer((request, response) => {
+    if (
+      request.method === "GET" &&
+      request.url?.split("?")[0] === `/factory-credentials-${account}-us-east-2/codex/auth.json`
+    ) {
+      response
+        .writeHead(200, { ETag: `"${createHash("md5").update(shared).digest("hex")}"` })
+        .end(shared);
+    } else {
+      response
+        .writeHead(403, { "Content-Type": "application/xml" })
+        .end("<Error><Code>AccessDenied</Code><Message>Denied</Message></Error>");
+    }
+  });
+
+  try {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+
+    // Node's address() contract returns a string for pipe sockets, but this test binds TCP.
+    // eslint-disable-next-line anti-slop/no-runtime-typeof
+    if (!address || typeof address === "string") {
+      throw new Error("Missing HTTP address");
+    }
+
+    // The AWS SDK's own endpoint/credential configuration, as on the coordinator.
+    vi.stubEnv("AWS_ENDPOINT_URL_S3", `http://127.0.0.1:${address.port}`);
+    vi.stubEnv("AWS_ACCESS_KEY_ID", "test-only");
+    vi.stubEnv("AWS_SECRET_ACCESS_KEY", "test-only");
+    vi.stubEnv("AWS_SESSION_TOKEN", "");
+    vi.stubEnv("AWS_PROFILE", "");
+
+    await mkdir(join(root, ".codex"));
+    await writeFile(join(root, ".codex/auth.json"), chatgptLogin(now - 86_400), { mode: 0o600 });
+    await writeFile(join(root, "shared.json"), shared);
+    const executable = join(root, "codex");
+    await writeFile(
+      executable,
+      `#!${process.execPath}
+const fs = require("node:fs");
+const path = require("node:path");
+process.stdin.resume();
+process.stdin.on("end", () => {
+  const args = process.argv.slice(2);
+  const auth = fs.readFileSync(path.join(process.env.CODEX_HOME, "auth.json"), "utf8");
+
+  if (auth !== fs.readFileSync(${JSON.stringify(join(root, "shared.json"))}, "utf8")) {
+    console.error("Failed to refresh token: your refresh token was already used.");
+    process.exit(1);
+  }
+
+  fs.writeFileSync(args[args.indexOf("--output-last-message") + 1], '{"agent":"qa"}');
+});
+`,
+      { mode: 0o700 },
+    );
+
+    const selector = new JevSelector({
+      agents: [
+        { name: "qa", description: "Testing and verification" },
+        { name: "software", description: "Implementation" },
+      ],
+      codex: { executable, mcps: { enabled: [], disabled: [] } },
+      environment: {
+        PATH: process.env.PATH,
+        HOME: root,
+        AWS_REGION: "us-east-2",
+        FACTORY_CREDENTIALS_ACCOUNT_ID: account,
+        FACTORY_AGENT_RUN_ROOT: join(root, "runs"),
+      },
+    });
+
+    await expect(selector.select("QA ECM-3285 on staging")).resolves.toBe("qa");
+    expect(await readFile(join(root, ".codex/auth.json"), "utf8")).toBe(shared);
+  } finally {
+    vi.unstubAllEnvs();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     await rm(root, { recursive: true, force: true });
   }
 });
