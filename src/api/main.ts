@@ -446,9 +446,15 @@ const remoteQa =
         mailbox: bootstrapMailbox,
         agentConfigRoot: process.env.FACTORY_AGENT_CONFIG_ROOT,
         idleTimeoutMs: qaWorkerConfig.idleTimeoutMs,
+        // Slack QA turns wait in one first-come line with queued QA work.
+        turns: {
+          line: () => slackRouter?.qaLine() ?? [],
+          ready: () => slackRouter?.wake(),
+        },
         stateChanged: () => {
           agentTurns?.notifyProgress();
           runner?.wake();
+          slackRouter?.wake();
         },
       })
     : undefined;
@@ -479,12 +485,8 @@ const drain = new DeploymentDrain(database, dispatcher, () => {
     ? remoteQa.activeWorkerCount()
     : softwareLauncher.activeWorkerCount() + qaLauncher.activeWorkerCount();
 
-  return (
-    workers +
-    (slackThreads
-      ?.list()
-      .filter((thread) => ["selecting", "executing", "posting"].includes(thread.state)).length ?? 0)
-  );
+  // A Slack turn waiting for the QA slot runs nothing and does not hold a deploy.
+  return workers + (slackThreads?.activeTurns() ?? 0);
 });
 
 // Apply before constructing admission routes or starting the automatic runner.
@@ -522,6 +524,7 @@ const runner =
 const stateChanged = () => {
   agentTurns?.notifyProgress();
   runner?.wake();
+  slackRouter?.wake();
 };
 
 if (slackConfig && slackThreads && sessionObjects) {
@@ -588,6 +591,7 @@ if (slackConfig && slackThreads && sessionObjects) {
     executeTurn: (turn) => executor.executeTurn(turn),
     showProgress: (progress) => status.showProgress(progress),
     postReply: (reply) => status.postReply(reply),
+    resumable: remoteQa ? (binding) => remoteQa.admitsWaitingTurn(binding.id) : undefined,
     onIssue: (issue) => {
       console.error(issue.message);
     },

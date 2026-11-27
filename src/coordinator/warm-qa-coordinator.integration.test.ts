@@ -9,21 +9,89 @@ import { expect, test, vi } from "vitest";
 import { S3SessionStore } from "../conversation/s3-session-store.ts";
 import { Ec2WorkerControlPlane } from "../dispatcher/ec2-worker-control-plane.ts";
 import { openFactoryDatabase } from "../persistence/database.ts";
-import { QaSessionStore } from "../persistence/qa-session-store.ts";
+import { QaSessionStore, type QaSessionLease } from "../persistence/qa-session-store.ts";
 import { qaSessionBindings } from "../persistence/schema.ts";
 import { TaskStore } from "../persistence/task-store.ts";
 import { loadAgentConfig } from "../worker/agent-config.ts";
 import { WorkerBootstrapMailbox } from "../worker/ssm-bootstrap.ts";
+import { TurnDeferredError } from "../worker/agent-turn-runner.ts";
+import { QaTurnWorkflow } from "../worker/qa-turn-workflow.ts";
+import { SlackThreadRouter } from "../slack/thread-router.ts";
+import { SlackThreadStore } from "../slack/thread-store.ts";
 import { CoordinatorRunner } from "./coordinator-runner.ts";
 import { WarmQaCoordinator } from "./warm-qa-coordinator.ts";
 
-function policySnapshot(id: string, thread: string) {
+function policySnapshot(id: string, thread: string, version = 1) {
   return {
-    key: `sessions/${id}/v1/${thread}-${randomUUID()}.jsonl`,
+    key: `sessions/${id}/v${version}/${thread}-${randomUUID()}.jsonl`,
     relativePath: `sessions/2026/10/01/rollout-2026-10-01T10-00-00-${thread}.jsonl`,
     sha256: "a".repeat(64),
     bytes: 123,
   };
+}
+
+async function unexpected(): Promise<never> {
+  throw new Error("The router must not run a turn in this test");
+}
+
+function slackMention(threadTs: string, eventId: string) {
+  return {
+    workspaceId: "W",
+    channelId: "C",
+    threadTs,
+    ts: threadTs,
+    userId: "U",
+    text: "Run the checkout checks",
+    eventId,
+    initialMention: true,
+  };
+}
+
+/** Finish a reserved structured run as its worker would, through the real stores. */
+function finishStructuredRun(
+  sessions: QaSessionStore,
+  store: TaskStore,
+  lease: QaSessionLease,
+  taskId: string,
+  publishedVersion: number,
+): void {
+  if (!lease.taskAttemptId) {
+    throw new Error("Expected a structured reservation");
+  }
+
+  sessions.boot(lease, lease.workerId, "synthetic-boot", publishedVersion);
+  const running = sessions.get(lease.id);
+
+  if (!running) {
+    throw new Error("Expected running reservation");
+  }
+
+  sessions.fetchOnce(running);
+  // A resumed conversation keeps its native thread; a new one gets its first.
+  const thread = lease.expectedThreadId ?? randomUUID();
+  sessions.complete(running, {
+    threadId: thread,
+    snapshot: policySnapshot(lease.conversationId, thread, lease.expectedVersion + 1),
+    reply: "Synthetic completion",
+  });
+  expect(
+    store.finishQaAttempt(taskId, lease.taskAttemptId, {
+      outcome: "passed",
+      summary: "Synthetic pass",
+      blockingReason: null,
+      checks: [],
+      repositories: [],
+      evidencePackage: {
+        status: "complete",
+        warnings: [],
+        directory: "synthetic",
+        report: "report.json",
+        manifest: "manifest.json",
+      },
+    }).accepted,
+  ).toBe(true);
+  sessions.cleanup(running, lease.workerId, "synthetic-boot");
+  sessions.release(running, publishedVersion + 1);
 }
 
 test("Notion QA admission isolates legacy policy context and reuses the current checkpoint", async () => {
@@ -194,6 +262,313 @@ test("Notion QA admission isolates legacy policy context and reuses the current 
     expect(sessions.conversations.get(legacyId)).toEqual(legacySession);
     expect(restore).not.toHaveBeenCalled();
   } finally {
+    vi.restoreAllMocks();
+    control.destroy();
+    mailbox.destroy();
+    database.$client.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Failure inventory for the shared slot line: a Slack turn must not take the slot
+// ahead of older queued Notion QA, Notion dispatch must not take it ahead of an
+// older waiting Slack turn, a busy slot must defer rather than quarantine, and an
+// admitted turn must leave the line so its own requested QA run can dispatch.
+test("Slack QA turns and Notion QA take the slot in one first-come line", async () => {
+  const root = await mkdtemp(join(tmpdir(), "factory-qa-line-"));
+  const database = openFactoryDatabase(join(root, "factory.sqlite"));
+  let clock = "2026-10-01T10:00:00.000Z";
+  const store = new TaskStore(database, randomUUID, () => clock);
+  const sessions = new QaSessionStore(database);
+  const threads = new SlackThreadStore(database);
+  const instanceId = "i-12345678";
+  const control = new Ec2WorkerControlPlane(instanceId, { region: "us-east-1" });
+  const mailbox = new WorkerBootstrapMailbox({ region: "us-east-1" });
+  const objects = new S3SessionStore("synthetic-bucket", "us-east-1");
+
+  const describe = vi.spyOn(control, "describeInstance").mockResolvedValue({
+    instanceId,
+    state: "stopped",
+  });
+
+  vi.spyOn(control, "startInstance").mockResolvedValue({ instanceId });
+  const publish = vi.spyOn(mailbox, "publishWarm").mockResolvedValue(1);
+  vi.spyOn(mailbox, "observeWarm").mockResolvedValue({ inactive: true, version: 2 });
+  let ready = 0;
+
+  // The production resume path: the slot owner decides, the router resumes.
+  const router: SlackThreadRouter = new SlackThreadRouter({
+    store: threads,
+    selectAgent: unexpected,
+    executeTurn: async (turn) => {
+      const started = await coordinator.start("qa", turn.messages[0]?.text ?? "", turn.sourceRef);
+
+      return { sessionRef: started.conversationId, reply: started.reply };
+    },
+    postReply: unexpected,
+    resumable: (binding) => coordinator.admitsWaitingTurn(binding.id),
+  });
+
+  const coordinator: WarmQaCoordinator = new WarmQaCoordinator({
+    database,
+    store,
+    objects,
+    bucket: "synthetic-bucket",
+    region: "us-east-1",
+    workerId: "qa",
+    instanceId,
+    keyArn: "synthetic-key",
+    origin: "https://qa.invalid",
+    control,
+    mailbox,
+    agentConfigRoot: fileURLToPath(new URL("../../agents/", import.meta.url)),
+    turns: {
+      line: () => router.qaLine(),
+      ready: () => {
+        ready += 1;
+        router.wake();
+      },
+    },
+  });
+
+  const notion = (page: string) => {
+    const triggered = store.acceptNotionTrigger(
+      {
+        source: "notion",
+        sourceId: page,
+        title: `Synthetic ${page}`,
+        description: "Synthetic line ordering",
+        taskTypes: [],
+      },
+      "In QA",
+      clock,
+    );
+
+    if (triggered.outcome !== "accepted") {
+      throw new Error("Expected QA trigger");
+    }
+
+    return triggered.task.id;
+  };
+
+  const mention = {
+    workspaceId: "W",
+    channelId: "C",
+    threadTs: "100.000001",
+    ts: "100.000001",
+    userId: "U",
+    text: "Is checkout ready?",
+    eventId: "E1",
+    initialMention: true,
+  };
+
+  try {
+    const older = notion("older-page");
+    threads.admit(mention);
+    const first = threads.claim(mention);
+
+    if (!first) {
+      throw new Error("Expected a Slack claim");
+    }
+
+    threads.selected(first, "qa");
+    threads.wait(first, "2026-10-01T10:01:00.000Z");
+    const source = threads.get(mention)?.id ?? "";
+    router.start();
+    expect(router.qaLine()).toEqual([{ sourceRef: source, since: "2026-10-01T10:01:00.000Z" }]);
+
+    // Older Notion QA goes first even though the slot is free.
+    await expect(coordinator.start("qa", mention.text, source)).rejects.toBeInstanceOf(
+      TurnDeferredError,
+    );
+    expect(coordinator.admitsWaitingTurn(source)).toBe(false);
+    expect(publish).not.toHaveBeenCalled();
+    expect((await coordinator.dispatchNext()).type).toBe("started");
+    const leaseId = sessions.slot("qa")?.qaSessionLeaseId;
+    const lease = leaseId ? sessions.get(leaseId) : null;
+
+    if (!lease?.taskAttemptId) {
+      throw new Error("Expected the older Notion reservation");
+    }
+
+    expect(lease.kind).toBe("structured-qa");
+
+    // A busy slot defers the turn; it is not a fault and quarantines nothing.
+    await expect(coordinator.start("qa", mention.text, source)).rejects.toBeInstanceOf(
+      TurnDeferredError,
+    );
+    expect(sessions.slot("qa")?.state).toBe("starting");
+
+    finishStructuredRun(sessions, store, lease, older, 1);
+    describe.mockResolvedValue({ instanceId, state: "running" });
+
+    // Newer Notion QA waits behind the older Slack turn, which the router resumes.
+    clock = "2026-10-01T10:02:00.000Z";
+    const newer = notion("newer-page");
+    expect(coordinator.admitsWaitingTurn(source)).toBe(true);
+    // Observe the thread right after admission; failing the publication then
+    // settles the turn deterministically.
+    let atAdmission: unknown;
+    publish.mockImplementationOnce(async () => {
+      atAdmission = threads.get(mention);
+      throw new Error("Synthetic publication failure");
+    });
+    expect(await coordinator.dispatchNext()).toEqual({ type: "paused" });
+    expect(ready).toBe(1);
+    await expect(router.drain()).rejects.toThrow("QA invocation is blocked");
+    expect(publish).toHaveBeenCalledTimes(2);
+    const admitted = sessions.get(sessions.slot("qa")?.qaSessionLeaseId ?? "");
+    expect(admitted).toMatchObject({ kind: "conversation", sourceRef: source });
+    expect(store.getQueuedEntries().map(({ taskId }) => taskId)).toEqual([newer]);
+
+    // Admission took the executing turn out of the line in the reservation
+    // itself, so a QA run it requests is never held behind its own turn.
+    expect(atAdmission).toMatchObject({ state: "executing", waitingSince: null });
+    expect(router.qaLine()).toEqual([]);
+  } finally {
+    router.stop();
+    vi.restoreAllMocks();
+    control.destroy();
+    mailbox.destroy();
+    database.$client.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// A conversation that asked for a QA run records the run's result right after it.
+// Sending that recording to the back of the line would make it fail, because the
+// turn cannot be retried once QA has run.
+test("a QA conversation records its requested run's result ahead of waiting work", async () => {
+  const root = await mkdtemp(join(tmpdir(), "factory-qa-recording-"));
+  const database = openFactoryDatabase(join(root, "factory.sqlite"));
+  let clock = "2026-10-01T10:00:00.000Z";
+  const store = new TaskStore(database, randomUUID, () => clock);
+  const sessions = new QaSessionStore(database);
+  const threads = new SlackThreadStore(database);
+  const instanceId = "i-12345678";
+  const control = new Ec2WorkerControlPlane(instanceId, { region: "us-east-1" });
+  const mailbox = new WorkerBootstrapMailbox({ region: "us-east-1" });
+  const objects = new S3SessionStore("synthetic-bucket", "us-east-1");
+  const agentConfigRoot = fileURLToPath(new URL("../../agents/", import.meta.url));
+  const configured = JSON.stringify(await loadAgentConfig("qa", agentConfigRoot));
+
+  const describe = vi.spyOn(control, "describeInstance").mockResolvedValue({
+    instanceId,
+    state: "stopped",
+  });
+
+  vi.spyOn(control, "startInstance").mockResolvedValue({ instanceId });
+  const publish = vi.spyOn(mailbox, "publishWarm").mockResolvedValue(1);
+  vi.spyOn(mailbox, "observeWarm").mockResolvedValue({ inactive: true, version: 2 });
+  vi.spyOn(objects, "restore").mockRejectedValue(new Error("Unexpected restore"));
+
+  const router = new SlackThreadRouter({
+    store: threads,
+    selectAgent: unexpected,
+    executeTurn: unexpected,
+    postReply: unexpected,
+    resumable: () => false,
+  });
+
+  const coordinator = new WarmQaCoordinator({
+    database,
+    store,
+    objects,
+    bucket: "synthetic-bucket",
+    region: "us-east-1",
+    workerId: "qa",
+    instanceId,
+    keyArn: "synthetic-key",
+    origin: "https://qa.invalid",
+    control,
+    mailbox,
+    agentConfigRoot,
+    turns: { line: () => router.qaLine(), ready: () => undefined },
+  });
+
+  try {
+    // The requesting Slack turn owns a saved QA conversation and is executing.
+    const requester = slackMention("100.000001", "E1");
+    threads.admit(requester);
+    const executing = threads.claim(requester);
+
+    if (!executing) {
+      throw new Error("Expected a Slack claim");
+    }
+
+    threads.selected(executing, "qa");
+    const source = threads.get(requester)?.id ?? "";
+    const conversationId = randomUUID();
+    const nativeThread = randomUUID();
+    database
+      .insert(qaSessionBindings)
+      .values({ conversationId, sourceRef: source, configSnapshot: configured, agentName: "qa" })
+      .run();
+    sessions.conversations.create(
+      conversationId,
+      "qa",
+      nativeThread,
+      configured,
+      policySnapshot(conversationId, nativeThread),
+    );
+
+    // Its requested run takes the slot and finishes.
+    const task = new QaTurnWorkflow(store).admitConversation(conversationId, {
+      source: "agent",
+      sourceId: conversationId,
+      title: "Checkout checks",
+      description: "Run the checkout checks",
+      taskTypes: [],
+    });
+
+    expect((await coordinator.dispatchNext()).type).toBe("started");
+    const run = sessions.get(sessions.slot("qa")?.qaSessionLeaseId ?? "");
+
+    if (!run) {
+      throw new Error("Expected the requested run");
+    }
+
+    expect(run).toMatchObject({ kind: "structured-qa", conversationId });
+    finishStructuredRun(sessions, store, run, task.sessionRef, 1);
+    describe.mockResolvedValue({ instanceId, state: "running" });
+
+    // Older work now waits for the slot: another Slack turn and a Notion run.
+    const other = slackMention("200.000001", "E2");
+    threads.admit(other);
+    const parked = threads.claim(other);
+
+    if (!parked) {
+      throw new Error("Expected a Slack claim");
+    }
+
+    threads.selected(parked, "qa");
+    threads.wait(parked, "2026-10-01T09:00:00.000Z");
+    router.start();
+    store.acceptNotionTrigger(
+      {
+        source: "notion",
+        sourceId: "waiting-page",
+        title: "Waiting page",
+        description: "Queued behind the recording",
+        taskTypes: [],
+      },
+      "In QA",
+      clock,
+    );
+    expect(router.qaLine()).toHaveLength(1);
+
+    // The recording reserves the slot (its publication then fails) instead of deferring.
+    publish.mockRejectedValueOnce(new Error("Synthetic publication failure"));
+    clock = "2026-10-01T10:05:00.000Z";
+    await expect(
+      coordinator.continue(conversationId, "Coordinator result for the QA run", "qa", source),
+    ).rejects.toThrow("QA invocation is blocked");
+    expect(sessions.get(sessions.slot("qa")?.qaSessionLeaseId ?? "")).toMatchObject({
+      kind: "conversation",
+      conversationId,
+    });
+  } finally {
+    router.stop();
     vi.restoreAllMocks();
     control.destroy();
     mailbox.destroy();
@@ -420,9 +795,12 @@ test.each(["publication failure", "blocked HTTP action"])(
       expect(notifications).toBe(1);
       expect(sessions.slot("qa")).toEqual(heldSlot);
       expect(sessions.get(published.leaseId)).toEqual(heldLease);
-      await expect(coordinator.start("qa", "Do not replay")).rejects.toThrow(
-        "Warm QA slot is held",
+      // A quarantined slot is a fault for an operator, not a busy slot to wait for.
+      const refused = coordinator.start("qa", "Do not replay");
+      await expect(refused).rejects.toThrow(
+        "Warm QA slot is quarantined or its physical state is unverified",
       );
+      await expect(refused).rejects.not.toBeInstanceOf(TurnDeferredError);
       expect(await coordinator.dispatchNext()).toEqual({ type: "paused" });
       expect(publish).toHaveBeenCalledTimes(1);
       expect(start).toHaveBeenCalledTimes(scenario === "blocked HTTP action" ? 1 : 0);

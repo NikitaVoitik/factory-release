@@ -21,6 +21,15 @@ export interface AgentTextReply {
   readonly reply: string;
 }
 
+/**
+ * The backend refused to start this turn yet and nothing ran: no invocation was
+ * reserved and no conversation state changed. The transport may keep the turn's
+ * input and retry the same turn later. Any other failure is not retry-safe.
+ */
+export class TurnDeferredError extends Error {
+  override readonly name = "TurnDeferredError";
+}
+
 export interface TurnImageLimit {
   readonly count: number;
   readonly bytes: number;
@@ -194,21 +203,30 @@ export class AgentTurnRunner {
 
     // Persist the authoritative outcome in the same Codex session before replying.
     // The model's acknowledgement is not a second source of verdicts or links.
-    const saved = await conversations.continue(
-      result.conversationId,
-      [
-        "Coordinator result for the QA run you requested. Retain this for subsequent questions.",
-        "This is an internal result-recording turn. Do not request or run another check.",
-        "Acknowledge receipt briefly; do not invent or alter the verdict or report link.",
-        JSON.stringify({
-          taskId: completed.sessionRef,
-          attemptId: completed.attemptId,
-          result: completed.reply,
-        }),
-      ].join("\n"),
-      "qa",
-      turn.sourceRef,
-    );
+    const recording = [
+      "Coordinator result for the QA run you requested. Retain this for subsequent questions.",
+      "This is an internal result-recording turn. Do not request or run another check.",
+      "Acknowledge receipt briefly; do not invent or alter the verdict or report link.",
+      JSON.stringify({
+        taskId: completed.sessionRef,
+        attemptId: completed.attemptId,
+        result: completed.reply,
+      }),
+    ].join("\n");
+
+    let saved: { conversationId: string; reply: string };
+
+    try {
+      saved = await conversations.continue(result.conversationId, recording, "qa", turn.sourceRef);
+    } catch (error) {
+      // QA already ran. Retrying the whole turn would ask the conversation again
+      // and could request a second run, so this deferral is not retry-safe.
+      if (error instanceof TurnDeferredError) {
+        throw new Error(`QA result could not be recorded: ${error.message}`, { cause: error });
+      }
+
+      throw error;
+    }
 
     return { sessionRef: saved.conversationId, reply: completed.reply };
   }

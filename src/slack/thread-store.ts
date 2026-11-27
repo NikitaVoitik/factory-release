@@ -22,10 +22,18 @@ export interface SlackThreadBinding extends SlackThreadKey {
   agentName: string | null;
   sessionRef: string | null;
   incorporatedTs: string | null;
-  state: "idle" | "selecting" | "executing" | "posting" | "blocked";
+  state: "idle" | "selecting" | "executing" | "waiting" | "posting" | "blocked";
   claimId: string | null;
   capturedTs: string | null;
   issue: string | null;
+  /** Its place in the QA slot's first-come line, from its first deferral until admission. */
+  waitingSince: string | null;
+}
+
+export interface SlackLinePosition {
+  sourceRef: string;
+  since: string;
+  state: "waiting" | "executing";
 }
 
 export interface SlackTurnClaim {
@@ -52,7 +60,8 @@ export interface SlackSelectionRetryPins {
 const SELECT = `SELECT id, workspace_id AS workspaceId, channel_id AS channelId,
   thread_ts AS threadTs, initial_text AS initialText, agent_name AS agentName,
   session_ref AS sessionRef, incorporated_ts AS incorporatedTs, state,
-  claim_id AS claimId, captured_ts AS capturedTs, issue FROM slack_threads`;
+  claim_id AS claimId, captured_ts AS capturedTs, issue, waiting_since AS waitingSince
+  FROM slack_threads`;
 
 const RETRY_IDENTIFIER = v.pipe(v.string(), v.regex(/\S/u));
 
@@ -112,6 +121,28 @@ export class SlackThreadStore {
 
   list(): SlackThreadBinding[] {
     return this.database.$client.prepare<[], SlackThreadBinding>(SELECT).all();
+  }
+
+  /** Claimed turns that may be running work. Waiting turns hold nothing. */
+  activeTurns(): number {
+    return (
+      this.database.$client
+        .prepare<[], { count: number }>(
+          "SELECT count(*) AS count FROM slack_threads WHERE state IN ('selecting', 'executing', 'posting')",
+        )
+        .get()?.count ?? 0
+    );
+  }
+
+  /** Turns holding a place in the QA slot's line, oldest first. */
+  line(): SlackLinePosition[] {
+    return this.database.$client
+      .prepare<[], SlackLinePosition>(
+        `SELECT id AS sourceRef, waiting_since AS since, state FROM slack_threads
+         WHERE waiting_since IS NOT NULL AND state IN ('waiting', 'executing')
+         ORDER BY waiting_since, id`,
+      )
+      .all();
   }
 
   /**
@@ -370,7 +401,9 @@ export class SlackThreadStore {
       .transaction(() => {
         const binding = this.get(key);
 
-        if (!binding || binding.state !== "idle") {
+        // A waiting turn resumes through the same claim, with its input and any
+        // follow-ups that arrived while it waited. Its line position is kept.
+        if (!binding || (binding.state !== "idle" && binding.state !== "waiting")) {
           return undefined;
         }
 
@@ -420,9 +453,9 @@ export class SlackThreadStore {
 
         this.database.$client
           .prepare(
-            "UPDATE slack_threads SET state = ?, claim_id = ?, captured_ts = ? WHERE id = ? AND state = 'idle'",
+            "UPDATE slack_threads SET state = ?, claim_id = ?, captured_ts = ? WHERE id = ? AND state = ?",
           )
-          .run(state, claimId, capturedTs, binding.id);
+          .run(state, claimId, capturedTs, binding.id, binding.state);
 
         return {
           binding: { ...binding, state, claimId, capturedTs },
@@ -452,7 +485,7 @@ export class SlackThreadStore {
         this.updateClaim(
           claim,
           "executing",
-          "session_ref = ?, incorporated_ts = ?, state = 'posting'",
+          "session_ref = ?, incorporated_ts = ?, state = 'posting', waiting_since = NULL",
           [sessionRef, claim.capturedTs],
         );
 
@@ -472,10 +505,23 @@ export class SlackThreadStore {
     this.updateClaim(claim, "posting", "state = 'idle', claim_id = NULL, captured_ts = NULL", []);
   }
 
+  /**
+   * Park a turn its agent backend deferred before running anything. The input
+   * stays unincorporated, so follow-ups join it. A resumed turn keeps its place.
+   */
+  wait(claim: SlackTurnClaim, since: string): void {
+    this.updateClaim(
+      claim,
+      "executing",
+      "state = 'waiting', claim_id = NULL, captured_ts = NULL, waiting_since = coalesce(waiting_since, ?)",
+      [since],
+    );
+  }
+
   block(claim: SlackTurnClaim, issue: string): void {
     const result = this.database.$client
       .prepare(
-        "UPDATE slack_threads SET state = 'blocked', issue = ? WHERE id = ? AND claim_id = ? AND state IN ('selecting', 'executing', 'posting')",
+        "UPDATE slack_threads SET state = 'blocked', issue = ?, waiting_since = NULL WHERE id = ? AND claim_id = ? AND state IN ('selecting', 'executing', 'posting')",
       )
       .run(issue, claim.binding.id, claim.claimId);
 

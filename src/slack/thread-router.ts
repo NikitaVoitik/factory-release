@@ -1,3 +1,4 @@
+import { TurnDeferredError } from "../worker/agent-turn-runner.ts";
 import {
   type SlackThreadStore,
   type SlackThreadBinding,
@@ -35,7 +36,14 @@ export interface SlackThreadRouterOptions {
     channelId: string;
     threadTs: string;
     agentName: string | null;
+    /** The agent's backend deferred the turn; it resumes when the backend admits it. */
+    waiting?: boolean;
   }): Promise<void>;
+  /**
+   * Whether a waiting turn may resume now. Its owner (the QA slot) decides, so a
+   * refused turn stays parked without rereading Slack or touching its status.
+   */
+  resumable?(binding: SlackThreadBinding): boolean;
   /** Operational observations, including unresolved state rediscovered at startup. */
   onIssue?(issue: SlackThreadIssue): void;
   /** A newly blocked owned turn, not an unchanged failure found during a scan. */
@@ -65,6 +73,27 @@ export class SlackThreadRouter {
   start(): void {
     this.running = true;
     this.pump();
+  }
+
+  /** Something a waiting turn depends on changed, such as the QA slot freeing. */
+  wake(): void {
+    if (this.running) {
+      this.pump();
+    }
+  }
+
+  /**
+   * This router's turns in the QA slot's line, oldest first: waiting turns while
+   * it runs, and turns it resumed until QA admits them. A stopped router holds no
+   * place, and a turn left executing by an earlier process is not resumed here.
+   */
+  qaLine(): { sourceRef: string; since: string }[] {
+    return this.options.store
+      .line()
+      .filter(({ sourceRef, state }) =>
+        state === "waiting" ? this.running : this.jobs.has(sourceRef),
+      )
+      .map(({ sourceRef, since }) => ({ sourceRef, since }));
   }
 
   // In-flight work is not cancellable: stop prevents subsequent turns; drain
@@ -97,7 +126,11 @@ export class SlackThreadRouter {
         continue;
       }
 
-      if (binding.state !== "idle") {
+      if (binding.state === "waiting") {
+        if (!(this.options.resumable?.(binding) ?? true)) {
+          continue;
+        }
+      } else if (binding.state !== "idle") {
         this.report(binding);
         continue;
       }
@@ -124,9 +157,9 @@ export class SlackThreadRouter {
   }
 
   private async run(claim: SlackTurnClaim): Promise<void> {
-    try {
-      let agentName = claim.binding.agentName;
+    let agentName = claim.binding.agentName;
 
+    try {
       await this.options.showProgress?.({
         channelId: claim.binding.channelId,
         threadTs: claim.binding.threadTs,
@@ -159,6 +192,19 @@ export class SlackThreadRouter {
       });
       this.options.store.posted(claim);
     } catch (error) {
+      // Nothing ran: keep the input and wait for the backend instead of blocking.
+      if (error instanceof TurnDeferredError && agentName !== null) {
+        this.options.store.wait(claim, new Date().toISOString());
+        await this.options.showProgress?.({
+          channelId: claim.binding.channelId,
+          threadTs: claim.binding.threadTs,
+          agentName,
+          waiting: true,
+        });
+
+        return;
+      }
+
       const message = error instanceof Error ? error.message : String(error);
       this.options.store.block(claim, message);
       const binding = this.options.store.get(claim.binding);
@@ -178,7 +224,7 @@ export class SlackThreadRouter {
       return `Slack thread ${binding.id} blocked: ${binding.issue}`;
     }
 
-    if (binding.state !== "idle") {
+    if (binding.state !== "idle" && binding.state !== "waiting") {
       return `Slack thread ${binding.id} uncertain ${binding.state} turn; manual reconciliation required`;
     }
 

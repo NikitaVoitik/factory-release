@@ -16,13 +16,16 @@ export class SlackTurnStatus {
     channelId: string;
     threadTs: string;
     agentName: string | null;
+    waiting?: boolean;
   }): Promise<void> {
     const key = JSON.stringify([progress.channelId, progress.threadTs]);
 
     const text =
       progress.agentName === null
         ? "⏳ Choosing an agent…"
-        : `⏳ **${progress.agentName}** is working…`;
+        : progress.waiting
+          ? `⏳ **${progress.agentName}** is waiting for the QA slot: another QA run is in progress. This turn starts when it finishes.`
+          : `⏳ **${progress.agentName}** is working…`;
 
     const existing = this.pending.get(key);
 

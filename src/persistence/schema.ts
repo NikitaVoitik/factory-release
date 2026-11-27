@@ -68,10 +68,13 @@ export const slackThreads = sqliteTable(
     agentName: text("agent_name"),
     sessionRef: text("session_ref"),
     incorporatedTs: text("incorporated_ts"),
-    state: text({ enum: ["idle", "selecting", "executing", "posting", "blocked"] }).notNull(),
+    state: text({
+      enum: ["idle", "selecting", "executing", "waiting", "posting", "blocked"],
+    }).notNull(),
     claimId: text("claim_id"),
     capturedTs: text("captured_ts"),
     issue: text(),
+    waitingSince: text("waiting_since"),
   },
   (table) => [
     uniqueIndex("unique_slack_thread").on(table.workspaceId, table.channelId, table.threadTs),
