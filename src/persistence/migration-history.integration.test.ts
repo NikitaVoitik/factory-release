@@ -131,6 +131,23 @@ describe("migration history reconciliation", () => {
           expect(client.prepare("SELECT text FROM slack_messages").all()).toEqual(
             history === "Slack" ? [{ text: "saved message" }] : [],
           );
+          // Rebuilding slack_threads for the waiting state keeps every binding.
+          expect(
+            client
+              .prepare("SELECT id, state, initial_text, waiting_since FROM slack_threads")
+              .all(),
+          ).toEqual(
+            history === "Slack"
+              ? [
+                  {
+                    id: "saved-thread",
+                    state: "idle",
+                    initial_text: "saved message",
+                    waiting_since: null,
+                  },
+                ]
+              : [],
+          );
           expect(client.pragma("foreign_key_check")).toEqual([]);
           expect(client.pragma("foreign_keys", { simple: true })).toBe(1);
           expect(
@@ -148,6 +165,7 @@ describe("migration history reconciliation", () => {
             { version: 30, filename: "030_qa_idle_stop.sql" },
             { version: 31, filename: "031_product_landing_repository.sql" },
             { version: 32, filename: "032_drop_task_complexity.sql" },
+            { version: 33, filename: "033_slack_qa_slot_wait.sql" },
           ]);
 
           const newTimestamp: unknown = expect.any(String);

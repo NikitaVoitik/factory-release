@@ -235,3 +235,25 @@ it("keeps placeholders separate by channel and thread, and delegates replies wit
     });
   });
 });
+
+it("turns the working placeholder into a waiting notice, back to working, then into the reply", async () => {
+  await withSlack(async (client, requests) => {
+    const status = new SlackTurnStatus({ client });
+    await status.showProgress({ ...thread, agentName: "qa" });
+    await status.showProgress({ ...thread, agentName: "qa", waiting: true });
+    await status.showProgress({ ...thread, agentName: "qa" });
+    await status.postReply({ ...thread, text: "Final answer" });
+    expect(requests.map(({ method, fields }) => [method, fields.ts, fields.markdown_text])).toEqual(
+      [
+        ["/chat.postMessage", undefined, "⏳ **qa** is working…"],
+        [
+          "/chat.update",
+          "1.001",
+          "⏳ **qa** is waiting for the QA slot: another QA run is in progress. This turn starts when it finishes.",
+        ],
+        ["/chat.update", "1.001", "⏳ **qa** is working…"],
+        ["/chat.update", "1.001", "Final answer"],
+      ],
+    );
+  });
+});

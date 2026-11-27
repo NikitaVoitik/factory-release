@@ -36,7 +36,7 @@ import {
   type QaSessionResult,
   type QaSessionWork,
 } from "../worker/qa-session-work.ts";
-import type { TurnImage } from "../worker/agent-turn-runner.ts";
+import { TurnDeferredError, type TurnImage } from "../worker/agent-turn-runner.ts";
 import type { WorkerBootstrapMailbox } from "../worker/ssm-bootstrap.ts";
 
 export type { QaSessionWork, QaSessionResult } from "../worker/qa-session-work.ts";
@@ -58,7 +58,20 @@ export interface WarmQaCoordinatorOptions {
   readonly stateChanged?: () => void;
   readonly agentConfigRoot?: string;
   readonly idleTimeoutMs?: number;
+  /**
+   * Conversation turns waiting for this slot (Slack), oldest first. They share one
+   * first-come line with queued QA work: whichever has waited longest goes next.
+   */
+  readonly turns?: {
+    line(): readonly { readonly sourceRef: string; readonly since: string }[];
+    /** The oldest waiting turn may now take the free slot. */
+    ready(): void;
+  };
 }
+
+const SLOT_FAULT = "Warm QA slot is quarantined or its physical state is unverified";
+
+const SLOT_BUSY = "QA is running another task; this turn starts when the QA slot is free";
 
 interface LiveInvocation {
   readonly work: QaSessionWork;
@@ -480,12 +493,21 @@ export class WarmQaCoordinator implements Dispatcher {
     const attemptId = randomUUID();
     const attemptToken = createAttemptCredential();
 
+    let yielded = false;
+
     const reserved = this.sessions.transaction(() => {
       // Recheck the shared slot BEFORE touching a task queue. This transaction
       // includes the task attempt, conversation claim and physical slot lease.
       const slot = this.sessions.slot(observed.workerId);
 
       if (slot?.state !== observed.state || slot.generation !== observed.generation) {
+        return null;
+      }
+
+      // A conversation turn that has waited longer than the queued work goes first.
+      if (this.nextWaitingTurn() !== null) {
+        yielded = true;
+
         return null;
       }
 
@@ -512,6 +534,12 @@ export class WarmQaCoordinator implements Dispatcher {
 
       return { lease, request };
     });
+
+    if (yielded) {
+      this.options.turns?.ready();
+
+      return { type: "paused" };
+    }
 
     if (!reserved) {
       return this.activeWorkerCount() ? { type: "paused" } : { type: "queue_empty" };
@@ -600,7 +628,19 @@ export class WarmQaCoordinator implements Dispatcher {
     const observed = await this.preflight(true);
 
     if (!observed) {
-      throw new Error("Warm QA slot is held or its physical state is unverified");
+      // A slot another invocation holds is busy: the turn waits. A quarantined
+      // slot, or one whose physical state failed verification, needs an operator.
+      const current = this.sessions.slot(this.options.workerId);
+
+      if (!current || current.state === "quarantined") {
+        throw new Error(SLOT_FAULT);
+      }
+
+      throw new TurnDeferredError(SLOT_BUSY);
+    }
+
+    if (!this.takesFreeSlot(sourceRef, conversationId)) {
+      throw new TurnDeferredError(SLOT_BUSY);
     }
 
     const id = randomUUID();
@@ -632,6 +672,15 @@ export class WarmQaCoordinator implements Dispatcher {
         return this.conversation(conversationId, message, sourceRef, configSnapshot, images);
       }
 
+      if (
+        current &&
+        current.state !== "quarantined" &&
+        (current.generation !== observed.generation || current.state !== observed.state)
+      ) {
+        // Other work took the slot first; the rolled-back reservation ran nothing.
+        throw new TurnDeferredError(SLOT_BUSY, { cause: error });
+      }
+
       throw error;
     }
 
@@ -656,6 +705,48 @@ export class WarmQaCoordinator implements Dispatcher {
     }
 
     return { conversationId, reply: completed.reply };
+  }
+
+  /** Whether a waiting conversation turn would take the slot if it resumed now. */
+  admitsWaitingTurn(sourceRef: string): boolean {
+    const slot = this.sessions.slot(this.options.workerId);
+
+    return (
+      (slot?.state === "stopped" || slot?.state === "idle") && this.nextWaitingTurn() === sourceRef
+    );
+  }
+
+  /** The waiting turn that goes before any queued QA work, if one does. */
+  private nextWaitingTurn(): string | null {
+    const head = this.options.turns?.line()[0];
+
+    if (!head) {
+      return null;
+    }
+
+    const queued = this.options.store.getQueuedEntries().find((entry) => entry.workType === "qa");
+
+    return !queued || head.since <= queued.createdAt ? head.sourceRef : null;
+  }
+
+  /** First come, first served for a free slot, except a run's own result recording. */
+  private takesFreeSlot(sourceRef: string, conversationId: string): boolean {
+    // Recording a requested run's result follows that run. It cannot wait: the
+    // turn that requested the run is not retry-safe once QA has run.
+    if (this.sessions.latestLease(conversationId)?.kind === "structured-qa") {
+      return true;
+    }
+
+    const line = this.options.turns?.line() ?? [];
+
+    if (line.some((turn) => turn.sourceRef === sourceRef)) {
+      return this.nextWaitingTurn() === sourceRef;
+    }
+
+    return (
+      line.length === 0 &&
+      !this.options.store.getQueuedEntries().some((entry) => entry.workType === "qa")
+    );
   }
 
   private common(lease: QaSessionLease) {

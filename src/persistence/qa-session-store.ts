@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import { verifyAttemptCredential } from "../attempt-credential.ts";
 import { CONVERSATION_TEXT_BYTES } from "../payload-limits.ts";
 import { parseAgentConfigSnapshot, requireAgentInvocation } from "../worker/agent-config.ts";
@@ -83,6 +83,19 @@ export class QaSessionStore {
         .select()
         .from(qaSessionBindings)
         .where(eq(qaSessionBindings.sourceRef, sourceRef))
+        .get() ?? null
+    );
+  }
+
+  /** The conversation's most recent invocation, of either kind. */
+  latestLease(conversationId: string): QaSessionLease | null {
+    return (
+      this.database
+        .select()
+        .from(qaSessionLeases)
+        .where(eq(qaSessionLeases.conversationId, conversationId))
+        .orderBy(desc(qaSessionLeases.createdAt), desc(qaSessionLeases.generation))
+        .limit(1)
         .get() ?? null
     );
   }
@@ -206,6 +219,14 @@ export class QaSessionStore {
       if (saved) {
         this.conversations.claimForWorker(saved.id, input.id, input.credentialDigest);
       }
+
+      // Admission ends a resumed Slack turn's place in the slot's line, so work it
+      // requests (such as a QA run) is not held behind the turn itself.
+      this.database.$client
+        .prepare(
+          "UPDATE slack_threads SET waiting_since = NULL WHERE id = ? AND state = 'executing'",
+        )
+        .run(input.sourceRef);
 
       const lease = this.database
         .insert(qaSessionLeases)

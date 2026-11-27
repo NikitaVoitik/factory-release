@@ -12,7 +12,10 @@ import { promisify } from "node:util";
 import type { TestInfo } from "@playwright/test";
 import * as v from "valibot";
 import { S3SessionStore } from "../../../src/conversation/s3-session-store.ts";
-import { WarmQaCoordinator } from "../../../src/coordinator/warm-qa-coordinator.ts";
+import {
+  WarmQaCoordinator,
+  type WarmQaCoordinatorOptions,
+} from "../../../src/coordinator/warm-qa-coordinator.ts";
 import { Ec2WorkerControlPlane } from "../../../src/dispatcher/ec2-worker-control-plane.ts";
 import { openFactoryDatabase } from "../../../src/persistence/database.ts";
 import { QaSessionStore } from "../../../src/persistence/qa-session-store.ts";
@@ -45,8 +48,6 @@ const workerId = "offline-qa";
 
 const instanceId = "i-12345678";
 
-const threadId = "11111111-1111-4111-8111-111111111111";
-
 const keyArn = "arn:aws:kms:us-east-1:123456789012:key/11111111-2222-3333-4444-555555555555";
 
 const credentials = { accessKeyId: "SYNTHETIC", secretAccessKey: "SYNTHETIC" };
@@ -56,6 +57,13 @@ type Scenario = "success" | "wrong-version" | "child-crash" | "untrusted-tls" | 
 export interface OfflineWarmQaOptions {
   /** Run the supervisor in this image ID as a fresh, confined QA runner container. */
   readonly runnerImage?: string;
+  /** The native agent's final message for every turn. */
+  readonly codexReply?: string;
+  /** Hold the native agent inside its turn until `releaseTurn()`, keeping the slot busy. */
+  readonly holdTurns?: boolean;
+  /** Production wiring for conversation turns waiting on the slot. */
+  readonly turns?: WarmQaCoordinatorOptions["turns"];
+  readonly stateChanged?: () => void;
 }
 
 interface WarmQaReceipt {
@@ -166,6 +174,7 @@ async function fixture(
   const configRoot = join(root, "configs");
   const codexHome = join(root, "codex");
   const marker = join(root, "turns");
+  const gate = options.holdTurns ? join(root, "release-turns") : "";
   const confinement = options.runnerImage ? await runnerConfinement(options.runnerImage) : [];
   // The runner image has its own Node; host paths do not exist inside it.
   const interpreter = options.runnerImage ? "/usr/bin/env node" : process.execPath;
@@ -198,12 +207,19 @@ if (args[0] === "mcp" && args[1] === "list" && args[2] === "--json") {
 }
 if (args[0] !== "exec") process.exit(9);
 fs.appendFileSync(${JSON.stringify(marker)}, "turn\\n");
+const gate = ${JSON.stringify(gate)};
+const pause = new Int32Array(new SharedArrayBuffer(4));
+while (gate && !fs.existsSync(gate)) Atomics.wait(pause, 0, 0, 20);
 if (${JSON.stringify(scenario)} === "child-crash") process.exit(7);
-const session = path.join(process.env.CODEX_HOME, "sessions/2026/09/27/rollout-2026-09-27T12-00-00-${threadId}.jsonl");
-fs.mkdirSync(path.dirname(session), {recursive: true});
-if (!fs.existsSync(session)) fs.writeFileSync(session, JSON.stringify({type:"session_meta",payload:{id:"${threadId}"}}) + "\\n");
+// Continue the conversation's restored rollout, or start a new native thread.
+const sessions = path.join(process.env.CODEX_HOME, "sessions/2026/09/27");
+fs.mkdirSync(sessions, {recursive: true});
+const existing = fs.readdirSync(sessions).find((name) => name.startsWith("rollout-"));
+const session = path.join(sessions, existing ?? "rollout-2026-09-27T12-00-00-" + require("node:crypto").randomUUID() + ".jsonl");
+const thread = path.basename(session, ".jsonl").slice(-36);
+if (!existing) fs.writeFileSync(session, JSON.stringify({type:"session_meta",payload:{id:thread}}) + "\\n");
 fs.appendFileSync(session, JSON.stringify({type:"synthetic_turn"}) + "\\n");
-fs.writeFileSync(args[args.indexOf("--output-last-message") + 1], "WARM_OK");
+fs.writeFileSync(args[args.indexOf("--output-last-message") + 1], ${JSON.stringify(options.codexReply ?? "WARM_OK")});
 process.stdin.resume();
 `,
   );
@@ -483,6 +499,8 @@ else if (!["reset", "clean", "fetch", "checkout"].includes(args[2])) process.exi
     mailbox,
     agentConfigRoot: configRoot,
     idleTimeoutMs: 0,
+    turns: options.turns,
+    stateChanged: options.stateChanged,
   });
 
   cleanups.push(async () => {
@@ -494,6 +512,11 @@ else if (!["reset", "clean", "fetch", "checkout"].includes(args[2])) process.exi
 
   return {
     receipt,
+    database,
+    coordinator,
+    /** Resolves once the fake EC2 has started the worker, so the slot is held. */
+    launched: () => launched,
+    releaseTurn: () => writeFile(gate, ""),
     slot: () => sessions.slot(workerId),
     lease: () => (leaseId ? sessions.get(leaseId) : null),
     conversation: (id: string) => sessions.conversations.get(id),

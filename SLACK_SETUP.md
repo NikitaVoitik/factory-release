@@ -139,6 +139,16 @@ reply or run action. A run enters the regular task/attempt/evidence flow, attrib
 the agent conversation rather than Slack. Subsequent runs refresh the same terminal QA task;
 conversation context preserves requested checks and PR references.
 
+QA has one worker slot. When a QA turn arrives while the slot runs other QA work, the
+turn waits instead of failing: the thread shows “⏳ **qa** is waiting for the QA slot…”,
+keeps its messages (follow-ups join the same turn) and resumes when the slot frees.
+Waiting Slack turns and queued Notion/agent QA share one first-come line by the time each
+started waiting, with no time limit. A waiting turn runs nothing, so it does not hold a
+deployment drain, and it survives a coordinator restart. A turn that arrives at a
+quarantined slot, or one whose physical state fails verification, is still blocked for an
+operator. Recording the result of a QA run a conversation requested goes straight after
+that run rather than to the back of the line.
+
 Only the exact accepted attempt can produce its verdict and report link. The shared runner
 records that authoritative result in the same saved conversation before returning it to Slack;
 the model's acknowledgement cannot substitute a verdict or URL. If evidence or evidence page
@@ -171,7 +181,8 @@ Use a dedicated, allowlisted factory channel initially; unrelated unbound thread
 consume staging capacity. Receipt retention/cleanup tooling is not included.
 
 Deployment drain stops new Slack turn claims but keeps durable event admission.
-Selecting/executing/posting claims prevent readiness. Cancelling drain resumes pending turns.
+Selecting/executing/posting claims prevent readiness; waiting QA turns do not, and they
+resume after drain is cancelled or the replacement coordinator starts. Cancelling drain resumes pending turns.
 If a Slack QA turn has queued work which drain prevents launching, cancel drain and let that
 turn finish before draining again. Shutdown/restart is not an automatic recovery mechanism.
 

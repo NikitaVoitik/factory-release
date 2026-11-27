@@ -4,7 +4,7 @@ import { digestAttemptCredential } from "../attempt-credential.ts";
 import { WORKER_LAUNCH_REQUEST_SCHEMA } from "../dispatcher/local-software-process-launcher.ts";
 import { openFactoryDatabase } from "../persistence/database.ts";
 import { TaskStore } from "../persistence/task-store.ts";
-import { AgentTurnRunner, type TurnImage } from "./agent-turn-runner.ts";
+import { AgentTurnRunner, TurnDeferredError, type TurnImage } from "./agent-turn-runner.ts";
 import { QaTurnWorkflow } from "./qa-turn-workflow.ts";
 
 const runDecision = JSON.stringify({
@@ -156,39 +156,56 @@ describe("named agent text turns", () => {
     }
   });
 
-  it("does not finish a QA turn if saving its authoritative result fails", async () => {
-    const database = openFactoryDatabase(":memory:");
-    const store = new TaskStore(database);
+  // A deferral is retry-safe only before anything ran. Once QA has run, a retry
+  // would ask the conversation again and could start a duplicate QA run.
+  it.each([
+    ["fails", new Error("Checkpoint upload failed"), "Checkpoint upload failed"],
+    [
+      "finds the QA slot busy",
+      new TurnDeferredError("QA is running another task"),
+      "QA result could not be recorded: QA is running another task",
+    ],
+  ])(
+    "does not finish or retry a QA turn if saving its authoritative result %s",
+    async (_case, failure, expected) => {
+      const database = openFactoryDatabase(":memory:");
+      const store = new TaskStore(database);
 
-    const runner = new AgentTurnRunner({
-      conversations: {
-        start: async () => ({ conversationId: "qa-session", reply: runDecision }),
-        continue: async () => {
-          throw new Error("Checkpoint upload failed");
+      const runner = new AgentTurnRunner({
+        conversations: {
+          start: async () => ({ conversationId: "qa-session", reply: runDecision }),
+          continue: async () => {
+            throw failure;
+          },
         },
-      },
-      qa: new QaTurnWorkflow(store),
-      wake: () => {
-        const work = store.reserveNextWorkOrder("qa-attempt", digestAttemptCredential("token"));
+        qa: new QaTurnWorkflow(store),
+        wake: () => {
+          const work = store.reserveNextWorkOrder("qa-attempt", digestAttemptCredential("token"));
 
-        if (!work) {
-          throw new Error("QA was not queued");
-        }
+          if (!work) {
+            throw new Error("QA was not queued");
+          }
 
-        store.failAttempt(work.claim.taskId, work.attemptId, "qa");
-        runner.notifyProgress();
-      },
-    });
+          store.failAttempt(work.claim.taskId, work.attemptId, "qa");
+          runner.notifyProgress();
+        },
+      });
 
-    try {
-      await expect(
-        runner.executeTurn({ agentName: "qa", sessionRef: null, message: "Run QA" }),
-      ).rejects.toThrow("Checkpoint upload failed");
-    } finally {
-      runner.stop();
-      database.$client.close();
-    }
-  });
+      try {
+        const settled = runner.executeTurn({
+          agentName: "qa",
+          sessionRef: null,
+          message: "Run QA",
+        });
+
+        await expect(settled).rejects.toThrow(expected);
+        await expect(settled).rejects.not.toBeInstanceOf(TurnDeferredError);
+      } finally {
+        runner.stop();
+        database.$client.close();
+      }
+    },
+  );
 
   it("passes images only to a backend that accepts them and tells other agents they were dropped", async () => {
     const image = { name: "screen.png", bytes: Buffer.from("png") };

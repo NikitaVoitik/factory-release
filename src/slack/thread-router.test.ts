@@ -14,6 +14,7 @@ import {
   type ExecuteTurnInput,
   type SlackThreadIssue,
 } from "./thread-router.ts";
+import { TurnDeferredError } from "../worker/agent-turn-runner.ts";
 
 // Failure inventory: lost selection/execution/post claims must never replay; execution
 // failure must not incorporate input; post failure must not undo saved execution;
@@ -902,5 +903,208 @@ describe("durable Slack thread routing", () => {
     ]);
     expect(selections).toHaveLength(2);
     instance.stop();
+  });
+});
+
+// Failure inventory for turns the QA slot cannot take yet: a deferral must not
+// block the thread or consume input; a waiting turn must not resume while the
+// slot owner refuses it, run concurrently with another waiter, resume from a
+// stopped router, hold the shared line while stopped, or count as active work.
+describe("Slack turns waiting for the QA slot", () => {
+  function waitingRouter(
+    database: FactoryDatabase,
+    admits: (sourceRef: string) => boolean,
+    overrides: Partial<ConstructorParameters<typeof SlackThreadRouter>[0]> = {},
+  ) {
+    const progress: { threadTs: string; agentName: string | null; waiting: boolean }[] = [];
+    const blocked: SlackThreadIssue[] = [];
+    let waiting = deferred<void>();
+
+    const routed = router(database, {
+      executeTurn: async () => {
+        throw new TurnDeferredError("QA is running another task");
+      },
+      showProgress: async ({ threadTs, agentName, waiting: isWaiting = false }) => {
+        progress.push({ threadTs, agentName, waiting: isWaiting });
+
+        if (isWaiting) {
+          waiting.resolve();
+        }
+      },
+      onBlocked: (issue) => blocked.push(issue),
+      resumable: (binding) => admits(binding.id),
+      ...overrides,
+    });
+
+    return {
+      ...routed,
+      progress,
+      blocked,
+      waited: async () => {
+        await waiting.promise;
+        waiting = deferred<void>();
+      },
+    };
+  }
+
+  it("parks a deferred turn durably, keeps follow-ups, and resumes it once when the slot admits it", async () => {
+    const { database } = fixture();
+    let admit = false;
+    const calls: ExecuteTurnInput[] = [];
+
+    const { instance, store, selections, replies, progress, blocked, waited } = waitingRouter(
+      database,
+      () => admit,
+      {
+        executeTurn: async (input) => {
+          calls.push(input);
+
+          if (calls.length === 1) {
+            throw new TurnDeferredError("QA is running another task");
+          }
+
+          return { sessionRef: "qa-session", reply: "answered" };
+        },
+      },
+    );
+
+    instance.accept(message());
+    instance.start();
+    await waited();
+    const parked = store.get(message());
+    expect(parked).toMatchObject({
+      state: "waiting",
+      agentName: "jev",
+      claimId: null,
+      capturedTs: null,
+      issue: null,
+      sessionRef: null,
+      incorporatedTs: null,
+    });
+    expect(parked?.waitingSince).toMatch(/^\d{4}-\d{2}-\d{2}T/u);
+    expect(store.activeTurns()).toBe(0);
+    expect(instance.qaLine()).toEqual([{ sourceRef: parked?.id, since: parked?.waitingSince }]);
+
+    // A follow-up while the slot refuses the turn joins it instead of starting another.
+    instance.accept(message("100.000002"));
+    instance.wake();
+    await instance.drain();
+    expect(calls).toHaveLength(1);
+    expect(store.get(message())?.state).toBe("waiting");
+
+    admit = true;
+    instance.wake();
+    await instance.drain();
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.messages.map(({ ts }) => ts)).toEqual(["100.000001", "100.000002"]);
+    expect(calls[1]).toMatchObject({ agentName: "jev", sessionRef: null, seenTs: null });
+    expect(selections).toEqual([["100.000001"]]);
+    expect(replies).toEqual(["answered"]);
+    expect(blocked).toEqual([]);
+    expect(progress.map(({ agentName, waiting }) => [agentName, waiting])).toEqual([
+      [null, false],
+      ["jev", false],
+      ["jev", true],
+      ["jev", false],
+    ]);
+    expect(store.get(message())).toMatchObject({
+      state: "idle",
+      waitingSince: null,
+      sessionRef: "qa-session",
+      incorporatedTs: "100.000002",
+    });
+    expect(instance.qaLine()).toEqual([]);
+    instance.stop();
+  });
+
+  it("does not resume or hold the line from a stopped router, and a replacement resumes from SQLite", async () => {
+    const { database, open } = fixture();
+
+    const first = waitingRouter(database, () => true, {
+      executeTurn: async (input) => {
+        first.calls.push(input);
+
+        throw new TurnDeferredError("QA is running another task");
+      },
+    });
+
+    first.instance.accept(message());
+    first.instance.start();
+    await first.waited();
+    first.instance.stop();
+    await first.instance.drain();
+    expect(first.instance.qaLine()).toEqual([]);
+    first.instance.wake();
+    first.instance.accept(message("100.000002"));
+    await first.instance.drain();
+    expect(first.calls).toHaveLength(1);
+
+    const second = router(open(), { resumable: () => true });
+    second.instance.start();
+    await second.instance.drain();
+    expect(second.calls.map((call) => call.messages.map(({ ts }) => ts))).toEqual([
+      ["100.000001", "100.000002"],
+    ]);
+    expect(second.selections).toEqual([]);
+    expect(second.replies).toEqual(["done"]);
+    expect(second.store.get(message())).toMatchObject({ state: "idle", waitingSince: null });
+    second.instance.stop();
+  });
+
+  it("resumes only the head of the line and keeps a resumed turn at the head until it finishes", async () => {
+    const { database } = fixture();
+    const other = message("200.000001", { threadTs: "200.000001", initialMention: true });
+    const entered = deferred<void>();
+    const release = deferred<{ sessionRef: string; reply: string }>();
+    let open = false;
+    const order: string[] = [];
+
+    const routed = waitingRouter(
+      database,
+      (sourceRef) => open && routed.instance.qaLine()[0]?.sourceRef === sourceRef,
+      {
+        executeTurn: async (input) => {
+          order.push(input.messages[0]?.threadTs ?? "");
+
+          if (!open) {
+            throw new TurnDeferredError("QA is running another task");
+          }
+
+          if (input.messages[0]?.threadTs === "100.000001") {
+            entered.resolve();
+
+            return release.promise;
+          }
+
+          return { sessionRef: "second", reply: "second" };
+        },
+      },
+    );
+
+    routed.instance.accept(message());
+    routed.instance.start();
+    await routed.waited();
+    routed.instance.accept(other);
+    await routed.waited();
+    const [head, next] = routed.instance.qaLine();
+    expect([head?.sourceRef, next?.sourceRef]).toEqual([
+      routed.store.get(message())?.id,
+      routed.store.get(other)?.id,
+    ]);
+
+    open = true;
+    routed.instance.wake();
+    await entered.promise;
+    // The resumed head keeps its place until it finishes, so the next waiter cannot start.
+    routed.instance.wake();
+    expect(routed.instance.qaLine()[0]?.sourceRef).toBe(head?.sourceRef);
+    expect(routed.store.get(other)?.state).toBe("waiting");
+    expect(routed.store.activeTurns()).toBe(1);
+    release.resolve({ sessionRef: "first", reply: "first" });
+    await routed.instance.drain();
+    expect(order).toEqual(["100.000001", "200.000001", "100.000001", "200.000001"]);
+    expect(routed.replies).toEqual(["first", "second"]);
+    expect(routed.blocked).toEqual([]);
+    routed.instance.stop();
   });
 });

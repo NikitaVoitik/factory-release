@@ -40,6 +40,7 @@ export const MIGRATIONS = [
   { version: 30, filename: "030_qa_idle_stop.sql" },
   { version: 31, filename: "031_product_landing_repository.sql" },
   { version: 32, filename: "032_drop_task_complexity.sql" },
+  { version: 33, filename: "033_slack_qa_slot_wait.sql" },
 ] as const;
 
 export type FactoryDatabase = BetterSQLite3Database<typeof schema> & {
