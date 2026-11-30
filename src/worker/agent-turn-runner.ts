@@ -55,6 +55,17 @@ interface ConversationExecution {
 
 const TEXT = v.pipe(v.string(), v.trim(), v.nonEmpty());
 
+// Users often name repositories as "example-org/client"; tasks store the bare name.
+// Only the example-org owner is stripped; the repository allowlist still applies.
+const QA_PULL_REQUEST = v.pipe(
+  v.looseObject({ repository: v.string() }),
+  v.transform((pullRequest) => ({
+    ...pullRequest,
+    repository: pullRequest.repository.replace(/^example-org\//u, ""),
+  })),
+  PULL_REQUEST_REFERENCE_SCHEMA,
+);
+
 const QA_ACTION = v.variant("action", [
   v.strictObject({ action: v.literal("reply"), reply: TEXT, task: v.null() }),
   v.strictObject({
@@ -63,7 +74,7 @@ const QA_ACTION = v.variant("action", [
     task: v.strictObject({
       title: TEXT,
       description: TEXT,
-      pullRequests: v.array(PULL_REQUEST_REFERENCE_SCHEMA),
+      pullRequests: v.array(QA_PULL_REQUEST),
     }),
   }),
 ]);
@@ -141,6 +152,7 @@ export class AgentTurnRunner {
             'or {"action":"run","reply":null,"task":{"title":"...","description":"...","pullRequests":[]}}.',
             "A run task must retain relevant requirements from this conversation unless explicitly replaced.",
             "Do not invent PRs or branches. PR entries require repository, branch and url.",
+            'A PR repository is the bare product repository name, such as "client", not "example-org/client".',
             "An explicit check of the configured deployment can have no PRs.",
             "Never claim a QA verdict, evidence, or report link from this conversational turn.",
             "Accepted workflow results supplied by the coordinator are the only authoritative QA results.",
@@ -163,13 +175,23 @@ export class AgentTurnRunner {
       return { sessionRef: result.conversationId, reply: result.reply };
     }
 
-    let action: v.InferOutput<typeof QA_ACTION>;
+    let decoded: unknown;
 
     try {
-      action = v.parse(QA_ACTION, JSON.parse(result.reply));
+      decoded = JSON.parse(result.reply);
     } catch {
-      throw new Error("Agent returned an invalid QA turn action");
+      throw new Error("Agent returned an invalid QA turn action (not JSON)");
     }
+
+    const parsed = v.safeParse(QA_ACTION, decoded);
+
+    if (!parsed.success) {
+      // Name only the rejected field: the issue is persisted and posted to Slack.
+      const at = v.getDotPath(parsed.issues[0]) ?? "root";
+      throw new Error(`Agent returned an invalid QA turn action (${at})`);
+    }
+
+    const action = parsed.output;
 
     if (action.action === "reply") {
       return {
