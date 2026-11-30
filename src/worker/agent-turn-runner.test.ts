@@ -17,6 +17,13 @@ const runDecision = JSON.stringify({
   },
 });
 
+const runWith = (pullRequest: Record<string, string>) =>
+  JSON.stringify({
+    action: "run",
+    reply: null,
+    task: { title: "Check", description: "Check it", pullRequests: [pullRequest] },
+  });
+
 describe("named agent text turns", () => {
   it("lets QA clarify without a task, then executes through regular QA and saves the result in the same conversation", async () => {
     const database = openFactoryDatabase(":memory:");
@@ -122,17 +129,95 @@ describe("named agent text turns", () => {
     ).rejects.toThrow("QA execution requires the regular QA workflow");
   });
 
+  // ECM-3281: a user wrote "repo: example-org/client" and the agent copied it.
+  it("admits a run whose PR repository carries the example-org owner, as the bare repository", async () => {
+    const database = openFactoryDatabase(":memory:");
+    const store = new TaskStore(database);
+    const admitted: unknown[] = [];
+
+    const runner = new AgentTurnRunner({
+      conversations: {
+        start: async () => ({
+          conversationId: "qa-session",
+          reply: JSON.stringify({
+            action: "run",
+            reply: null,
+            task: {
+              title: "QA ECM-3281 on staging",
+              description: "Verify the credit states",
+              pullRequests: [
+                {
+                  repository: "example-org/client",
+                  branch: "fix/credit-status-raw-balance",
+                  url: "https://github.com/example-org/client/pull/2019",
+                },
+              ],
+            },
+          }),
+        }),
+        continue: async (id) => ({ conversationId: id, reply: "Recorded" }),
+      },
+      qa: new QaTurnWorkflow(store),
+      wake: () => {
+        const work = store.reserveNextWorkOrder("qa-attempt", digestAttemptCredential("token"));
+
+        if (!work) {
+          throw new Error("QA was not queued");
+        }
+
+        admitted.push(...work.task.pullRequests);
+        store.failAttempt(work.claim.taskId, work.attemptId, "qa");
+        runner.notifyProgress();
+      },
+    });
+
+    try {
+      await runner.executeTurn({ agentName: "qa", sessionRef: null, message: "QA client#2019" });
+
+      expect(admitted).toEqual([
+        expect.objectContaining({
+          repository: "client",
+          branch: "fix/credit-status-raw-balance",
+          url: "https://github.com/example-org/client/pull/2019",
+        }),
+      ]);
+    } finally {
+      runner.stop();
+      database.$client.close();
+    }
+  });
+
   it.each([
-    "not JSON",
-    JSON.stringify({ action: "reply", reply: "Passed", task: { title: "unexpected" } }),
-    JSON.stringify({ action: "run", reply: "Passed", task: null }),
-    JSON.stringify({ action: "reply", reply: " ", task: null }),
-    JSON.stringify({
-      action: "run",
-      reply: null,
-      task: { title: "Check", description: " ", pullRequests: [] },
-    }),
-  ])("rejects malformed or contradictory QA actions before admission: %s", async (reply) => {
+    ["not JSON", "not JSON"],
+    [JSON.stringify({ action: "reply", reply: "Passed", task: { title: "unexpected" } }), "task"],
+    [JSON.stringify({ action: "run", reply: "Passed", task: null }), "reply"],
+    [JSON.stringify({ action: "reply", reply: " ", task: null }), "reply"],
+    [
+      JSON.stringify({
+        action: "run",
+        reply: null,
+        task: { title: "Check", description: " ", pullRequests: [] },
+      }),
+      "task.description",
+    ],
+    // The owner prefix never widens the repository allowlist or its owner.
+    [
+      runWith({
+        repository: "example-org/unknown",
+        branch: "main",
+        url: "https://github.com/example-org/unknown/pull/1",
+      }),
+      "task.pullRequests.0.repository",
+    ],
+    [
+      runWith({
+        repository: "other-org/client",
+        branch: "main",
+        url: "https://github.com/example-org/client/pull/1",
+      }),
+      "task.pullRequests.0.repository",
+    ],
+  ])("rejects malformed or contradictory QA actions before admission: %s", async (reply, at) => {
     const database = openFactoryDatabase(":memory:");
     const store = new TaskStore(database);
 
@@ -149,7 +234,7 @@ describe("named agent text turns", () => {
     try {
       await expect(
         runner.executeTurn({ agentName: "qa", sessionRef: null, message: "Check checkout" }),
-      ).rejects.toThrow("invalid QA turn action");
+      ).rejects.toThrow(`Agent returned an invalid QA turn action (${at})`);
       expect(store.getQueuedEntries()).toEqual([]);
     } finally {
       database.$client.close();
