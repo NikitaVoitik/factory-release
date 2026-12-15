@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { appOrigin, cookieOptions, sessionToken, SESSION_COOKIE } from "@/server/auth";
+import { operatorEmailDomain } from "@/server/organization";
 
 export async function GET() {
   const origin = new URL(appOrigin()),
@@ -16,7 +17,7 @@ export async function GET() {
   const response = NextResponse.redirect(origin);
   response.cookies.set(
     SESSION_COOKIE,
-    await sessionToken("preview@example.com", "Nikita", "local-preview"),
+    await sessionToken(`preview@${operatorEmailDomain()}`, "Preview operator", "local-preview"),
     { ...cookieOptions(), maxAge: 3600 },
   );
 

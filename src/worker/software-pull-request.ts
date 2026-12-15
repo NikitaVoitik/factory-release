@@ -2,6 +2,7 @@ import * as v from "valibot";
 import type { Task } from "../task.ts";
 import type { OutputCommandRunner } from "./command-runner.ts";
 import { normalizePullRequestUrl, pullRequestUrlMatchesRepository } from "../tasks/repositories.ts";
+import { githubOrganization } from "../organization-settings.ts";
 
 const PR = v.object({
   html_url: v.string(),
@@ -26,7 +27,7 @@ export async function verifySoftwarePullRequest(
 
   const output = await runner.read(
     "gh",
-    ["api", `repos/example-org/${target.repository}/pulls/${number}`],
+    ["api", `repos/${githubOrganization()}/${target.repository}/pulls/${number}`],
     "",
   );
 
@@ -38,8 +39,8 @@ export async function verifySoftwarePullRequest(
     !pullRequestUrlMatchesRepository(target.repository, parsed.output.html_url) ||
     normalizePullRequestUrl(target.repository, parsed.output.html_url) !== url ||
     parsed.output.head.ref !== target.branch ||
-    parsed.output.head.repo?.full_name !== `example-org/${target.repository}` ||
-    parsed.output.base.repo.full_name !== `example-org/${target.repository}`
+    parsed.output.head.repo?.full_name !== `${githubOrganization()}/${target.repository}` ||
+    parsed.output.base.repo.full_name !== `${githubOrganization()}/${target.repository}`
   ) {
     throw new Error(
       `Published PR is not verifiable as open on the task repository and branch: ${target.url}`,

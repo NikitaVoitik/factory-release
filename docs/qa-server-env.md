@@ -14,7 +14,7 @@ credential publisher with an explicit private file path:
 
 ```sh
 python3 tools/factory_credentials.py publish \
-  --account-id 123456789012 --region us-east-2 --profile product \
+  --account-id 123456789012 --region us-east-2 --profile "$AWS_PROFILE" \
   --object qa-env/server.env --source /absolute/private/path/server.env
 ```
 

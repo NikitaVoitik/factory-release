@@ -34,7 +34,7 @@ under /etc/factory-private/qa-env (root:root0700). It is never sourced, merged i
 the worker environment, or copied into a checkout. Worker --qa-envs also installs
 the already-downloaded github/token there as github-packages.token (root:root0600;
 needs read:packages) for the root QA app helper's per-run npm auth to private
-@example-org GitHub Packages; there is no extra S3 object. This protects the local
+the organization's GitHub Packages; there is no extra S3 object. This protects the local
 file; the shared EC2 role is not an isolation boundary against agents fetching S3.
 operator-env/factory.env is a backup only; runtime roles are denied that prefix.
 
@@ -90,6 +90,10 @@ GITHUB_APP_OBJECT = "coordinator/github-app.json"
 CONTROL_PANEL_KEYS = frozenset({
     "FACTORY_UI_URL", "FACTORY_UI_GOOGLE_CLIENT_ID", "FACTORY_UI_GOOGLE_CLIENT_SECRET",
     "FACTORY_UI_SESSION_SECRET", "FACTORY_API_ORIGIN", "FACTORY_CONTROL_PLANE_TOKEN",
+})
+# Optional: the organization settings in docs/configuration.md.
+CONTROL_PANEL_OPTIONAL_KEYS = frozenset({
+    "FACTORY_UI_DEMO", "FACTORY_GITHUB_ORGANIZATION", "FACTORY_OPERATOR_EMAIL_DOMAIN",
 })
 # The panel runs on the coordinator host and reaches the control plane over loopback.
 CONTROL_PANEL_API_ORIGIN = "http://127.0.0.1:3213"
@@ -272,7 +276,7 @@ def validate_control_panel(text):
         match = re.fullmatch(r"([A-Z][A-Z0-9_]*)=(" + CONTROL_PANEL_VALUE + ")", line)
         require(match is not None, "Control panel env must use KEY=value lines without quotes, spaces or indentation.")
         name, value = match.groups()
-        require(name in CONTROL_PANEL_KEYS or name == "FACTORY_UI_DEMO", "Control panel env contains an unsupported setting.")
+        require(name in CONTROL_PANEL_KEYS or name in CONTROL_PANEL_OPTIONAL_KEYS, "Control panel env contains an unsupported setting.")
         require(name not in settings, "Control panel env contains duplicate keys.")
         settings[name] = value
     require(CONTROL_PANEL_KEYS <= set(settings), "Control panel env is missing required settings.")
@@ -656,7 +660,7 @@ def download(args):
             for repository, key in zip(QA_REPOSITORIES, QA_ENV_OBJECTS):
                 install(QA_ENV_DIRECTORY / (repository + ".env"), payloads[key], 0, 0, 0o600,
                         dir_uid=0, dir_gid=0, dir_mode=0o700)
-            # Root app helper only: npm auth for private @example-org packages in app containers.
+            # Root app helper only: npm auth for the organization's private packages in app containers.
             install(QA_ENV_DIRECTORY / QA_PACKAGES_TOKEN, token.encode(), 0, 0, 0o600,
                     dir_uid=0, dir_gid=0, dir_mode=0o700)
         if qa_deployments:

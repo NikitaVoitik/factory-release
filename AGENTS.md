@@ -1,6 +1,7 @@
-# Software and QA Factory
+# Software and QA factory
 
-This repository coordinates agent-driven software implementation and cross-repository QA.
+Rules for people and coding agents who change this repository. It coordinates agent-driven
+software implementation and cross-repository QA.
 Product unit and integration tests remain next to product code.
 
 ## Working agreement

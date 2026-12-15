@@ -14,7 +14,7 @@ plane, which reads the accepted manifest and only the files it lists from the
 private evidence bucket. Images, video, text logs and JSON display inline;
 everything else (HTML snapshots, SVG, archives) downloads as an attachment. File
 responses carry `nosniff`, a sandboxing CSP and `no-referrer`, and pages and
-files are `noindex`. See [control panel](docs/control-panel.md).
+files are `noindex`. See [control panel](control-panel.md).
 
 Workers no longer produce the static `report.html` viewer. The coordinator
 still verifies one declared by a worker that has not been updated yet, and

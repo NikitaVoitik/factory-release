@@ -1,17 +1,17 @@
 name: Acceptance
 
+# Runs the Playwright smoke suite against a deployed product. It needs the repository
+# variables QA_WEB_URL and QA_API_URL, so it only runs when started by hand.
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "17 6 * * *"
 
 jobs:
   smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      QA_WEB_URL: ${{ vars.PRODUCT_WEB_URL }}
-      QA_API_URL: ${{ vars.PRODUCT_API_URL }}
+      QA_WEB_URL: ${{ vars.QA_WEB_URL }}
+      QA_API_URL: ${{ vars.QA_API_URL }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -23,7 +23,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm exec playwright install --with-deps chromium
-      - run: pnpm test:smoke
+      - run: pnpm test:e2e:smoke
       - name: Upload Playwright evidence
         if: always()
         uses: actions/upload-artifact@v4

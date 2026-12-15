@@ -6,10 +6,9 @@ import { isAbsolute } from "node:path";
 import { jwtVerify, SignJWT } from "jose";
 import * as v from "valibot";
 import { sessionKey } from "./auth";
+import { githubOrganization } from "./organization";
 
 const api = "https://api.github.com";
-
-const organization = "example-org";
 
 export const GITHUB_FLOW_COOKIE = "factory-github-flow";
 
@@ -61,7 +60,11 @@ const repositoryPageSchema = v.object({
   total_count: v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(10_000)),
   repositories: v.array(
     v.object({
-      full_name: v.pipe(v.string(), v.regex(/^example-org\/[A-Za-z0-9_.-]+$/iu)),
+      full_name: v.pipe(
+        v.string(),
+        v.regex(/^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/u),
+        v.check((name) => name.toLowerCase().startsWith(`${githubOrganization().toLowerCase()}/`)),
+      ),
     }),
   ),
 });
@@ -162,7 +165,7 @@ export async function loadGitHubConnection(): Promise<GitHubConnection> {
       installUrl: `https://github.com/apps/${app.slug}/installations/new`,
     };
 
-    const response = await githubRequest(`/orgs/${organization}/installation`, appToken);
+    const response = await githubRequest(`/orgs/${githubOrganization()}/installation`, appToken);
 
     if (response.status === 404) {
       return { status: "not-installed", ...details };
@@ -172,7 +175,7 @@ export async function loadGitHubConnection(): Promise<GitHubConnection> {
 
     if (
       installation.app_id !== app.id ||
-      installation.account.login.toLowerCase() !== organization
+      installation.account.login.toLowerCase() !== githubOrganization().toLowerCase()
     ) {
       throw new Error("GitHub installation identity mismatch");
     }
@@ -180,7 +183,7 @@ export async function loadGitHubConnection(): Promise<GitHubConnection> {
     const installed = {
       ...details,
       installationId: installation.id,
-      manageUrl: `https://github.com/organizations/${organization}/settings/installations/${installation.id}`,
+      manageUrl: `https://github.com/organizations/${githubOrganization()}/settings/installations/${installation.id}`,
     };
 
     if (installation.suspended_at) {

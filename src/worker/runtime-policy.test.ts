@@ -32,7 +32,9 @@ describe("ProductRuntimePolicy", () => {
     [{ client: "local", backend: "staging" } as const, undefined],
     [{ client: "staging", backend: "staging" } as const, undefined],
   ])("publishes local signaling only beside the local backend", (selection, signaling) => {
-    expect(new ProductRuntimePolicy(configuration()).resolve(selection).signaling).toEqual(signaling);
+    expect(new ProductRuntimePolicy(configuration()).resolve(selection).signaling).toEqual(
+      signaling,
+    );
   });
 
   it("builds the standard URL policy without process commands", () => {

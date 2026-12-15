@@ -38,8 +38,8 @@ export function GitHubConnectionCard(props: { connection: GitHubConnection; fail
       <CardContent className="space-y-3 text-sm">
         <p>Every workspace user can connect GitHub for Factory.</p>
         <p className="text-muted-foreground">
-          One shared example-org connection. GitHub controls who can install or configure the app. PR
-          publishing is unchanged in this release.
+          One shared organization connection. GitHub controls who can install or configure the app.
+          PR publishing is unchanged in this release.
         </p>
         {props.failed && (
           <p role="alert" className="text-destructive">
@@ -54,7 +54,9 @@ export function GitHubConnectionCard(props: { connection: GitHubConnection; fail
             GitHub status is unavailable. Check server configuration or refresh to retry.
           </p>
         )}
-        {connection.status === "not-installed" && <p>Install {connection.name} in example-org.</p>}
+        {connection.status === "not-installed" && (
+          <p>Install {connection.name} in the GitHub organization.</p>
+        )}
         {connection.status === "suspended" && <p>{connection.name} is suspended on GitHub.</p>}
         {connection.status === "connected" && (
           <>

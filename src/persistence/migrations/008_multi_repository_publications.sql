@@ -23,10 +23,20 @@ INSERT INTO pull_requests (task_id, kind, repository, branch, url, created_at)
 SELECT
   id,
   'reference',
+  -- The repository is the second path segment of https://github.com/<owner>/<repository>/pull/<n>.
   substr(
-    pull_request_url,
-    length('https://github.com/example-org/') + 1,
-    instr(substr(pull_request_url, length('https://github.com/example-org/') + 1), '/') - 1
+    substr(
+      substr(pull_request_url, length('https://github.com/') + 1),
+      instr(substr(pull_request_url, length('https://github.com/') + 1), '/') + 1
+    ),
+    1,
+    instr(
+      substr(
+        substr(pull_request_url, length('https://github.com/') + 1),
+        instr(substr(pull_request_url, length('https://github.com/') + 1), '/') + 1
+      ),
+      '/'
+    ) - 1
   ),
   pull_request_branch,
   pull_request_url,

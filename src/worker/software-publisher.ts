@@ -11,6 +11,7 @@ import {
   type SoftwareTarget,
 } from "./software-target.ts";
 import { verifySoftwarePullRequest } from "./software-pull-request.ts";
+import { githubOrganization } from "../organization-settings.ts";
 
 export interface SoftwarePublication {
   readonly repository: SoftwareRepositoryName;
@@ -90,7 +91,7 @@ export class GitHubSoftwarePublisher implements SoftwarePublisher {
 
     const repositoryName = await this.repositoryName(repository.path);
 
-    if (repositoryName !== `example-org/${changed.name}`) {
+    if (repositoryName !== `${githubOrganization()}/${changed.name}`) {
       throw new Error(`Publication repository does not match task target: ${changed.name}`);
     }
 

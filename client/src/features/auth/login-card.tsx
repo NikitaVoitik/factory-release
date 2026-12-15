@@ -30,7 +30,7 @@ export function LoginCard(props: { configured: boolean; error?: string }) {
         </span>
         Factory
         <span className="font-sans font-normal tracking-normal text-muted-foreground normal-case">
-          · product
+          · control panel
         </span>
       </div>
       <Card className="w-full max-w-sm">
@@ -51,7 +51,7 @@ export function LoginCard(props: { configured: boolean; error?: string }) {
               <AlertDescription className="text-current/80">
                 {props.error === "configuration"
                   ? "Google sign-in needs to be configured before this console can be used."
-                  : "Access is limited to verified example.com Google Workspace accounts. Please choose your work account."}
+                  : "Access is limited to verified Google Workspace accounts on the configured domain. Please choose your work account."}
               </AlertDescription>
             </Alert>
           )}
@@ -78,7 +78,7 @@ export function LoginCard(props: { configured: boolean; error?: string }) {
         </CardContent>
         <CardFooter className="justify-center gap-2 text-muted-foreground">
           <ShieldCheck className="size-3.5" />
-          For the example.com team
+          For the configured workspace
         </CardFooter>
       </Card>
       <p className="text-xs text-muted-foreground">Your agents. Their work. All in view.</p>

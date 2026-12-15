@@ -79,7 +79,7 @@ Publish using the existing Mac credential tool:
 
 ```sh
 python3 tools/factory_credentials.py publish \
-  --account-id 123456789012 --region us-east-2 --profile product \
+  --account-id 123456789012 --region us-east-2 --profile "$AWS_PROFILE" \
   --object worker/deployments.json \
   --source /absolute/private/path/deployments.json
 ```

@@ -16,7 +16,13 @@ describe("GhPullRequestBranchSource", () => {
     expect(runner.calls).toEqual([
       {
         executable: "gh",
-        args: ["pr", "view", "https://github.com/example-org/client/pull/42", "--json", "headRefName"],
+        args: [
+          "pr",
+          "view",
+          "https://github.com/example-org/client/pull/42",
+          "--json",
+          "headRefName",
+        ],
         input: "",
       },
     ]);

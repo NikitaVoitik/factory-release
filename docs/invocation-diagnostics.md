@@ -7,8 +7,8 @@ before disk persistence. These are not public QA evidence or an alternative verd
 
 ## Storage and access
 
-- Reuse `FACTORY_AGENT_SESSION_BUCKET` and `FACTORY_AGENT_SESSION_REGION`, normally the private
-  `example-factory-sessions` bucket. No new bucket or credential configuration is required.
+- Reuse `FACTORY_AGENT_SESSION_BUCKET` and `FACTORY_AGENT_SESSION_REGION`, the private
+  session bucket. No new bucket or credential configuration is required.
 - Objects are immutable JSON bundles under `agent-invocations/<invocation UUID>.json`.
 - References use the logical storage name `agent-session` plus key and digest. Resolve the
   bucket/region from session configuration; do not treat a public artifact as storage configuration.

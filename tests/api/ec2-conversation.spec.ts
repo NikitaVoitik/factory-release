@@ -6,7 +6,7 @@ test("a disposable EC2 worker restores and completes one synthetic turn @aws", a
 }, testInfo) => {
   test.skip(
     process.env.FACTORY_EC2_CONVERSATION_SMOKE !== "1",
-    "Requires explicit AWS opt-in, product profile, and temporary EC2 resources",
+    "Requires explicit AWS opt-in, an AWS profile, and temporary EC2 resources",
   );
   test.setTimeout(60 * 60_000);
 

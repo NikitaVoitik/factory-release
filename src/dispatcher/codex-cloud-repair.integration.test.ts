@@ -10,6 +10,13 @@ import { TaskStore } from "../persistence/task-store.ts";
 import { CodexCloudDispatcher } from "./codex-cloud-dispatcher.ts";
 import { requestQaRepairReview } from "./codex-cloud-github.ts";
 
+// The reviewer policy is a setting. These tests use one reviewer for four repositories
+// and another for the rest.
+vi.stubEnv(
+  "FACTORY_QA_REPAIR_REVIEWERS",
+  "client=NikitaVoitik,factory=NikitaVoitik,signaling=NikitaVoitik,extension=NikitaVoitik,*=example-reviewer",
+);
+
 // Owner boundary risks: historical closed/multiple refs blocking admission,
 // unchanged task PRs passing after retry, lost head lineage/CAS across restart,
 // retargeting old reservations, and duplicate submission.
@@ -496,10 +503,19 @@ test("new imported QA-repair publications use repository policy, while ordinary 
         { url: "https://github.com/example-org/signaling/pull/102", reviewer: "NikitaVoitik" },
         { url: "https://github.com/example-org/server/pull/103", reviewer: "example-reviewer" },
         { url: "https://github.com/example-org/parser/pull/104", reviewer: "example-reviewer" },
-        { url: "https://github.com/example-org/social-data-package/pull/105", reviewer: "example-reviewer" },
-        { url: "https://github.com/example-org/admin_pannel/pull/106", reviewer: "example-reviewer" },
+        {
+          url: "https://github.com/example-org/social-data-package/pull/105",
+          reviewer: "example-reviewer",
+        },
+        {
+          url: "https://github.com/example-org/admin_pannel/pull/106",
+          reviewer: "example-reviewer",
+        },
         { url: "https://github.com/example-org/lambdas/pull/107", reviewer: "example-reviewer" },
-        { url: "https://github.com/example-org/viral_scraper/pull/108", reviewer: "example-reviewer" },
+        {
+          url: "https://github.com/example-org/viral_scraper/pull/108",
+          reviewer: "example-reviewer",
+        },
       ]),
     );
     expect(await f.reviews()).toHaveLength(9);

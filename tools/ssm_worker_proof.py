@@ -603,7 +603,7 @@ class Proof:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", default="product")
+    parser.add_argument("--profile", default="default")
     parser.add_argument("--region", required=True)
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--pinned-ami", help="AMI from the reviewed read-only manifest")

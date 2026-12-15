@@ -71,8 +71,10 @@ FACTORY_UI_DEMO=0
 Secrets may contain `A-Z a-z 0-9 _ . ~ + / = -` (for example `openssl rand -hex 32`). The same
 `FACTORY_CONTROL_PLANE_TOKEN=<value>` line must be added to `coordinator/runtime.env`; the session
 secret must differ from it. In the Google OAuth web client register the redirect URI
-`https://factory.example.com/auth/callback`. Sign-in accepts only verified `example.com`
-Workspace accounts.
+`https://factory.example.com/auth/callback`. Sign-in accepts only verified Workspace
+accounts of the domain in `FACTORY_OPERATOR_EMAIL_DOMAIN` (placeholder default `example.com`).
+That setting and `FACTORY_GITHUB_ORGANIZATION` are optional keys of the control panel env and
+must match the coordinator's values; see [configuration](configuration.md).
 
 ## Operator steps
 
@@ -106,7 +108,7 @@ All signed-in workspace users share one GitHub App connection; there is no admin
 controls who can install/configure the app in `example-org`. Register the app with Setup URL
 `https://factory.example.com/auth/github/callback` as described in the [client guide](../client/README.md#shared-github-app-connection).
 
-App ID **1234567** is the configured owner's supplied ID. The private key stays on the designated
+App ID **1234567** is a placeholder for the app's real ID. The private key stays on the designated
 Mac until explicitly uploaded. Do not attach it to chat, copy it into this repository, paste it
 into shell commands, encode it into a Docker env file, or publish an image containing it.
 
@@ -209,6 +211,6 @@ sudo docker inspect -f '{{.Config.Image}}' factory-coordinator factory-control-p
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3213/control-plane/v1/snapshot  # 401
 ```
 
-Then sign in with a `example.com` Google account and confirm the overview loads live data. To
+Then sign in with a Google account of the configured domain and confirm the overview loads live data. To
 disable the panel, delete the S3 object, rerun preparation (or remove the local file) and deploy
 or restart the coordinator service.

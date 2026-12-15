@@ -133,7 +133,7 @@ test("expired sessions and identities outside the organization cannot access Fac
   page,
 }) => {
   const outsider = await new SignJWT({
-    email: "operator@example.com",
+    email: "operator@outside.example",
     name: "Outsider",
     emailVerified: true,
   })

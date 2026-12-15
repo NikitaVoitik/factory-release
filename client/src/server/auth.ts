@@ -2,6 +2,7 @@ import "server-only";
 import { cookies } from "next/headers";
 import { SignJWT, jwtVerify, createRemoteJWKSet } from "jose";
 import * as v from "valibot";
+import { isOperatorEmail, operatorEmailDomain } from "./organization";
 
 export const SESSION_COOKIE = "factory-session";
 
@@ -11,7 +12,7 @@ const issuer = "product-factory-ui";
 
 const sessionSchema = v.object({
   sub: v.string(),
-  email: v.pipe(v.string(), v.email(), v.regex(/@example\.com$/iu)),
+  email: v.pipe(v.string(), v.email(), v.check(isOperatorEmail)),
   name: v.string(),
   emailVerified: v.literal(true),
 });
@@ -125,9 +126,9 @@ export async function verifyGoogleIdentity(token: string, nonce: string) {
   const identity = v.parse(
     v.object({
       sub: v.string(),
-      email: v.pipe(v.string(), v.email(), v.regex(/@example\.com$/iu)),
+      email: v.pipe(v.string(), v.email(), v.check(isOperatorEmail)),
       email_verified: v.union([v.literal(true), v.literal("true")]),
-      hd: v.literal("example.com"),
+      hd: v.literal(operatorEmailDomain()),
       nonce: v.literal(nonce),
       name: v.optional(v.string(), "Factory operator"),
     }),

@@ -201,7 +201,11 @@ describe("DedicatedGitRepository", () => {
 
     try {
       await expect(
-        repository.prepare("task-1", "feat/deleted", "https://github.com/example-org/client/pull/654"),
+        repository.prepare(
+          "task-1",
+          "feat/deleted",
+          "https://github.com/example-org/client/pull/654",
+        ),
       ).resolves.toEqual({
         branch: "feat/deleted",
         path: directory,
@@ -270,7 +274,12 @@ describe("DedicatedGitRepository", () => {
 
   it("leaves an HTTPS GitHub origin unchanged", async () => {
     const directory = factoryRepository();
-    const commandRunner = new RecordingCommandRunner([2], "https://github.com/example-org/client.git");
+
+    const commandRunner = new RecordingCommandRunner(
+      [2],
+      "https://github.com/example-org/client.git",
+    );
+
     const repository = new DedicatedGitRepository(directory, "origin/main", commandRunner);
 
     try {
@@ -323,7 +332,13 @@ describe("ProvisionedGitRepository", () => {
       });
       expect(commandRunner.calls[0]).toEqual([
         "git",
-        ["clone", "--origin", "origin", "https://github.com/example-org/client.git", repositoryPath],
+        [
+          "clone",
+          "--origin",
+          "origin",
+          "https://github.com/example-org/client.git",
+          repositoryPath,
+        ],
         "",
       ]);
       expect(existsSync(join(repositoryPath, ".git", "product-factory-worker"))).toBe(true);

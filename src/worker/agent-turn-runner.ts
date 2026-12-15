@@ -1,6 +1,7 @@
 import * as v from "valibot";
 import { PULL_REQUEST_REFERENCE_SCHEMA, TASK_INPUT_SCHEMA } from "../tasks/task-input.ts";
 import type { QaTurnCompletion, QaTurnWorkflow } from "./qa-turn-workflow.ts";
+import { githubOrganization } from "../organization-settings.ts";
 
 /** Image bytes already checked by type; the name is display-only. */
 export interface TurnImage {
@@ -55,13 +56,15 @@ interface ConversationExecution {
 
 const TEXT = v.pipe(v.string(), v.trim(), v.nonEmpty());
 
-// Users often name repositories as "example-org/client"; tasks store the bare name.
-// Only the example-org owner is stripped; the repository allowlist still applies.
+// Users often name repositories as "<organization>/client"; tasks store the bare name.
+// Only the configured owner is stripped; the repository allowlist still applies.
 const QA_PULL_REQUEST = v.pipe(
   v.looseObject({ repository: v.string() }),
   v.transform((pullRequest) => ({
     ...pullRequest,
-    repository: pullRequest.repository.replace(/^example-org\//u, ""),
+    repository: pullRequest.repository.startsWith(`${githubOrganization()}/`)
+      ? pullRequest.repository.slice(githubOrganization().length + 1)
+      : pullRequest.repository,
   })),
   PULL_REQUEST_REFERENCE_SCHEMA,
 );
@@ -152,7 +155,7 @@ export class AgentTurnRunner {
             'or {"action":"run","reply":null,"task":{"title":"...","description":"...","pullRequests":[]}}.',
             "A run task must retain relevant requirements from this conversation unless explicitly replaced.",
             "Do not invent PRs or branches. PR entries require repository, branch and url.",
-            'A PR repository is the bare product repository name, such as "client", not "example-org/client".',
+            'A PR repository is the bare repository name, such as "client", not "owner/client".',
             "An explicit check of the configured deployment can have no PRs.",
             "Never claim a QA verdict, evidence, or report link from this conversational turn.",
             "Accepted workflow results supplied by the coordinator are the only authoritative QA results.",

@@ -40,6 +40,7 @@ import type {
 } from "./cloud-diagnostic-schema.ts";
 import { withInvocationDiagnostics } from "./invocation-diagnostic-storage.ts";
 import { AGENT_TIMEOUT_MS } from "../agent-timeout.ts";
+import { githubOrganization } from "../organization-settings.ts";
 
 const SESSION_REF =
   /^cloud:([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/iu;
@@ -447,7 +448,7 @@ function conversationPrompt(instructions: string, message: string, baseBranch?: 
     "Keep Git-backed work you want to retain on GitHub. Never save credentials or browser state.",
     ...(baseBranch
       ? [
-          `Approved repositories: ${SOFTWARE_REPOSITORIES.map((name) => `example-org/${name}`).join(", ")}.`,
+          `Approved repositories: ${SOFTWARE_REPOSITORIES.map((name) => `${githubOrganization()}/${name}`).join(", ")}.`,
           `Use ${baseBranch} as the approved source ref for new work, not as an assumed PR integration target.`,
         ]
       : []),

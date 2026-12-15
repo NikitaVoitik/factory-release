@@ -18,13 +18,13 @@ The installer selects container mode only when `--runner-image` is given.
 
 ## What runs where
 
-| Host (AL2023)                                                               | Runner container (per boot)                      |
-| --------------------------------------------------------------------------- | ------------------------------------------------ |
-| systemd unit, `run-qa-worker.py` as root (`sync`, `launch`, `teardown`)     | `run-qa-worker.py run`, then the warm supervisor |
-| Docker; root-only socket                                                    | Codex, gh, pnpm, git, Chromium, factory source   |
-| Credential sync from S3 each boot (unchanged)                               | Codex/gh auth, Playwright secrets (mounted)      |
+| Host (AL2023)                                                                 | Runner container (per boot)                      |
+| ----------------------------------------------------------------------------- | ------------------------------------------------ |
+| systemd unit, `run-qa-worker.py` as root (`sync`, `launch`, `teardown`)       | `run-qa-worker.py run`, then the warm supervisor |
+| Docker; root-only socket                                                      | Codex, gh, pnpm, git, Chromium, factory source   |
+| Credential sync from S3 each boot (unchanged)                                 | Codex/gh auth, Playwright secrets (mounted)      |
 | Root QA app helper (`product-factory-qa-apps.service`) and its app containers | Talks to the helper through its private socket   |
-| Node 22.21.1 and dotenv/valibot for the helper, **copied from the image**   |                                                  |
+| Node 22.21.1 and dotenv/valibot for the helper, **copied from the image**     |                                                  |
 | Scratch root `/var/lib/product-factory-qa/scratch`, emptied at every boot     | Same paths, bind-mounted                         |
 
 ## Boot sequence
@@ -79,16 +79,16 @@ The flags are built in one place (`confinement_options` in
 `tools/run-qa-worker.py`) and used by the service, its self-check and the E2E
 fixture.
 
-| Setting                                                               | Why                                                                                          |
-| --------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `--user UID:GID`, `--cap-drop ALL`, `no-new-privileges`               | Same nonroot identity as native; no capability in any set                                    |
+| Setting                                                                 | Why                                                                                          |
+| ----------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `--user UID:GID`, `--cap-drop ALL`, `no-new-privileges`                 | Same nonroot identity as native; no capability in any set                                    |
 | `--security-opt seccomp=/etc/product-factory-qa/qa-runner-seccomp.json` | Docker's default profile plus `clone`, `unshare`, `mount`, `umount2`, `pivot_root`, `chroot` |
-| `--security-opt apparmor=unconfined`                                  | No-op on AL2023 (no AppArmor); Ubuntu's `docker-default` denies bwrap's mounts               |
-| `--network host`                                                      | IMDSv2 with hop limit 1, loopback app ports, private coordinator name                        |
-| `--pid host`                                                          | The root app helper watches the agent's PID through host `/proc`                             |
-| `--pull never`, image by ID                                           | Exactly the installed image; nothing is fetched at boot                                      |
-| `--log-driver none`, `--ulimit core=0`                                | No container logs or core dumps on disk                                                      |
-| `--shm-size 2g`                                                       | Chromium                                                                                     |
+| `--security-opt apparmor=unconfined`                                    | No-op on AL2023 (no AppArmor); Ubuntu's `docker-default` denies bwrap's mounts               |
+| `--network host`                                                        | IMDSv2 with hop limit 1, loopback app ports, private coordinator name                        |
+| `--pid host`                                                            | The root app helper watches the agent's PID through host `/proc`                             |
+| `--pull never`, image by ID                                             | Exactly the installed image; nothing is fetched at boot                                      |
+| `--log-driver none`, `--ulimit core=0`                                  | No container logs or core dumps on disk                                                      |
+| `--shm-size 2g`                                                         | Chromium                                                                                     |
 
 Mounts (all at their host paths, so the app helper, recovery and the agent agree
 on file names): the service config, the service directory and boot state

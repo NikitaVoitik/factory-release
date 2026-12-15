@@ -10,6 +10,7 @@ import { createControlPlaneHandler } from "../src/control-plane/handler.ts";
 import type { TaskInput } from "../src/tasks/task-input.ts";
 import { digestAttemptCredential } from "../src/attempt-credential.ts";
 import { QaEvidenceFiles } from "../src/control-plane/evidence.ts";
+import { githubOrganizationUrl } from "../src/organization-settings.ts";
 
 const database = openFactoryDatabase(":memory:"),
   store = new TaskStore(database);
@@ -205,7 +206,7 @@ for (const [index, sample] of samples.entries()) {
       "reference",
       "client",
       "feature/demo-" + sample.id,
-      `https://github.com/example-org/client/pull/${sample.pr}`,
+      `${githubOrganizationUrl()}client/pull/${sample.pr}`,
       time,
     );
 

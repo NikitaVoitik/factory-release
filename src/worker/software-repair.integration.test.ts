@@ -123,7 +123,10 @@ it.each([
               ? null
               : JSON.stringify(
                   ambiguousObservation
-                    ? [{ url: pr.html_url }, { url: "https://github.com/example-org/client/pull/9" }]
+                    ? [
+                        { url: pr.html_url },
+                        { url: "https://github.com/example-org/client/pull/9" },
+                      ]
                     : existingPr
                       ? [{ url: pr.html_url }]
                       : [],

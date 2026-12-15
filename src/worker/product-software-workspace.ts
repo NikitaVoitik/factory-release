@@ -9,6 +9,7 @@ import {
   type SourceRepository,
 } from "./git-repository.ts";
 import { softwareTarget, softwareRepositoryTarget } from "./software-target.ts";
+import { githubOrganizationUrl } from "../organization-settings.ts";
 
 export interface SoftwareRepositoryBaseline {
   readonly head: string;
@@ -122,7 +123,7 @@ export function createProductSoftwareWorkspace(
     (name) =>
       new ProvisionedGitRepository(
         join(workspaceRoot, name),
-        `https://github.com/example-org/${name}.git`,
+        `${githubOrganizationUrl()}${name}.git`,
         "origin/main",
         commandRunner,
       ),

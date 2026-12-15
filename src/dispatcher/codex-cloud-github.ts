@@ -10,6 +10,7 @@ import type { LaunchRequest } from "./local-dispatcher.ts";
 import type { Task } from "../task.ts";
 import { pullRequestTitle } from "../worker/software-publisher.ts";
 import { softwareRepositoryTarget, type SoftwareTarget } from "../worker/software-target.ts";
+import { githubOrganization, qaRepairReviewer } from "../organization-settings.ts";
 
 const PR = v.object({
   html_url: v.string(),
@@ -30,14 +31,13 @@ export async function requestQaRepairReview(
   publication: { readonly repository: string; readonly url: string },
 ): Promise<void> {
   // Reviewer policy is independent of the product repository discovery allowlist.
-  const reviewer = ["client", "factory", "signaling", "extension"].includes(publication.repository)
-    ? "NikitaVoitik"
-    : "example-reviewer";
+  const reviewer = qaRepairReviewer(publication.repository);
 
   if (
-    /^https:\/\/github\.com\/example-org\/([A-Za-z0-9_.-]+)\/pull\/[1-9]\d*$/u.exec(
-      publication.url,
-    )?.[1] !== publication.repository
+    new RegExp(
+      `^https://github\\.com/${githubOrganization()}/([A-Za-z0-9_.-]+)/pull/[1-9]\\d*$`,
+      "u",
+    ).exec(publication.url)?.[1] !== publication.repository
   ) {
     throw new Error("QA repair review publication identity is invalid");
   }
@@ -131,7 +131,7 @@ async function readCloudBranchPublications(ghExecutable: string, target: Softwar
   for (const repository of SOFTWARE_REPOSITORIES) {
     const branch = softwareRepositoryTarget(target, repository).branch;
 
-    const endpoint = `repos/example-org/${repository}/pulls?state=open&head=${encodeURIComponent(`example-org:${branch}`)}&per_page=100`;
+    const endpoint = `repos/${githubOrganization()}/${repository}/pulls?state=open&head=${encodeURIComponent(`${githubOrganization()}:${branch}`)}&per_page=100`;
     // eslint-disable-next-line no-await-in-loop -- validate one repository before polling the next
     const output = await readCommand(ghExecutable, ["api", "--paginate", "--slurp", endpoint]);
     const pages = v.parse(v.array(v.array(PR)), JSON.parse(output));
@@ -140,8 +140,8 @@ async function readCloudBranchPublications(ghExecutable: string, target: Softwar
       if (
         pr.state !== "open" ||
         pr.head.ref !== branch ||
-        pr.head.repo?.full_name !== `example-org/${repository}` ||
-        pr.base.repo.full_name !== `example-org/${repository}` ||
+        pr.head.repo?.full_name !== `${githubOrganization()}/${repository}` ||
+        pr.base.repo.full_name !== `${githubOrganization()}/${repository}` ||
         !pullRequestUrlMatchesRepository(repository, pr.html_url) ||
         publications.some((publication) => publication.repository === repository)
       ) {
@@ -195,15 +195,15 @@ export async function verifiedCloudBranchHeads(
         // eslint-disable-next-line no-await-in-loop -- validate each source before admitting work
         await readCommand(ghExecutable, [
           "api",
-          `repos/example-org/${source.repository}/pulls/${number}`,
+          `repos/${githubOrganization()}/${source.repository}/pulls/${number}`,
         ]),
       ),
     );
 
     if (
       pr.head.ref !== source.branch ||
-      pr.head.repo?.full_name !== `example-org/${source.repository}` ||
-      pr.base.repo.full_name !== `example-org/${source.repository}` ||
+      pr.head.repo?.full_name !== `${githubOrganization()}/${source.repository}` ||
+      pr.base.repo.full_name !== `${githubOrganization()}/${source.repository}` ||
       pr.html_url !== source.pullRequestUrl ||
       !pr.head.sha ||
       !["open", "closed"].includes(pr.state)
@@ -287,7 +287,7 @@ async function verifiedCloudProgress(
     // eslint-disable-next-line no-await-in-loop -- prove preservation of each pinned source head
     const output = await readCommand(ghExecutable, [
       "api",
-      `repos/example-org/${head.repository}/compare/${original.headSha}...${head.headSha}`,
+      `repos/${githubOrganization()}/${head.repository}/compare/${original.headSha}...${head.headSha}`,
     ]);
 
     const comparison = v.parse(v.object({ status: v.string() }), JSON.parse(output));

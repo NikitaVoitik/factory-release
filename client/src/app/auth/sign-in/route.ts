@@ -1,6 +1,7 @@
 import { randomBytes, createHash } from "node:crypto";
 import { NextResponse } from "next/server";
 import { appOrigin, authConfigured, cookieOptions, FLOW_COOKIE, loginToken } from "@/server/auth";
+import { operatorEmailDomain } from "@/server/organization";
 
 export async function GET() {
   if (!authConfigured()) {
@@ -21,7 +22,7 @@ export async function GET() {
     nonce,
     code_challenge: createHash("sha256").update(verifier).digest("base64url"),
     code_challenge_method: "S256",
-    hd: "example.com",
+    hd: operatorEmailDomain(),
     prompt: "select_account",
   }).toString();
   const response = NextResponse.redirect(url);

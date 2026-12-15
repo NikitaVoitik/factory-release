@@ -7,6 +7,7 @@ import {
   type QaSourceRepository,
 } from "./git-repository.ts";
 import { SOFTWARE_REPOSITORIES, type SoftwareRepositoryName } from "../tasks/repositories.ts";
+import { githubOrganizationUrl } from "../organization-settings.ts";
 
 export const PRODUCT_REPOSITORIES = SOFTWARE_REPOSITORIES;
 
@@ -58,7 +59,7 @@ export function createProductWorkspaceResolver(
   const repository = (name: ProductRepository) =>
     new ProvisionedGitRepository(
       join(workspaceRoot, name),
-      `https://github.com/example-org/${name}.git`,
+      `${githubOrganizationUrl()}${name}.git`,
       "origin/main",
       commandRunner,
     );

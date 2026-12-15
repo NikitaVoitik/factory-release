@@ -1,13 +1,13 @@
 import { createPrivateKey, createSign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import * as v from "valibot";
+import { githubOrganization } from "../organization-settings.ts";
 
-// Mints a short-lived example-org installation token for Factory's Git pushes and PRs.
+// Mints a short-lived installation token, for the configured GitHub organization, for
+// Factory's Git pushes and PRs.
 // The host refresher runs this in a throwaway image-user container whose only mount is
 // the read-only app bundle, so neither the coordinator nor agent shells see the key.
 // Only the token and its expiry are written to stdout; errors print a fixed code.
-
-const organization = "example-org";
 
 const api = "https://api.github.com";
 
@@ -153,6 +153,8 @@ export async function mintInstallationToken(
   if (String(app.id) !== bundle.appId) {
     throw new GitHubAppTokenError("github-app-identity");
   }
+
+  const organization = githubOrganization().toLowerCase();
 
   const installation = await request(
     fetcher,

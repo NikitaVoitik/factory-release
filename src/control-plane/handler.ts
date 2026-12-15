@@ -14,6 +14,7 @@ import {
   type ControlDetail,
 } from "./contracts.ts";
 import { serveEvidence, type QaEvidenceFiles } from "./evidence.ts";
+import { isOperatorEmail } from "../organization-settings.ts";
 
 export interface ControlPlaneOptions {
   readonly database: FactoryDatabase;
@@ -101,7 +102,7 @@ export function createControlPlaneHandler(options: ControlPlaneOptions) {
       }
 
       const actor = v.safeParse(
-        v.pipe(v.string(), v.email(), v.regex(/@example\.com$/iu)),
+        v.pipe(v.string(), v.email(), v.check(isOperatorEmail)),
         request.headers["x-factory-actor"],
       );
 

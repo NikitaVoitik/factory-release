@@ -732,8 +732,10 @@ describe("TaskStore", () => {
     }
   });
 
+  // The owner in the URL is not checked here: it is a runtime setting the migration cannot
+  // read. Application code rejects other owners (see src/tasks/repositories.ts).
   it.each([
-    ["factory/task-1", "https://github.com/another-org/client/pull/42"],
+    ["factory/task-1", "https://github.com/example-org/not-a-repository/pull/42"],
     ["factory/task-1", "https://example.com/not-a-pull-request"],
     ["factory/task-1", null],
     [null, "https://github.com/example-org/client/pull/42"],

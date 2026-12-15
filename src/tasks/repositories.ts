@@ -1,3 +1,7 @@
+import { githubOrganization } from "../organization-settings.ts";
+
+// The product repositories Factory may work on. The same list is a CHECK constraint in
+// src/persistence/migrations, so changing it needs a migration. See docs/configuration.md.
 export const SOFTWARE_REPOSITORIES = [
   "client",
   "server",
@@ -17,7 +21,10 @@ export function pullRequestUrlMatchesRepository(
   repository: SoftwareRepositoryName,
   url: string,
 ): boolean {
-  const match = /^https:\/\/github\.com\/example-org\/([^/]+)\/pull\/[1-9]\d*\/?$/u.exec(url);
+  const match = new RegExp(
+    `^https://github\\.com/${githubOrganization()}/([^/]+)/pull/[1-9]\\d*/?$`,
+    "u",
+  ).exec(url);
 
   return match?.[1] === repository;
 }

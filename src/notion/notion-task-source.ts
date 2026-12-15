@@ -5,6 +5,7 @@ import {
 } from "../github/pull-request-branch-source.ts";
 import { TASK_INPUT_SCHEMA, type TaskInput } from "../tasks/task-input.ts";
 import { SOFTWARE_REPOSITORIES, type SoftwareRepositoryName } from "../tasks/repositories.ts";
+import { githubOrganization } from "../organization-settings.ts";
 
 const NOTION_VERSION = "2025-09-03";
 
@@ -539,14 +540,15 @@ export class NotionApiTaskSource implements NotionTaskSource {
       pages.map(async (page) => {
         const url = requiredUrl(page, "_external_object_url");
 
-        const name = /^https:\/\/github\.com\/example-org\/([\w.-]+)\/pull\/[1-9]\d*\/?$/u.exec(
-          url,
-        )?.[1];
+        const name = new RegExp(
+          `^https://github\\.com/${githubOrganization()}/([\\w.-]+)/pull/[1-9]\\d*/?$`,
+          "u",
+        ).exec(url)?.[1];
 
         const repository = SOFTWARE_REPOSITORIES.find((candidate) => candidate === name);
 
         if (!repository) {
-          throw new Error(`Unsupported product pull request URL: ${url}`);
+          throw new Error(`Unsupported pull request URL: ${url}`);
         }
 
         return {

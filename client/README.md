@@ -2,8 +2,8 @@
 
 Next.js 16 App Router console built with shadcn (`base-lyra` style on Base UI), Tailwind 4, local
 Geist and JetBrains Mono fonts, and the shared Factory Oxlint policy. Production runs the traced
-standalone build from the coordinator image on the coordinator host at https://factory.example.com
-(see the root README, "Control panel").
+standalone build from the coordinator image on the coordinator host, for example at https://factory.example.com
+(see [control panel deployment](../docs/control-panel.md)).
 
 ## Project structure
 
@@ -56,7 +56,8 @@ The console offers no unguarded worker start/stop or quarantine recovery actions
 ## Authentication and transport
 
 Google OIDC checks the ID-token signature, issuer, client audience, expiry, nonce, verified email,
-and exact Google Workspace hosted domain `example.com`. Authorization-code exchange uses PKCE and
+and the exact Google Workspace hosted domain set in `FACTORY_OPERATOR_EMAIL_DOMAIN`
+(placeholder default `example.com`). Authorization-code exchange uses PKCE and
 an expiring signed state cookie. Verified accounts receive an eight-hour signed session.
 Every server proxy request verifies the session. Mutations require the configured same origin.
 
@@ -86,13 +87,14 @@ Never put credentials in `NEXT_PUBLIC_*` variables or commit `.env` files.
 ### Shared GitHub App connection
 
 Factory has no administrator role or per-user connection ownership: all verified workspace users
-have the same connection controls. There is one shared app installation in `example-org`. GitHub still
+have the same connection controls. There is one shared app installation in the organization set in
+`FACTORY_GITHUB_ORGANIZATION` (placeholder default `example-org`). GitHub still
 enforces its own permissions for installing the app, approving requests, or changing repository
 access; Factory does not bypass those restrictions.
 
 One-time setup by someone able to register a GitHub App in the organization:
 
-1. Register an organization-owned app, for example **Factory**, with its chosen avatar.
+1. Register an organization-owned app, for example **Example Factory**, with its chosen avatar.
    Use the Factory UI origin as its homepage.
 2. Set **Setup URL** to `${FACTORY_UI_URL}/auth/github/callback`. This is an installation setup
    redirect, not a user OAuth callback. Leave **Redirect on update** off: access configuration

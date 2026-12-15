@@ -80,7 +80,8 @@ jobs:
   # Image availability is not CI approval. This job deliberately has no needs:
   # the existing container check remains the independent aggregate merge gate.
   publish:
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.repository == 'example-org/factory'
+    # Publication needs an AWS role. A repository without that variable skips this job.
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && vars.AWS_FACTORY_IMAGE_PUBLISH_ROLE_ARN != ''
     # Keep publication on the known-working runner; ubuntu-latest moved to Docker 29.
     runs-on: ubuntu-24.04
     # The image includes the QA runner's Chromium; allow for an uncached build and push.
@@ -110,13 +111,14 @@ jobs:
         with:
           role-to-assume: ${{ vars.AWS_FACTORY_IMAGE_PUBLISH_ROLE_ARN }}
           role-session-name: factory-image-${{ github.run_id }}-${{ github.run_attempt }}
-          aws-region: us-east-2
+          aws-region: ${{ vars.AWS_FACTORY_IMAGE_REGION || 'us-east-2' }}
       - name: Log in to ECR
         id: ecr-login
         uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2
       - name: Publish image and record digest
         env:
           REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          REGION: ${{ vars.AWS_FACTORY_IMAGE_REGION || 'us-east-2' }}
           REVISION: ${{ github.sha }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
@@ -126,7 +128,7 @@ jobs:
           python3 tools/publish-coordinator-image.py \
             --source-image "factory-coordinator:${REVISION}" \
             --revision "$REVISION" --registry "$REGISTRY" \
-            --tag "$tag" --region us-east-2 > "$RUNNER_TEMP/coordinator-publication.json"
+            --tag "$tag" --region "$REGION" > "$RUNNER_TEMP/coordinator-publication.json"
           python3 - "$RUNNER_TEMP/coordinator-publication.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
           import json, sys
           from pathlib import Path

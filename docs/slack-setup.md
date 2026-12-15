@@ -83,7 +83,7 @@ The coordinator also needs:
   retain only evidence processed by the existing QA artifact sanitization.
 - For QA report links, verified S3 evidence configuration and
   `FACTORY_QA_EVIDENCE_PAGE_ORIGIN` (the control panel origin; see
-  [`NOTION_QA_EVIDENCE.md`](NOTION_QA_EVIDENCE.md)). Links open the panel's public evidence
+  [`NOTION_QA_EVIDENCE.md`](notion-qa-evidence.md)). Links open the panel's public evidence
   page for that exact attempt. Report text is not automatically PII-safe. Notion credentials are
   not required for Slack delivery.
 

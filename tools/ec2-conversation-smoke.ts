@@ -22,7 +22,8 @@ import { LocalConversationRunner } from "../src/worker/local-conversation-runner
 
 const REGION = "us-east-2";
 
-const BUCKET = "example-factory-sessions";
+// The private session bucket; the same setting the coordinator uses.
+const BUCKET = process.env.FACTORY_AGENT_SESSION_BUCKET || "example-factory-sessions";
 
 const ROLE = "factory-conversation-worker";
 
@@ -148,7 +149,7 @@ function entries(value: unknown): Json[] {
 function aws(args: string[], timeout = 60_000): Promise<string> {
   return command("aws", [...args, "--region", REGION, "--output", "json"], undefined, timeout, {
     ...process.env,
-    AWS_PROFILE: process.env.AWS_PROFILE || "product",
+    AWS_PROFILE: process.env.AWS_PROFILE || "default",
     AWS_PAGER: "",
   });
 }
@@ -232,7 +233,7 @@ export async function runEc2ConversationSmoke() {
   }
 
   const previousProfile = process.env.AWS_PROFILE;
-  process.env.AWS_PROFILE = previousProfile || "product";
+  process.env.AWS_PROFILE = previousProfile || "default";
   const root = await mkdtemp(join(tmpdir(), "factory-ec2-smoke-"));
   const id = `factory-smoke-${randomUUID()}`;
 
@@ -352,7 +353,7 @@ export async function runEc2ConversationSmoke() {
       PATH: `${bin}:${process.env.PATH ?? ""}`,
       FACTORY_AGENT_CONFIG_ROOT: agents,
       FACTORY_AGENT_RUN_ROOT: join(root, "runs"),
-      AWS_PROFILE: process.env.AWS_PROFILE || "product",
+      AWS_PROFILE: process.env.AWS_PROFILE || "default",
     });
 
     const first = await runner.start("synthetic", "Remember the synthetic first turn");

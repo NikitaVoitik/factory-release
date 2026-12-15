@@ -104,7 +104,10 @@ describe("NotionApiTaskSource", () => {
     const inlineComment = {
       ...taskComment("inline-note", "Use the selected PR.", "2026-05-01T11:00:00Z"),
       rich_text: [
-        { plain_text: "Use the selected PR.", href: "https://github.com/example-org/server/pull/733" },
+        {
+          plain_text: "Use the selected PR.",
+          href: "https://github.com/example-org/server/pull/733",
+        },
       ],
       attachments: [
         {

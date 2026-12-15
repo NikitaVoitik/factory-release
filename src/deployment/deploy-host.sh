@@ -191,7 +191,7 @@ panel_configuration() {
     name="${line%%=*}"
     value="${line#*=}"
     case "$name" in
-      FACTORY_UI_URL|FACTORY_UI_GOOGLE_CLIENT_ID|FACTORY_UI_GOOGLE_CLIENT_SECRET|FACTORY_UI_SESSION_SECRET|FACTORY_API_ORIGIN|FACTORY_CONTROL_PLANE_TOKEN|FACTORY_UI_DEMO) ;;
+      FACTORY_UI_URL|FACTORY_UI_GOOGLE_CLIENT_ID|FACTORY_UI_GOOGLE_CLIENT_SECRET|FACTORY_UI_SESSION_SECRET|FACTORY_API_ORIGIN|FACTORY_CONTROL_PLANE_TOKEN|FACTORY_UI_DEMO|FACTORY_GITHUB_ORGANIZATION|FACTORY_OPERATOR_EMAIL_DOMAIN) ;;
       *) return 1 ;;
     esac
     [[ "$line" == *=* && -z "${settings[$name]+present}" && "$value" =~ ^[A-Za-z0-9_.:/+=~-]+$ ]] || return 1
@@ -231,12 +231,13 @@ github_hosts() {
     chown 1000:1000 "$hosts.tmp" && chmod 600 "$hosts.tmp" && mv -f "$hosts.tmp" "$hosts"
 }
 # With the app bundle installed, Factory publishes as the GitHub App. A throwaway
-# image-user container that mounts only the read-only bundle mints a one-hour example-org
-# installation token; the key never enters the coordinator or agent shells. There is no
+# image-user container that mounts only the read-only bundle mints a one-hour installation
+# token for FACTORY_GITHUB_ORGANIZATION (read from runtime.env; no other setting is
+# passed); the key never enters the coordinator or agent shells. There is no
 # fallback: on failure a non-installation (personal) token is removed from gh's login,
 # so pushes fail visibly instead of publishing under a person's identity.
 github_app_token() {
-  local selected output='' code=github-app-token
+  local selected output='' code=github-app-token organization=''
   [[ -e "$panel_github_file" || -L "$panel_github_file" ]] || return 0
   [[ -d "$github_dir" && ! -L "$github_dir" ]] || return 0
   exec 8>"$github_token_lock"
@@ -244,8 +245,10 @@ github_app_token() {
   selected="$(cat "$state/selected")" || selected=''
   if immutable "$selected" && [[ -f "$panel_github_file" && ! -L "$panel_github_file" &&
        "$(stat -c %u:%g:%a:%h "$panel_github_file")" == 1000:1000:400:1 ]]; then
+    organization="$(sed -n 's/^FACTORY_GITHUB_ORGANIZATION=//p' /etc/factory/runtime.env 2>/dev/null | tail -n 1)"
     output="$(docker run --rm --platform linux/amd64 --user 1000:1000 --read-only \
       --cap-drop ALL --security-opt no-new-privileges \
+      ${organization:+-e "FACTORY_GITHUB_ORGANIZATION=$organization"} \
       --mount "type=bind,source=$panel_github_file,target=/run/secrets/factory-github-app.json,readonly" \
       "$selected" node src/deployment/github-app-token.ts)" || true
   fi

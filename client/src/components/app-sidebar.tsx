@@ -48,7 +48,7 @@ export function AppSidebar(props: { user: { name: string; email: string } }) {
                 <span className="font-heading text-sm font-bold tracking-wide uppercase">
                   Factory
                 </span>
-                <span className="truncate text-muted-foreground">product workspace</span>
+                <span className="truncate text-muted-foreground">Factory workspace</span>
               </span>
             </SidebarMenuButton>
           </SidebarMenuItem>

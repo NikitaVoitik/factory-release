@@ -64,7 +64,7 @@ function Connections(props: ConnectionsProps & { snapshot: ControlSnapshot }) {
       </div>
       <SectionCard
         title="Workspace access"
-        description="Verified @example.com Google Workspace accounts can sign in and use the supported controls."
+        description="Verified Google Workspace accounts on the configured domain can sign in and use the supported controls."
         action={<ShieldCheck className="size-4 text-muted-foreground" />}
         className="max-w-2xl"
       >

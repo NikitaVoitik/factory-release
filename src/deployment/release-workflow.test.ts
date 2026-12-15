@@ -23,7 +23,7 @@ it("publishes trusted main images independently without weakening the validation
   expect(publisher).toContain('tag="${REVISION}-${RUN_ID}-${RUN_ATTEMPT}"');
   expect(publisher).toContain('--source-image "factory-coordinator:${REVISION}"');
   expect(publisher).toContain('--revision "$REVISION" --registry "$REGISTRY"');
-  expect(publisher).toContain('--tag "$tag" --region us-east-2');
+  expect(publisher).toContain('--tag "$tag" --region "$REGION"');
   expect(publisher).toContain("Published coordinator image:");
   expect(publisher).toContain("CI runs independently");
   expect(publisher).toContain("publication is not verification or deployment approval");
@@ -44,18 +44,26 @@ it("publishes trusted main images independently without weakening the validation
   const guard = publisher?.match(/^    if: (.+)$/m)?.[1];
   expect(guard).toBeDefined();
 
-  for (const [event_name, ref, repository, allowed] of [
-    ["push", "refs/heads/main", "example-org/factory", true],
-    ["workflow_dispatch", "refs/heads/main", "example-org/factory", true],
-    ["pull_request", "refs/pull/4/merge", "example-org/factory", false],
-    ["pull_request_target", "refs/heads/main", "example-org/factory", false],
-    ["push", "refs/heads/feature", "example-org/factory", false],
-    ["push", "refs/tags/main", "example-org/factory", false],
-    ["workflow_dispatch", "refs/heads/feature", "example-org/factory", false],
-    ["push", "refs/heads/main", "someone/factory", false],
-    ["workflow_dispatch", "refs/heads/main", "someone/factory", false],
-  ]) {
-    expect(runInNewContext(guard ?? "", { github: { event_name, ref, repository } })).toBe(allowed);
+  // Publication needs the repository's AWS role variable; a repository without it never publishes.
+  const role = "arn:aws:iam::123456789012:role/factory-image-publisher";
+
+  for (const [event_name, ref, configuredRole, allowed] of [
+    ["push", "refs/heads/main", role, true],
+    ["workflow_dispatch", "refs/heads/main", role, true],
+    ["pull_request", "refs/pull/4/merge", role, false],
+    ["pull_request_target", "refs/heads/main", role, false],
+    ["push", "refs/heads/feature", role, false],
+    ["push", "refs/tags/main", role, false],
+    ["workflow_dispatch", "refs/heads/feature", role, false],
+    ["push", "refs/heads/main", "", false],
+    ["workflow_dispatch", "refs/heads/main", "", false],
+  ] as const) {
+    expect(
+      runInNewContext(guard ?? "", {
+        github: { event_name, ref },
+        vars: { AWS_FACTORY_IMAGE_PUBLISH_ROLE_ARN: configuredRole },
+      }),
+    ).toBe(allowed);
   }
 
   // Validation jobs depend only on the reuse lookup, which can only skip them by

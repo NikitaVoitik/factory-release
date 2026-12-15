@@ -38,7 +38,7 @@ const IMAGES = {
 
 const LIMIT = 4 * 1024 * 1024;
 
-// These repositories install private @example-org packages from GitHub Packages.
+// These repositories install the organization's private packages from GitHub Packages.
 const PACKAGE_REPOSITORIES: ReadonlySet<Repository> = new Set([
   "server",
   "parser",

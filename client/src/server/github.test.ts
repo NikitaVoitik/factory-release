@@ -232,7 +232,9 @@ describe("shared GitHub connection", () => {
     expect(html).toContain("Connected");
     expect(html).toContain("example-org/client");
     expect(html).toContain("Contents and pull request write permissions granted.");
-    expect(html).toContain("https://github.com/organizations/example-org/settings/installations/42");
+    expect(html).toContain(
+      "https://github.com/organizations/example-org/settings/installations/42",
+    );
     expect(html).not.toContain("synthetic-installation-token");
     const auth = new Headers(fetchMock.mock.calls[0]?.[1]?.headers).get("authorization") ?? "";
 
