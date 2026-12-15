@@ -2,6 +2,7 @@
   "name": "software-factory",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "description": "Agent-driven software implementation and QA",
   "packageManager": "pnpm@11.0.0",
