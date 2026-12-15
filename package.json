@@ -9,6 +9,7 @@
     "node": ">=22.12"
   },
   "scripts": {
+    "demo": "node tools/demo.ts",
     "check": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test:coverage && pnpm --filter factory-client check",
     "factory": "node src/cli/main.ts",
     "factory:server": "node src/api/main.ts",

@@ -175,6 +175,8 @@ jobs:
       - name: Keep downloaded Chromium system packages
         run: find /var/cache/apt/archives -maxdepth 1 -name '*.deb' -exec cp -t ~/.cache/chromium-apt/ {} +
       - run: pnpm check
+      # One ticket through the real coordinator with local stand-ins; see tools/demo.ts.
+      - run: pnpm demo
   # Boundary specs and native release validation each build the same image and run in
   # parallel; only the boundary job writes the shared build cache.
   container-boundaries:

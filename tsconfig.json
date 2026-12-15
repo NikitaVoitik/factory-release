@@ -18,6 +18,7 @@
     "tests/**/*.ts",
     "vitest.config.ts",
     "tools/oxlint/base-config.ts",
-    "tools/control-plane-demo.ts"
+    "tools/control-plane-demo.ts",
+    "tools/demo.ts"
   ]
 }

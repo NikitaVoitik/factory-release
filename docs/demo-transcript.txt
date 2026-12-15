@@ -1,0 +1,85 @@
+Factory demo: one ticket through the real coordinator, offline.
+
+Real:      SQLite store and migrations, workflow state machine, dispatcher,
+           coordinator HTTP API, per-attempt credentials, software publisher,
+           QA report assembly, evidence packaging, S3 upload and verification.
+Stand-ins: Notion board (in memory), GitHub (bare Git repository on disk,
+           scripted `gh` replies), S3 (in-memory HTTP server on 127.0.0.1).
+Stubbed:   both Codex agents. No model is called. The software agent applies
+           scripted edits. The QA agent runs scripted checks by executing the
+           code at the commit under test.
+
+== 1. A ticket arrives
+   "Apply percentage discount codes to the order total"
+   POST /tasks -> HTTP 201, task 6a70b342
+   state v1: (new) -> received  [task.created]
+   state v2: received -> software_queued  [software.queued]
+
+== 2. Implementation attempt
+   [real dispatcher] claimed the queue entry and started software attempt 02332a08 with a credential for that attempt only
+   [negative test] the software attempt posts a QA pass with its own credential: HTTP 401
+   [stub software agent] scripted edit of src/order-total.mjs (first implementation), no model call
+   [real publisher] committed and pushed 068079619286 to factory/6a70b342-4329-4962-9957-02aea6f142bb
+   [real publisher] pull request https://github.com/example-org/server/pull/1, head verified equal to the pushed commit
+   state v3: software_queued -> implementing  [software.started]
+   state v4: implementing -> prepped  [software.prepped]
+   [stand-in Notion board] the factory set the ticket status to "Prepped"
+
+== 3. The coordinator stops and starts again
+   reopened <tmp>/factory.sqlite: task is "prepped" at version 4 with 1 pull request recorded
+   [real store] admitted the "Prepped" status from the board
+   state v5: prepped -> qa_queued  [notion.prepped]
+
+== 4. QA attempt on the pull request head
+   [real dispatcher] claimed the queue entry and started qa attempt ddc18ef8 with a credential for that attempt only
+   [stub QA agent] checked out pull request head 068079619286, no model call
+     [passed] A 10% code reduces a 2000 cent order to 1800: orderTotal(2000, 10) returned 1800
+     [passed] No code leaves the total unchanged: orderTotal(2000) returned 2000
+     [failed] A code above 100% never makes the total negative: orderTotal(2000, 150) returned -1000
+   [real report code] verdict computed from the check journal: failed
+   [negative test] the QA attempt claims "passed" over the evidence of a failed run: HTTP 409 invalid_qa_evidence
+   [real coordinator] re-read the uploaded evidence, SHA-256 digests matched the manifest, result accepted: HTTP 200
+   state v6: qa_queued -> in_qa  [qa.started]
+   state v7: in_qa -> qa_failed  [qa.failed]
+   state v8: qa_failed -> software_queued  [software.queued]
+
+== 5. Repair attempt, with the failed QA report in its work order
+   [stand-in Notion board] the factory set the ticket status to "QA Failed"
+   [real dispatcher] claimed the queue entry and started software attempt 1a10ef6d with a credential for that attempt only
+   [stub software agent] received the failed QA checks with the work order:
+     - A code above 100% never makes the total negative: expected 0, observed -1000
+   [stub software agent] scripted edit of src/order-total.mjs (repair), no model call
+   [real publisher] committed and pushed f120514a53e6 to factory/6a70b342-4329-4962-9957-02aea6f142bb
+   [real publisher] pull request https://github.com/example-org/server/pull/1, head verified equal to the pushed commit
+   state v9: software_queued -> implementing  [software.started]
+   state v10: implementing -> prepped  [software.prepped]
+   [stand-in Notion board] the factory set the ticket status to "Prepped"
+   [real store] admitted the "Prepped" status from the board
+   state v11: prepped -> qa_queued  [notion.prepped]
+
+== 6. QA attempt on the new pull request head
+   [real dispatcher] claimed the queue entry and started qa attempt 920550ae with a credential for that attempt only
+   [stub QA agent] checked out pull request head f120514a53e6, no model call
+     [passed] A 10% code reduces a 2000 cent order to 1800: orderTotal(2000, 10) returned 1800
+     [passed] No code leaves the total unchanged: orderTotal(2000) returned 2000
+     [passed] A code above 100% never makes the total negative: orderTotal(2000, 150) returned 0
+   [real report code] verdict computed from the check journal: passed
+   [negative test] one evidence file is altered in storage after upload: HTTP 409 invalid_qa_evidence
+   [real coordinator] re-read the uploaded evidence, SHA-256 digests matched the manifest, result accepted: HTTP 200
+   state v12: qa_queued -> in_qa  [qa.started]
+   state v13: in_qa -> qa_passed  [qa.passed]
+   [stand-in Notion board] the factory set the ticket status to "In review"
+
+== 7. Result
+   task state: qa_passed, ticket status on the board: "In review"
+   pull request: https://github.com/example-org/server/pull/1 (1 opened, reused for the repair)
+   pull request head: f120514a53e6ad511a4577f3efc2b494fb759319
+   commit QA tested:  f120514a53e6ad511a4577f3efc2b494fb759319
+   QA verdict: passed, 3 checks
+   evidence objects stored: 14
+   refused along the way:
+     - software credential rejected on the QA route (401)
+     - pass contradicting the uploaded report rejected (409 invalid_qa_evidence)
+     - evidence altered after upload rejected (409 invalid_qa_evidence)
+
+   The factory stops here. A human then reviews and merges the pull request.
