@@ -170,18 +170,24 @@ Many of these start Docker containers. CI runs them in
 
 Measured on this repository at the commit that added this README.
 
-| What                                     | Value        | How to reproduce                                                                           |
-| ---------------------------------------- | ------------ | ------------------------------------------------------------------------------------------ |
-| TypeScript in `src/`, tests excluded     | 34,663 lines | `git ls-files 'src/*.ts' \| grep -v '\.test\.ts$' \| xargs cat \| wc -l`                   |
-| TypeScript tests in `src/`               | 33,217 lines | `git ls-files 'src/*.test.ts' \| xargs cat \| wc -l`                                       |
-| Vitest tests, coordinator and workers    | 1,079        | `pnpm test` (1,076 pass, 3 are opt-in and skip)                                            |
-| Vitest tests, control panel              | 24           | `pnpm --filter factory-client build && pnpm --filter factory-client test`                  |
-| Python test functions for the host tools | 166          | `git ls-files '*.py' \| xargs grep -c 'def test_'`                                         |
-| Playwright API tests                     | 75           | `pnpm exec playwright test --project=api --list`                                           |
-| Playwright browser tests, control panel  | 10           | `pnpm --filter factory-client exec playwright test --list` (each runs in two screen sizes) |
-| SQL migrations                           | 33           | `ls src/persistence/migrations/*.sql \| wc -l`                                             |
+| What                                     | Value        | How to reproduce                                                                                  |
+| ---------------------------------------- | ------------ | ------------------------------------------------------------------------------------------------- |
+| TypeScript in `src/`, tests excluded     | 34,663 lines | `git ls-files 'src/*.ts' \| grep -v '\.test\.ts$' \| xargs cat \| wc -l`                          |
+| TypeScript tests in `src/`               | 33,219 lines | `git ls-files 'src/*.test.ts' \| xargs cat \| wc -l`                                              |
+| Vitest tests, coordinator and workers    | 1,079        | `pnpm test` (1,076 pass, 3 are opt-in and skip)                                                   |
+| Vitest tests, control panel              | 24           | `pnpm --filter factory-client build && pnpm --filter factory-client test`                         |
+| Python test functions for the host tools | 166          | `git ls-files '*.py' \| xargs grep -c 'def test_'`                                                |
+| Playwright API tests                     | 75           | `pnpm exec playwright test --project=api --list`                                                  |
+| Playwright browser tests, control panel  | 10           | `pnpm --filter factory-client exec playwright test --list` (each runs in two screen sizes)        |
+| SQL migrations                           | 33           | `ls src/persistence/migrations/*.sql \| wc -l`                                                    |
+| Mutation score, 18 core files            | 78.3%        | `pnpm test:mutation` (files listed in [stryker.config.mjs](stryker.config.mjs); about 80 minutes) |
 
 Line counts include blank lines and comments.
+
+The mutation score is the share of Stryker-generated code changes in those 18 files that
+made at least one test fail or time out: 3,181 of 4,063. Of the rest, 633 survived and 249
+were in code no test runs. It was measured on the tree of commit `fdb2c88`, before
+identifiers were renamed to placeholders, which changed names and strings only.
 
 ## Where things are
 
